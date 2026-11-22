@@ -99,7 +99,8 @@ def show(*objs: Any) -> str:
 
 
 def _element_key(v: Any) -> str:
-    """A type-exact sort key for a set element; ints by hex (no digit limit)."""
+    """A type-exact sort key for a set element; ints by hex (no digit limit),
+    dataclass instances by their fields (their repr may hold a huge int)."""
     if isinstance(v, int) and not isinstance(v, bool):
         return f"{type(v).__name__}:{v:x}"
     if isinstance(v, (tuple, frozenset)):
@@ -107,7 +108,15 @@ def _element_key(v: Any) -> str:
         if isinstance(v, frozenset):
             keys.sort()
         return f"{type(v).__name__}:({','.join(keys)})"
-    return f"{type(v).__name__}:{v!r}"
+    if dataclasses.is_dataclass(v) and not isinstance(v, type):
+        fields = ",".join(f"{f.name}={_element_key(getattr(v, f.name))}" for f in dataclasses.fields(v))
+        return f"{type(v).__name__}:({fields})"
+    old = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(0)
+    try:
+        return f"{type(v).__name__}:{v!r}"
+    finally:
+        sys.set_int_max_str_digits(old)
 
 
 def same(a: Any, b: Any) -> bool:

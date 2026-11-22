@@ -20,6 +20,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Sequence
 
+from . import _core
 from . import schema as _schema
 from ._bridge import Dispatcher, HTTPError, Request, Response, default_worker_count, jsonable
 from ._bridge import acollect as _bridge_acollect
@@ -2518,6 +2519,7 @@ def _bind_handler(fn: Callable, request_param: str | None) -> Callable:
             return await _bridge_acollect(call(req), f"handler {name!r}")
 
         async_gen_handler.__name__ = name
+        async_gen_handler.__webcortex_binder__ = binder
         return async_gen_handler
 
     if _is_async_callable(fn):
@@ -2526,12 +2528,17 @@ def _bind_handler(fn: Callable, request_param: str | None) -> Callable:
             return await call(req)
 
         async_handler.__name__ = name
+        async_handler.__webcortex_binder__ = binder
         return async_handler
 
     def sync_handler(req: Request) -> Any:
         return call(req)
 
     sync_handler.__name__ = name
+    sync_handler.__webcortex_binder__ = binder
+    # What the native dispatcher calls instead of this wrapper: it binds with
+    # `binder` and calls `fn` itself, positional-only parameters first.
+    sync_handler.__webcortex_native__ = (fn, binder, tuple(positional))
     return sync_handler
 
 
@@ -2555,26 +2562,17 @@ def _make_binder(
 
     sequence_params = {name for name, annotation, _ in params if _is_sequence_type(annotation)}
 
-    def bind(req: Request) -> dict:
-        kwargs: dict[str, Any] = {}
-        for name, annotation, default in params:
-            if name == request_param:
-                kwargs[name] = req
-                continue
-            if name in sequence_params and name not in req.params and name in req.query:
-                # `tags: list[str]` gets every `?tags=` value, not just the last.
-                raw = req.query_list(name)
-            else:
-                raw = req.get(name, _MISSING)
-            if raw is _MISSING:
-                if default is inspect.Parameter.empty:
-                    raise HTTPError(422, f"missing required parameter {name!r}")
-                kwargs[name] = default
-                continue
-            kwargs[name] = _schema.coerce(raw, annotation)
-        return kwargs
-
-    return bind
+    # Native since 2.10.0 (`_core.Binder`), with the 2.9.1 rules: per
+    # parameter in signature order, the Request itself for `request_param`;
+    # every `?name=` value for a sequence-typed parameter given only in the
+    # query; else `req.get(name)`; a missing one takes its default or is a 422
+    # with this message; the value then goes through `schema.coerce`, run from
+    # a plan `schema.coercion_plan` compiles once (when the Dispatcher is
+    # built, so names defined after the route still resolve).
+    return _core.Binder(
+        [(name, annotation, default, name in sequence_params, f"missing required parameter {name!r}")
+         for name, annotation, default in params],
+        request_param, inspect.Parameter.empty)
 
 
 def _is_sequence_type(annotation: Any) -> bool:

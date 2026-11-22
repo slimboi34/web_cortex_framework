@@ -231,7 +231,7 @@ impl Request {
     }
 }
 
-fn parse_body<'py>(
+pub(crate) fn parse_body<'py>(
     py: Python<'py>,
     bytes: &[u8],
     body: impl FnOnce() -> PyResult<Bound<'py, PyAny>>,
@@ -448,4 +448,33 @@ impl Request {
         let path = format_value(&slf.getattr(intern!(py, "path"))?)?;
         Ok(format!("<Request {method} {path}>"))
     }
+}
+
+/// A native-mode `Request` built from plain values, as the runtime would
+/// build it: for tests and benchmarks of the native paths.
+#[pyfunction]
+#[pyo3(signature = (method, path, path_params = None, query = None, headers = None, body = None, query_all = None))]
+pub(crate) fn _native_request(
+    method: String,
+    path: String,
+    path_params: Option<BTreeMap<String, String>>,
+    query: Option<BTreeMap<String, String>>,
+    headers: Option<BTreeMap<String, String>>,
+    body: Option<Vec<u8>>,
+    query_all: Option<Vec<(String, String)>>,
+) -> Request {
+    let query = query.unwrap_or_default();
+    let query_pairs = query_all.unwrap_or_else(|| query.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+    Request::native(Parts {
+        method,
+        path,
+        path_params: path_params.unwrap_or_default(),
+        query,
+        query_pairs,
+        headers: headers.unwrap_or_default(),
+        body: bytes::Bytes::from(body.unwrap_or_default()),
+        user_id: "anonymous".into(),
+        authenticated: false,
+        scopes: Vec::new(),
+    })
 }

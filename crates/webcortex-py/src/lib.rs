@@ -6,6 +6,8 @@
 //! free-threaded interpreter workers and calls back into [`Completer`].
 
 mod behaviour;
+mod bind;
+mod coerce;
 mod encode;
 mod jsonparse;
 mod pool;
@@ -717,6 +719,9 @@ fn _core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<BehaviourContext>()?;
     m.add_class::<pool::Pool>()?;
     m.add_class::<request::Request>()?;
+    m.add_function(wrap_pyfunction!(request::_native_request, m)?)?;
+    m.add_class::<bind::Binder>()?;
+    m.add_function(wrap_pyfunction!(coerce::coerce_planned, m)?)?;
     m.add("BehaviourHalted", py.get_type::<BehaviourHalted>())?;
     m.add_function(wrap_pyfunction!(encode::encode_response, m)?)?;
     m.add_function(wrap_pyfunction!(encode::deliver, m)?)?;

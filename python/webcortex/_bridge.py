@@ -241,6 +241,12 @@ class Dispatcher:
     def __init__(self, handlers: Sequence[Callable[..., Any]], workers: int = 0) -> None:
         self._handlers = list(handlers)
         self._is_async = [inspect.iscoroutinefunction(h) for h in self._handlers]
+        # Compile each typed handler's coercion plans now, at boot, rather
+        # than on its first request.
+        for h in self._handlers:
+            binder = getattr(h, "__webcortex_binder__", None)
+            if binder is not None:
+                binder.prepare()
 
         count = workers or default_worker_count()
         self._needs_loops = any(self._is_async)
