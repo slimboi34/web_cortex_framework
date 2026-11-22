@@ -6,7 +6,9 @@
 //! free-threaded interpreter workers and calls back into [`Completer`].
 
 mod behaviour;
+mod encode;
 mod pool;
+mod pyjson;
 
 use behaviour::{BehaviourContext, BehaviourHalted, json_to_py, py_to_json};
 use webcortex_core::{App, Manifest, WebCortexRequest, WebCortexResponse, PyBridge};
@@ -17,8 +19,8 @@ use std::sync::{Arc, Mutex};
 
 /// Handed to Python with each dispatched request. Calling it exactly once
 /// resolves the pending Rust future.
-#[pyclass]
-struct Completer {
+#[pyclass(frozen)]
+pub(crate) struct Completer {
     tx: Mutex<Option<tokio::sync::oneshot::Sender<Result<WebCortexResponse, String>>>>,
 }
 
@@ -33,29 +35,7 @@ impl Completer {
         content_type: String,
         headers: Option<Vec<(String, String)>>,
     ) -> PyResult<()> {
-        // Checked here as well as in `_bridge._encode`, because anything that
-        // reaches the HTTP layer invalid becomes a bare-text 500 with no code
-        // and no clue which handler produced it. Refusing here raises in the
-        // Python caller, which then fails the request with the reason.
-        if !(100..=599).contains(&status) {
-            return Err(PyValueError::new_err(format!(
-                "invalid HTTP status {status}: a response status is from 100 to 599"
-            )));
-        }
-        let mut hs = vec![("content-type".to_string(), content_type)];
-        if let Some(extra) = headers {
-            hs.extend(extra);
-        }
-        for (name, value) in &hs {
-            if let Some(problem) = header_problem(name, value) {
-                return Err(PyValueError::new_err(format!("response header {name:?}: {problem}")));
-            }
-        }
-        self.send(Ok(WebCortexResponse {
-            status,
-            headers: hs,
-            body: bytes::Bytes::copy_from_slice(body),
-        }))
+        self.send_response(status, bytes::Bytes::copy_from_slice(body), content_type, headers.unwrap_or_default())
     }
 
     /// Deliver a handler failure. The message reaches the client as a 500 and
@@ -106,6 +86,34 @@ fn header_problem(name: &str, value: &str) -> Option<&'static str> {
 }
 
 impl Completer {
+    /// `complete`, for callers that already hold Rust values (`_core.deliver`).
+    pub(crate) fn send_response(
+        &self,
+        status: u16,
+        body: bytes::Bytes,
+        content_type: String,
+        headers: Vec<(String, String)>,
+    ) -> PyResult<()> {
+        // Checked here as well as in `_bridge._encode`, because anything that
+        // reaches the HTTP layer invalid becomes a bare-text 500 with no code
+        // and no clue which handler produced it. Refusing here raises in the
+        // Python caller, which then fails the request with the reason.
+        if !(100..=599).contains(&status) {
+            return Err(PyValueError::new_err(format!(
+                "invalid HTTP status {status}: a response status is from 100 to 599"
+            )));
+        }
+        let mut hs = Vec::with_capacity(headers.len() + 1);
+        hs.push(("content-type".to_string(), content_type));
+        hs.extend(headers);
+        for (name, value) in &hs {
+            if let Some(problem) = header_problem(name, value) {
+                return Err(PyValueError::new_err(format!("response header {name:?}: {problem}")));
+            }
+        }
+        self.send(Ok(WebCortexResponse { status, headers: hs, body }))
+    }
+
     fn send(&self, value: Result<WebCortexResponse, String>) -> PyResult<()> {
         let mut guard = self
             .tx
@@ -740,6 +748,9 @@ fn _core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<BehaviourContext>()?;
     m.add_class::<pool::Pool>()?;
     m.add("BehaviourHalted", py.get_type::<BehaviourHalted>())?;
+    m.add_function(wrap_pyfunction!(encode::encode_response, m)?)?;
+    m.add_function(wrap_pyfunction!(encode::deliver, m)?)?;
+    m.add("ENCODER_MAX_DEPTH", encode::MAX_DEPTH)?;
     m.add_function(wrap_pyfunction!(serve, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_manifest, m)?)?;
     m.add_function(wrap_pyfunction!(openapi_for, m)?)?;

@@ -672,7 +672,10 @@ def _is_json_type(content_type: str) -> bool:
     return media == "application/json" or media.endswith("+json")
 
 
-def _encode(value: Any) -> tuple[int, bytes, str, list]:
+def _encode_py(value: Any) -> tuple[int, bytes, str, list]:
+    """The 2.9.1 encoder. `_encode` is native since 2.10.0 and calls this only
+    for a `Response` whose content type is not a string, so the TypeError
+    that names its type is this function's own."""
     if isinstance(value, Response):
         payload = value.body
         content_type = value.content_type
@@ -700,6 +703,13 @@ def _encode(value: Any) -> tuple[int, bytes, str, list]:
         # Text for a non-JSON type (HTML, XML, CSV, SVG …) is sent as written.
         return status, payload.encode("utf-8"), content_type, headers
     return status, _dumps(payload), content_type, headers
+
+
+# `_encode(value) -> (status, body, content_type, headers)`, native since
+# 2.10.0: byte-identical JSON from a Rust encoder that calls `_fallback`,
+# `jsonable`, `_header_pairs`, `_check_status` and `_is_json_type` (looked up
+# here, per call) wherever 2.9.1's rules are not plain JSON.
+_encode = _core.encode_response
 
 
 def _dumps(payload: Any) -> bytes:
@@ -939,6 +949,31 @@ def _deliver(value: Any, completer: Any) -> None:
         detail = traceback.format_exc()
         print(f"[webcortex] response refused:\n{detail}", file=sys.stderr, flush=True)
         _fail(completer, detail if _EXPOSE_TRACEBACKS else "handler returned a response the server could not send")
+
+
+# `_deliver(value, completer)`, native since 2.10.0: `_encode` under the
+# completer's caller check, then `completer.complete(...)` (straight into the
+# runtime for its own completer). Every failure is one of the functions below.
+_deliver = _core.deliver  # noqa: F811
+
+
+def _unsendable(exc: Exception, completer: Any) -> None:
+    """`_deliver`: the handler's value could not be encoded."""
+    # Logged in full; the client sees the traceback only when tracebacks are
+    # explicitly exposed, as for an exception the handler raised.
+    detail = "".join(traceback.format_exception(exc))
+    print(f"[webcortex] handler returned a value that cannot be sent:\n{detail}",
+          file=sys.stderr, flush=True)
+    _fail(completer, f"handler returned an unserialisable value:\n{detail}" if _EXPOSE_TRACEBACKS
+          else f"handler returned a value that cannot be sent ({type(exc).__name__})")
+
+
+def _refused(exc: Exception, completer: Any) -> None:
+    """`_deliver`: the runtime refused the response (it re-checks status and
+    headers). Fail the request with the reason instead of leaving it to time out."""
+    detail = "".join(traceback.format_exception(exc))
+    print(f"[webcortex] response refused:\n{detail}", file=sys.stderr, flush=True)
+    _fail(completer, detail if _EXPOSE_TRACEBACKS else "handler returned a response the server could not send")
 
 
 def _deliver_exception(exc: BaseException, completer: Any) -> None:
