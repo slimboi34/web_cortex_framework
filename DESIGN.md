@@ -63,7 +63,7 @@ Everything else in this document is downstream of those five ideas.
 
 ## 2. What exists and has been measured
 
-Working today, with **382 Rust tests and 1,190 Python tests** passing and clippy
+Working today, with **382 Rust tests and 1,191 Python tests** passing and clippy
 clean (as of 2.10.0):
 
 **Runtime**

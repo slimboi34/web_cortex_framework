@@ -127,3 +127,23 @@ def test_a_1000_deep_list_encodes_on_a_pool_thread_and_1001_is_refused():
     assert out["ok"] == 1000
     assert out["refused"] == "maximum recursion depth exceeded while encoding a JSON object"
     assert _core.ENCODER_MAX_DEPTH == 1000
+
+
+def test_a_request_subclass_may_define_its_own_init():
+    from webcortex import Request
+
+    raw = {"method": "GET", "path": "/x", "path_params": {}, "query": {}, "headers": {}, "body": b""}
+
+    class Tagged(Request):
+        def __init__(self, raw, tag="t"):
+            super().__init__(raw)
+            self.tag = tag
+
+    class Rewrapped(Request):
+        def __init__(self, path):
+            super().__init__({**raw, "path": path})
+
+    r = Tagged(raw, tag="mine")
+    assert (r.tag, r.method, r.path, repr(r)) == ("mine", "GET", "/x", "<Request GET /x>")
+    assert Rewrapped("/y").path == "/y"
+    assert isinstance(r, Request)

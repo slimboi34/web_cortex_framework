@@ -591,7 +591,7 @@ differential tests: small Python routes now run within 1.1–1.5x of a native
 route under load (2.9.1: 3.5–4.6x), free-threaded 3.14t is as fast as the GIL
 build, and Python load no longer stalls native routes (measured in
 [DESIGN.md](DESIGN.md#the-bridge-measured-2100)).
-**1,572 tests** (382 Rust, including 29 property tests, and 1,190 Python, including a 54-test
+**1,573 tests** (382 Rust, including 29 property tests, and 1,191 Python, including a 54-test
 adversarial suite, property, differential and mutation-killing tests, and offline end-to-end
 suites that drive the whole agent stack over HTTP), clippy clean.
 

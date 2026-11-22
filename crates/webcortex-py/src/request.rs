@@ -148,7 +148,15 @@ impl Native {
 
 enum Source {
     Native(Box<Native>),
-    Raw(Py<PyAny>),
+    /// The raw dict: set by `__new__` from its first argument and again by
+    /// `__init__`, so a subclass's own `__init__` that calls
+    /// `super().__init__(raw)` works as it did with the Python class.
+    Raw(std::sync::RwLock<Py<PyAny>>),
+}
+
+/// The raw dict, as a new reference (the lock is held only to copy it).
+fn raw_of<'py>(py: Python<'py>, lock: &std::sync::RwLock<Py<PyAny>>) -> Bound<'py, PyAny> {
+    lock.read().unwrap_or_else(|p| p.into_inner()).bind(py).clone()
 }
 
 /// What a handler receives.
@@ -207,7 +215,7 @@ impl Request {
 
     fn raw_item<'py>(&self, py: Python<'py>, key: &Bound<'py, PyString>) -> PyResult<Bound<'py, PyAny>> {
         match &self.source {
-            Source::Raw(raw) => raw.bind(py).get_item(key),
+            Source::Raw(raw) => raw_of(py, raw).get_item(key),
             Source::Native(_) => unreachable!("raw_item on a native request"),
         }
     }
@@ -218,7 +226,7 @@ impl Request {
             match &self.source {
                 Source::Native(n) => parse_body(py, &n.parts.body, || Ok(n.body(py).into_any())),
                 Source::Raw(raw) => {
-                    let body = raw.bind(py).get_item(intern!(py, "body"))?;
+                    let body = raw_of(py, raw).get_item(intern!(py, "body"))?;
                     match body.cast_exact::<PyBytes>() {
                         Ok(bytes) => parse_body(py, bytes.as_bytes(), || Ok(body.clone())),
                         // `str`, `bytearray` …: the 2.9.1 parse.
@@ -263,9 +271,20 @@ fn format_value(value: &Bound<'_, PyAny>) -> PyResult<String> {
 
 #[pymethods]
 impl Request {
+    /// `Request(raw)`. Extra arguments are a subclass's to use in its own
+    /// `__init__`.
     #[new]
-    fn new(raw: Py<PyAny>) -> Self {
-        Request { source: Source::Raw(raw), json: PyOnceLock::new() }
+    #[pyo3(signature = (*args, **_kwargs))]
+    fn new(py: Python<'_>, args: &Bound<'_, PyTuple>, _kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        let raw = if args.is_empty() { py.None() } else { args.get_item(0)?.unbind() };
+        Ok(Request { source: Source::Raw(std::sync::RwLock::new(raw)), json: PyOnceLock::new() })
+    }
+
+    #[pyo3(signature = (raw, *_args, **_kwargs))]
+    fn __init__(&self, raw: Py<PyAny>, _args: &Bound<'_, PyTuple>, _kwargs: Option<&Bound<'_, PyDict>>) {
+        if let Source::Raw(lock) = &self.source {
+            *lock.write().unwrap_or_else(|p| p.into_inner()) = raw;
+        }
     }
 
     #[getter]
@@ -314,7 +333,7 @@ impl Request {
                 }
                 Err(_) => bridge_fn(py, intern!(py, "_query_list"))?.call1((n.raw(py)?, name)),
             },
-            Source::Raw(raw) => bridge_fn(py, intern!(py, "_query_list"))?.call1((raw.bind(py), name)),
+            Source::Raw(raw) => bridge_fn(py, intern!(py, "_query_list"))?.call1((raw_of(py, raw), name)),
         }
     }
 
@@ -352,7 +371,7 @@ impl Request {
                 default.set_item("id", "anonymous")?;
                 default.set_item("authenticated", false)?;
                 default.set_item("scopes", PyList::empty(py))?;
-                raw.bind(py).call_method1(intern!(py, "get"), (intern!(py, "user"), default))
+                raw_of(py, raw).call_method1(intern!(py, "get"), (intern!(py, "user"), default))
             }
         }
     }
@@ -362,7 +381,7 @@ impl Request {
     fn _raw<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         match &self.source {
             Source::Native(n) => Ok(n.raw(py)?.into_any()),
-            Source::Raw(raw) => Ok(raw.bind(py).clone()),
+            Source::Raw(raw) => Ok(raw_of(py, raw)),
         }
     }
 

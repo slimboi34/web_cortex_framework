@@ -191,7 +191,7 @@ $ webcortex eval --replay       # …and replay them in CI: no key, no tokens, r
     Read [Deployment](deployment.md#is-it-production-ready) for an honest
     assessment of what it is and is not ready for.
 
-**Verified:** 1,572 tests (382 Rust, including 29 property tests, and 1,190
+**Verified:** 1,573 tests (382 Rust, including 29 property tests, and 1,191
 Python, including a 54-test adversarial suite, property, differential and
 mutation-killing tests, and offline end-to-end suites that drive the whole agent stack over
 HTTP). Clippy clean. `cargo audit` clean. CI builds wheels for Linux
