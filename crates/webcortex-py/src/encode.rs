@@ -634,6 +634,23 @@ pub(crate) fn encode_response<'py>(py: Python<'py>, value: &Bound<'py, PyAny>) -
     encode(py, value)?.into_tuple(py)
 }
 
+/// `_ABANDONED.set(check)`: the token to reset with.
+pub(crate) fn abandoned_set<'py>(py: Python<'py>, check: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let var = refs(py)?.abandoned.bind(py);
+    // SAFETY: `var` is a ContextVar; Set returns a new token reference or NULL.
+    unsafe { Bound::from_owned_ptr_or_err(py, ffi::PyContextVar_Set(var.as_ptr(), check.as_ptr())) }
+}
+
+/// `_ABANDONED.reset(token)`.
+pub(crate) fn abandoned_reset(py: Python<'_>, token: &Bound<'_, PyAny>) -> PyResult<()> {
+    let var = refs(py)?.abandoned.bind(py);
+    // SAFETY: the token came from this var, in this context.
+    if unsafe { ffi::PyContextVar_Reset(var.as_ptr(), token.as_ptr()) } != 0 {
+        return Err(PyErr::fetch(py));
+    }
+    Ok(())
+}
+
 /// Run `f` with `_ABANDONED` set to `check`, resetting it after.
 pub(crate) fn with_abandoned<T>(py: Python<'_>, check: &Bound<'_, PyAny>, f: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
     let var = refs(py)?.abandoned.bind(py);

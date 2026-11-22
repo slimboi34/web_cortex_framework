@@ -19,7 +19,7 @@ use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 use pyo3::intern;
 
 use crate::coerce::Plan;
-use crate::request::Request;
+use crate::request::{Parts, Request};
 
 struct Param {
     name: Py<PyString>,
@@ -51,6 +51,9 @@ fn missing(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
 enum Source<'a, 'py> {
     /// The runtime's own `Request`, not subclassed.
     Native(&'a Request, Bound<'py, Request>),
+    /// The runtime's request with no `Request` object (the handler takes
+    /// none); its body is parsed at most once, for this bind.
+    Parts(&'a Parts, std::cell::RefCell<Option<Bound<'py, PyAny>>>),
     /// Anything else, through its attributes.
     Python(Bound<'py, PyAny>),
 }
@@ -62,6 +65,7 @@ impl<'a, 'py> Source<'a, 'py> {
                 Some(d) => d.contains(name),
                 None => Ok(req.parts().is_some_and(|p| p.path_params.contains_key(name.to_str().unwrap_or("\u{0}")))),
             },
+            Source::Parts(parts, _) => Ok(parts.path_params.contains_key(name.to_str().unwrap_or("\u{0}"))),
             Source::Python(req) => req.getattr(intern!(py, "params"))?.contains(name),
         }
     }
@@ -72,6 +76,7 @@ impl<'a, 'py> Source<'a, 'py> {
                 Some(d) => d.contains(name),
                 None => Ok(req.parts().is_some_and(|p| p.query.contains_key(name.to_str().unwrap_or("\u{0}")))),
             },
+            Source::Parts(parts, _) => Ok(parts.query.contains_key(name.to_str().unwrap_or("\u{0}"))),
             Source::Python(req) => req.getattr(intern!(py, "query"))?.contains(name),
         }
     }
@@ -79,16 +84,41 @@ impl<'a, 'py> Source<'a, 'py> {
     fn query_list(&self, py: Python<'py>, name: &Bound<'py, PyString>) -> PyResult<Bound<'py, PyAny>> {
         match self {
             Source::Native(_, obj) => obj.call_method1(intern!(py, "query_list"), (name,)),
+            Source::Parts(parts, _) => {
+                let key = name.to_str()?;
+                let values: Vec<&str> = parts.query_pairs.iter().filter(|(k, _)| k == key).map(|(_, v)| v.as_str()).collect();
+                Ok(PyList::new(py, values)?.into_any())
+            }
             Source::Python(req) => req.call_method1(intern!(py, "query_list"), (name,)),
         }
     }
 
     /// `req.get(name, MISSING)`, as `None` when missing.
     fn get(&self, py: Python<'py>, name: &Bound<'py, PyString>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        if let Source::Parts(parts, body) = self {
+            // `Request.get`: path params, query, then a JSON-object body.
+            let key = name.to_str()?;
+            if let Some(v) = parts.path_params.get(key).or_else(|| parts.query.get(key)) {
+                return Ok(Some(PyString::new(py, v).into_any()));
+            }
+            if body.borrow().is_none() {
+                let parsed = crate::request::parse_body(py, &parts.body, || Ok(pyo3::types::PyBytes::new(py, &parts.body).into_any()))?;
+                *body.borrow_mut() = Some(parsed.into_bound(py));
+            }
+            let body = body.borrow();
+            return match body.as_ref().map(|b| b.cast_exact::<PyDict>()) {
+                Some(Ok(d)) => d.get_item(name),
+                _ => match body.as_ref() {
+                    Some(b) if b.is_instance_of::<PyDict>() && b.contains(name)? => Ok(Some(b.get_item(name)?)),
+                    _ => Ok(None),
+                },
+            };
+        }
         let sentinel = missing(py)?;
         let value = match self {
             Source::Native(_, obj) => obj.call_method1(intern!(py, "get"), (name, sentinel))?,
             Source::Python(req) => req.call_method1(intern!(py, "get"), (name, sentinel))?,
+            Source::Parts(..) => unreachable!("handled above"),
         };
         Ok(if value.is(sentinel) { None } else { Some(value) })
     }
@@ -101,19 +131,33 @@ impl Binder {
         })
     }
 
+    /// Whether a parameter receives the `Request` itself.
+    pub(crate) fn takes_request(&self) -> bool {
+        self.params.iter().any(|p| p.is_request)
+    }
+
     /// The keyword arguments for `req`.
     pub(crate) fn bind<'py>(&self, req: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
-        let py = req.py();
-        let plans = self.plans(py)?;
         let source = match req.cast_exact::<Request>() {
             Ok(native) if native.get().parts().is_some() => Source::Native(native.get(), native.clone()),
             _ => Source::Python(req.clone()),
         };
+        self.bind_from(req.py(), &source, Some(req))
+    }
+
+    /// The keyword arguments for the runtime's request, for a handler that
+    /// takes no `Request` (see [`Self::takes_request`]).
+    pub(crate) fn bind_parts<'py>(&self, py: Python<'py>, parts: &Parts) -> PyResult<Bound<'py, PyDict>> {
+        self.bind_from(py, &Source::Parts(parts, std::cell::RefCell::new(None)), None)
+    }
+
+    fn bind_from<'py>(&self, py: Python<'py>, source: &Source<'_, 'py>, req: Option<&Bound<'py, PyAny>>) -> PyResult<Bound<'py, PyDict>> {
+        let plans = self.plans(py)?;
         let kwargs = PyDict::new(py);
         for (param, plan) in self.params.iter().zip(plans) {
             let name = param.name.bind(py);
             if param.is_request {
-                kwargs.set_item(name, req)?;
+                kwargs.set_item(name, req.expect("a handler that takes the Request is bound with one"))?;
                 continue;
             }
             let raw = if param.is_sequence && !source.in_params(py, name)? && source.in_query(py, name)? {

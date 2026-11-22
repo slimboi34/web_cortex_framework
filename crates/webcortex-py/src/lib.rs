@@ -8,13 +8,14 @@
 mod behaviour;
 mod bind;
 mod coerce;
+mod dispatch;
 mod encode;
 mod jsonparse;
 mod pool;
 mod pyjson;
 mod request;
 
-use behaviour::{BehaviourContext, BehaviourHalted, json_to_py, py_to_json};
+use behaviour::{BehaviourContext, BehaviourHalted, py_to_json};
 use webcortex_core::{App, Manifest, WebCortexRequest, WebCortexResponse, PyBridge};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -63,8 +64,14 @@ impl Completer {
 /// The emergency stop, handed to Python with each actuator call so the
 /// dispatcher can check it as the handler starts rather than when it queued.
 #[pyclass]
-struct ActuatorGate {
+pub(crate) struct ActuatorGate {
     gate: webcortex_core::bridge::HaltGate,
+}
+
+impl ActuatorGate {
+    pub(crate) fn new(gate: webcortex_core::bridge::HaltGate) -> Self {
+        ActuatorGate { gate }
+    }
 }
 
 #[pymethods]
@@ -90,6 +97,10 @@ fn header_problem(name: &str, value: &str) -> Option<&'static str> {
 }
 
 impl Completer {
+    pub(crate) fn new(tx: tokio::sync::oneshot::Sender<Result<WebCortexResponse, String>>) -> Self {
+        Completer { tx: Mutex::new(Some(tx)) }
+    }
+
     /// `complete`, for callers that already hold Rust values (`_core.deliver`).
     pub(crate) fn send_response(
         &self,
@@ -217,13 +228,25 @@ fn python_runtime() -> PyResult<tokio::runtime::Runtime> {
         .map_err(|e| PyRuntimeError::new_err(format!("tokio runtime: {e}")))
 }
 
-/// Bridges [`PyBridge`] onto the Python-side dispatcher object.
+/// Bridges [`PyBridge`] onto the native dispatcher (`dispatch.rs`), which the
+/// Python `Dispatcher` holds as `_native`. Nothing here attaches to the
+/// interpreter in steady state: requests and behaviour runs are queued for
+/// pool threads, which do all the Python work.
 struct PythonBridge {
-    dispatcher: Py<PyAny>,
+    dispatch: Arc<dispatch::Shared>,
     workers: usize,
 }
 
 impl PythonBridge {
+    /// For `serve` and `eval_call`: the dispatcher must be `_bridge.Dispatcher`.
+    fn new(dispatcher: &Bound<'_, PyAny>, workers: usize) -> PyResult<Self> {
+        let native = dispatcher
+            .getattr("_native")
+            .and_then(|n| n.cast_into::<dispatch::NativeDispatcher>().map_err(PyErr::from))
+            .map_err(|_| PyValueError::new_err("the dispatcher must be a webcortex._bridge.Dispatcher"))?;
+        Ok(PythonBridge { dispatch: native.get().shared.clone(), workers })
+    }
+
     fn submit<'a>(
         &'a self,
         handler: u32,
@@ -231,26 +254,8 @@ impl PythonBridge {
         gate: Option<webcortex_core::bridge::HaltGate>,
     ) -> futures::future::BoxFuture<'a, Result<WebCortexResponse, String>> {
         let (tx, rx) = tokio::sync::oneshot::channel();
-
-        let submitted = Python::attach(|py| -> PyResult<()> {
-            let completer = Py::new(
-                py,
-                Completer {
-                    tx: Mutex::new(Some(tx)),
-                },
-            )?;
-            let request = request_to_py(py, req)?;
-            let gate = gate.map(|gate| Py::new(py, ActuatorGate { gate })).transpose()?;
-            self.dispatcher
-                .bind(py)
-                .call_method1("submit", (handler, request, completer, gate))?;
-            Ok(())
-        });
-
+        dispatch::submit_http(&self.dispatch, handler as usize, req, gate, tx);
         Box::pin(async move {
-            if let Err(e) = submitted {
-                return Err(format!("failed to submit request to Python: {e}"));
-            }
             match rx.await {
                 Ok(result) => result,
                 Err(_) => Err("Python handler dropped the request without responding".to_string()),
@@ -300,48 +305,38 @@ impl PyBridge for PythonBridge {
             app.manifest.server.agent_timeout_secs.max(app.manifest.server.request_timeout_secs).max(1),
         );
         let (waiting, caller) = tokio::sync::watch::channel(());
-
-        let submitted = Python::attach(|py| -> PyResult<()> {
-            let ctx = BehaviourContext::new(
-                app.clone(),
-                handle,
-                principal,
-                app.provider().clone(),
-                uuid::Uuid::new_v4().to_string(),
-                def.name.clone(),
-                def.tools.clone(),
-                def.context.clone(),
-                def.max_steps,
-                def.token_budget,
-                def.model.clone(),
-                def.max_tokens,
-                def.temperature,
-                def.reasoning.clone(),
-                depth,
-                budget,
-                input.clone(),
-                def.options.clone(),
-                trace,
-                limit,
-                caller,
-            );
-            let completer = Py::new(
-                py,
-                ValueCompleter { tx: Mutex::new(Some(tx)) },
-            )?;
-            let py_input = json_to_py(py, &input)?;
-            self.dispatcher.bind(py).call_method1(
-                "submit_behaviour",
-                (def.handler, Py::new(py, ctx)?, py_input, completer),
-            )?;
-            Ok(())
-        });
+        // The context is plain Rust; it becomes a Python object on the
+        // behaviour thread.
+        let ctx = BehaviourContext::new(
+            app.clone(),
+            handle,
+            principal,
+            app.provider().clone(),
+            uuid::Uuid::new_v4().to_string(),
+            def.name.clone(),
+            def.tools.clone(),
+            def.context.clone(),
+            def.max_steps,
+            def.token_budget,
+            def.model.clone(),
+            def.max_tokens,
+            def.temperature,
+            def.reasoning.clone(),
+            depth,
+            budget,
+            input.clone(),
+            def.options.clone(),
+            trace,
+            limit,
+            caller,
+        );
+        // Admitted here, without attaching: past the cap it is refused at once
+        // with the WC215 text the Python dispatcher made.
+        let admitted = dispatch::submit_behaviour(&self.dispatch, def.handler as usize, ctx, input, tx);
 
         Box::pin(async move {
             let _waiting = waiting;
-            if let Err(e) = submitted {
-                return Err(format!("failed to submit behaviour to Python: {e}"));
-            }
+            admitted?;
             match rx.await {
                 Ok(result) => result,
                 Err(_) => Err("behaviour dropped without producing a result".to_string()),
@@ -356,7 +351,7 @@ impl PyBridge for PythonBridge {
 
 /// Resolves a behaviour run with a JSON value rather than an HTTP response.
 #[pyclass]
-struct ValueCompleter {
+pub(crate) struct ValueCompleter {
     tx: Mutex<Option<tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>>>,
 }
 
@@ -373,6 +368,10 @@ impl ValueCompleter {
 }
 
 impl ValueCompleter {
+    pub(crate) fn new(tx: tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>) -> Self {
+        ValueCompleter { tx: Mutex::new(Some(tx)) }
+    }
+
     fn send(&self, value: Result<serde_json::Value, String>) -> PyResult<()> {
         let mut guard = self
             .tx
@@ -388,12 +387,6 @@ impl ValueCompleter {
     }
 }
 
-/// The handler's `Request`: native, holding the request's parts; its dicts are
-/// made only as a handler reads them.
-fn request_to_py(py: Python<'_>, req: WebCortexRequest) -> PyResult<Py<request::Request>> {
-    Py::new(py, request::Request::native(request::Parts::from_request(req)))
-}
-
 /// Build the app and serve forever. Blocks the calling thread with the GIL
 /// released, so Python worker threads run unimpeded.
 #[pyfunction]
@@ -404,7 +397,7 @@ fn serve(py: Python<'_>, manifest_json: &str, dispatcher: Py<PyAny>, workers: us
 
     webcortex_core::init_tracing("info");
 
-    let bridge = Arc::new(PythonBridge { dispatcher, workers });
+    let bridge = Arc::new(PythonBridge::new(dispatcher.bind(py), workers)?);
 
     py.detach(|| {
         let rt = python_runtime()?;
@@ -625,7 +618,7 @@ fn eval_call(
 
     // Quiet by default: an eval run prints a report, not a server log.
     webcortex_core::init_tracing("error");
-    let bridge = Arc::new(PythonBridge { dispatcher, workers });
+    let bridge = Arc::new(PythonBridge::new(dispatcher.bind(py), workers)?);
 
     py.detach(|| {
         let rt = python_runtime()?;
@@ -721,6 +714,8 @@ fn _core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<request::Request>()?;
     m.add_function(wrap_pyfunction!(request::_native_request, m)?)?;
     m.add_class::<bind::Binder>()?;
+    m.add_class::<dispatch::NativeDispatcher>()?;
+    m.add_function(wrap_pyfunction!(dispatch::_runtime_attaches, m)?)?;
     m.add_function(wrap_pyfunction!(coerce::coerce_planned, m)?)?;
     m.add("BehaviourHalted", py.get_type::<BehaviourHalted>())?;
     m.add_function(wrap_pyfunction!(encode::encode_response, m)?)?;

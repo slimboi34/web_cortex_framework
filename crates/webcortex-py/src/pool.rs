@@ -33,6 +33,7 @@
 //! 6. A worker takes one job at a time, and only when it is free.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -149,12 +150,22 @@ impl<J> PoolState<J> {
 pub(crate) enum Job {
     /// A Python callable, called with no arguments (`try_submit(task)`).
     Call(Py<PyAny>),
+    /// A handler call (`dispatch.rs`): queued by the runtime without
+    /// attaching, or by `Dispatcher.submit` from Python.
+    Http(Box<crate::dispatch::HttpJob>),
+    /// An async handler call, handed to its event loop from a pool thread.
+    Feed(Box<crate::dispatch::HttpJob>),
+    /// A behaviour run, admitted by the runtime without attaching.
+    Behaviour(Box<crate::dispatch::BehaviourJob>),
 }
 
 impl Job {
     fn run(self, py: Python<'_>) {
         let outcome = match self {
             Job::Call(task) => task.bind(py).call0().map(drop),
+            Job::Http(job) => crate::dispatch::run_sync(py, *job),
+            Job::Feed(job) => crate::dispatch::run_feed(py, *job),
+            Job::Behaviour(job) => crate::dispatch::run_behaviour(py, *job),
         };
         if let Err(err) = outcome {
             print_exception(py, &err);
@@ -264,7 +275,38 @@ pub(crate) struct Pool {
     pub(crate) shared: Arc<Shared>,
 }
 
+/// How often a runtime (tokio) thread attached to the interpreter, by reason.
+/// The design rule is that it attaches only to start a pool thread (at most
+/// `size` times per pool); the rest are cold paths (a refusal at shutdown, an
+/// unknown handler) that steady-state traffic never takes.
+pub(crate) static RUNTIME_ATTACH_THREAD_START: AtomicU64 = AtomicU64::new(0);
+pub(crate) static RUNTIME_ATTACH_COLD: AtomicU64 = AtomicU64::new(0);
+
 impl Pool {
+    /// Admit `job` from a runtime thread, without attaching unless a thread
+    /// must be started. The job is handed back when the pool refuses it.
+    pub(crate) fn submit_detached(pool: &Py<Pool>, job: Job) -> Result<(), Job> {
+        let shared = &pool.get().shared;
+        match shared.admit(job) {
+            Admission::Refused(job) => Err(job),
+            Admission::Queued { start: None } => Ok(()),
+            Admission::Queued { start: Some(index) } => {
+                RUNTIME_ATTACH_THREAD_START.fetch_add(1, Ordering::Relaxed);
+                Python::attach(|py| {
+                    let started = pool
+                        .bind(py)
+                        .getattr(pyo3::intern!(py, "_work"))
+                        .and_then(|target| shared.start_thread(py, target, index));
+                    if let Err(err) = started {
+                        // The job stays queued for the threads that exist.
+                        print_exception(py, &err);
+                    }
+                });
+                Ok(())
+            }
+        }
+    }
+
     /// Admit `job`, starting a thread if the admission asks for one. False
     /// when refused. Attached; `slf` supplies the thread target.
     pub(crate) fn submit_job(slf: &Bound<'_, Self>, job: Job) -> PyResult<bool> {

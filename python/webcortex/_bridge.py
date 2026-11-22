@@ -234,8 +234,11 @@ def behaviour_limit(workers: int) -> int:
 class Dispatcher:
     """Routes handler invocations onto the appropriate pool.
 
-    Held by the Rust runtime for the life of the process; ``submit`` is called
-    from tokio worker threads.
+    Held by the Rust runtime for the life of the process. The work is native
+    since 2.10.0 (`_core.NativeDispatcher`, held as ``_native``): the runtime
+    queues a request without touching the interpreter, and a pool thread
+    binds, calls and encodes. `submit` and `submit_behaviour` are what a caller
+    in Python (tests, the evals) uses; they take the same paths.
     """
 
     def __init__(self, handlers: Sequence[Callable[..., Any]], workers: int = 0) -> None:
@@ -262,29 +265,27 @@ class Dispatcher:
         # at once instead of waiting for a slot its own caller holds.
         limit = behaviour_limit(count)
         self._behaviour_threads = _Pool(limit, "webcortex-behaviour", limit=limit)
+        # Async calls are handed to their event loop from these threads, so the
+        # runtime never attaches to the interpreter to start one.
+        self._feed = _Pool(count, "webcortex-feed") if self._needs_loops else None
+        self._behaviour_refusal = (
+            f"WC215: {self._behaviour_threads.size} behaviour runs are already in progress, the most "
+            "this process runs at once; retry shortly (WEBCORTEX_MAX_BEHAVIOURS raises the limit)")
+        self._native = _core.NativeDispatcher(
+            self._handlers, self._is_async, self._loops, self._threads, self._behaviour_threads,
+            self._feed, self._behaviour_refusal)
 
-    # Called from Rust.
-    def submit(self, handler_id: int, request: dict, completer: Any, gate: Any = None) -> None:
+    def submit(self, handler_id: int, request: Any, completer: Any, gate: Any = None) -> None:
         try:
             handler = self._handlers[handler_id]
         except IndexError:
-            _fail(completer, f"no handler registered at index {handler_id}")
+            _no_handler(handler_id, completer, "handler")
             return
-
-        # The runtime hands over a native Request; a caller in Python may
-        # still pass the raw dict.
         req = request if isinstance(request, Request) else Request(request)
-
-        if gate is not None:
-            handler = _gated(handler, gate, completer, self._is_async[handler_id])
-
         if self._is_async[handler_id]:
-            worker = self._loops[next(self._counter) % len(self._loops)]
-            worker.submit(lambda: handler(req), completer)
-        elif not self._threads.try_submit(lambda: _sync_task(handler, req, completer)):
-            _deliver_exception(
-                HTTPError(503, "the server is shutting down; the handler was not started", code="WC215"),
-                completer)
+            _start_async(self._loops[next(self._counter) % len(self._loops)], handler, req, completer, gate)
+        elif not self._native.submit(handler, req, completer, gate):
+            _refuse_sync(completer)
 
     def submit_behaviour(self, handler_id: int, ctx: Any, payload: Any, completer: Any) -> None:
         """Run a Behaviour on a behaviour worker thread.
@@ -300,28 +301,69 @@ class Dispatcher:
         try:
             handler = self._handlers[handler_id]
         except IndexError:
-            _fail(completer, f"no behaviour registered at index {handler_id}")
+            _no_handler(handler_id, completer, "behaviour")
             return
-
-        def run() -> Any:
-            result = handler(ctx, payload)
-            # `async def` behaviours: run to completion on this worker thread's
-            # own loop (ctx.call blocks, so it cannot share a request loop).
-            if inspect.isawaitable(result) or hasattr(result, "__aiter__"):
-                result = asyncio.run(_drain(result))
-            return result
-
-        pool = self._behaviour_threads
-        if not pool.try_submit(lambda: _behaviour_task(run, completer)):
-            _fail(completer,
-                  f"WC215: {pool.size} behaviour runs are already in progress, the most this "
-                  "process runs at once; retry shortly (WEBCORTEX_MAX_BEHAVIOURS raises the limit)")
+        if not self._behaviour_threads.try_submit(lambda: _run_behaviour(handler, ctx, payload, completer)):
+            _fail(completer, self._behaviour_refusal)
 
     def shutdown(self) -> None:
         for w in self._loops:
             w.shutdown()
         self._threads.shutdown()
         self._behaviour_threads.shutdown()
+        if self._feed is not None:
+            self._feed.shutdown()
+
+
+def _no_handler(handler_id: Any, completer: Any, what: str) -> None:
+    _fail(completer, f"no {what} registered at index {handler_id}")
+
+
+def _refuse_sync(completer: Any) -> None:
+    """A sync call the closed pool refused: the server is shutting down."""
+    _deliver_exception(
+        HTTPError(503, "the server is shutting down; the handler was not started", code="WC215"),
+        completer)
+
+
+def _start_async(worker: "_LoopWorker", handler: Callable[..., Any], req: Any, completer: Any,
+                 gate: Any) -> None:
+    """Hand an async call to its event loop (the native dispatcher picks the loop)."""
+    if gate is not None:
+        handler = _gated(handler, gate, completer, True)
+    worker.submit(lambda: handler(req), completer)
+
+
+def _run_behaviour(handler: Callable[..., Any], ctx: Any, payload: Any, completer: Any) -> None:
+    """One behaviour run, on the behaviour thread that admitted it."""
+
+    def run() -> Any:
+        result = handler(ctx, payload)
+        # `async def` behaviours: run to completion on this worker thread's
+        # own loop (ctx.call blocks, so it cannot share a request loop).
+        if inspect.isawaitable(result) or hasattr(result, "__aiter__"):
+            result = asyncio.run(_drain(result))
+        return result
+
+    _behaviour_task(run, completer)
+
+
+def _handler_exit(exc: BaseException) -> "_HandlerExit":
+    """A handler's SystemExit/KeyboardInterrupt as an ordinary exception that
+    fails only its request (`_run_sync`'s rule, for the native dispatcher)."""
+    try:
+        raise _HandlerExit(f"handler raised {type(exc).__name__}({exc})") from exc
+    except _HandlerExit as wrapped:
+        return wrapped
+
+
+def _awaited(result: Any) -> Any:
+    """A sync callable can still hand back a coroutine — a decorator that
+    forgot to be async, a callable object with `async def __call__`. Run it to
+    completion here rather than serialising "<coroutine object …>"."""
+    if inspect.isawaitable(result) or hasattr(result, "__aiter__"):
+        return asyncio.run(_drain(result))
+    return result
 
 
 def _gated(handler: Callable[..., Any], gate: Any, completer: Any, is_async: bool) -> Callable[..., Any]:
