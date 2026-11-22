@@ -7,14 +7,16 @@
 
 mod behaviour;
 mod encode;
+mod jsonparse;
 mod pool;
 mod pyjson;
+mod request;
 
 use behaviour::{BehaviourContext, BehaviourHalted, json_to_py, py_to_json};
 use webcortex_core::{App, Manifest, WebCortexRequest, WebCortexResponse, PyBridge};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict};
+
 use std::sync::{Arc, Mutex};
 
 /// Handed to Python with each dispatched request. Calling it exactly once
@@ -235,7 +237,7 @@ impl PythonBridge {
                     tx: Mutex::new(Some(tx)),
                 },
             )?;
-            let request = request_to_py(py, &req)?;
+            let request = request_to_py(py, req)?;
             let gate = gate.map(|gate| Py::new(py, ActuatorGate { gate })).transpose()?;
             self.dispatcher
                 .bind(py)
@@ -384,43 +386,10 @@ impl ValueCompleter {
     }
 }
 
-fn request_to_py<'py>(py: Python<'py>, req: &WebCortexRequest) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
-    d.set_item("method", &req.method)?;
-    d.set_item("path", &req.path)?;
-
-    let params = PyDict::new(py);
-    for (k, v) in &req.path_params {
-        params.set_item(k, v)?;
-    }
-    d.set_item("path_params", params)?;
-
-    let query = PyDict::new(py);
-    for (k, v) in &req.query {
-        query.set_item(k, v)?;
-    }
-    d.set_item("query", query)?;
-    // Every pair, repeats included, for `Request.query_list` and list-typed params.
-    let pairs: Vec<(&str, &str)> = req.query_pairs();
-    d.set_item("query_all", pairs)?;
-
-    let headers = PyDict::new(py);
-    for (k, v) in &req.headers {
-        headers.set_item(k, v)?;
-    }
-    d.set_item("headers", headers)?;
-
-    d.set_item("body", PyBytes::new(py, &req.body))?;
-
-    // The authenticated caller, so a handler can make its own decisions without
-    // re-deriving identity from headers.
-    let user = PyDict::new(py);
-    user.set_item("id", &req.principal.id)?;
-    user.set_item("authenticated", !req.principal.is_anonymous())?;
-    user.set_item("scopes", req.principal.scopes.clone())?;
-    d.set_item("user", user)?;
-    d.set_item("scopes", req.principal.scopes.clone())?;
-    Ok(d)
+/// The handler's `Request`: native, holding the request's parts; its dicts are
+/// made only as a handler reads them.
+fn request_to_py(py: Python<'_>, req: WebCortexRequest) -> PyResult<Py<request::Request>> {
+    Py::new(py, request::Request::native(request::Parts::from_request(req)))
 }
 
 /// Build the app and serve forever. Blocks the calling thread with the GIL
@@ -747,6 +716,7 @@ fn _core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ValueCompleter>()?;
     m.add_class::<BehaviourContext>()?;
     m.add_class::<pool::Pool>()?;
+    m.add_class::<request::Request>()?;
     m.add("BehaviourHalted", py.get_type::<BehaviourHalted>())?;
     m.add_function(wrap_pyfunction!(encode::encode_response, m)?)?;
     m.add_function(wrap_pyfunction!(encode::deliver, m)?)?;

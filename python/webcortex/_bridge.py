@@ -265,7 +265,9 @@ class Dispatcher:
             _fail(completer, f"no handler registered at index {handler_id}")
             return
 
-        req = Request(request)
+        # The runtime hands over a native Request; a caller in Python may
+        # still pass the raw dict.
+        req = request if isinstance(request, Request) else Request(request)
 
         if gate is not None:
             handler = _gated(handler, gate, completer, self._is_async[handler_id])
@@ -453,6 +455,13 @@ class _Unset:
 
 _UNSET = _Unset()
 
+# `Request` is native since 2.10.0 (`_core.Request`): the runtime's request is
+# turned into dicts only as a handler reads them, and `json()` parses in Rust,
+# deferring anything unusual to `_parse_json_body` below. `Request(raw_dict)`
+# behaves as the class above. The class above is kept until the bridge
+# clean-up; `tests/oracles/bridge_2_9_1.py` holds it for good.
+Request = _core.Request  # noqa: F811
+
 
 class Response:
     """Return one of these from a handler for control over status and headers.
@@ -533,6 +542,36 @@ class InvalidJSON(HTTPError, ValueError):
 
     def __init__(self, message: str) -> None:
         super().__init__(400, message, code="WC205")
+
+
+def _parse_json_body(raw: Any) -> Any:
+    """`Request.json()` for a body the native parser leaves to Python: a str
+    body, invalid UTF-8 or another encoding, NaN/Infinity, a lone surrogate,
+    a syntax error … The 2.9.1 parse, so the answer and its message are 2.9.1's."""
+    try:
+        parsed = json.loads(raw) if raw else None
+    except ValueError as e:  # JSONDecodeError and UnicodeDecodeError
+        raise InvalidJSON(f"request body is not valid JSON: {e}") from None
+    except RecursionError:
+        # `[[[[…]]]]` nested past the interpreter's stack: the client's
+        # fault, so a 400 like any other unparseable body, not a 500.
+        raise InvalidJSON("request body is not valid JSON: it is nested too deeply") from None
+    if _nested_too_deeply(raw, parsed):
+        # Python 3.14's json parses far deeper than 3.12/3.13 recurse, so the
+        # limit is explicit: handlers never see a 10,000-level list.
+        raise InvalidJSON(f"request body is not valid JSON: it is nested more than "
+                          f"{MAX_JSON_DEPTH} levels deep") from None
+    return parsed
+
+
+def _query_list(raw: Any, name: Any) -> list:
+    """`Request.query_list` for a raw-dict request (or a name that is not a
+    plain str): the 2.9.1 method."""
+    pairs = raw.get("query_all")
+    if pairs is None:
+        value = raw["query"].get(name)
+        return [] if value is None else [value]
+    return [v for k, v in pairs if k == name]
 
 
 class ResultTooLarge(HTTPError):
