@@ -29,3 +29,7 @@ bytes.workspace = true
 futures.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[build-dependencies]
+# Only for `use_pyo3_cfgs` (see build.rs); the same release pyo3 resolves to.
+pyo3-build-config = "0.29.2"

@@ -124,6 +124,86 @@ impl Completer {
     }
 }
 
+/// One interpreter thread state per runtime thread, kept for the thread's life.
+///
+/// `Python::attach` on a thread that has no thread state creates one, and the
+/// matching release destroys it again. Each tokio thread used to pay that on
+/// every request it handed to Python: about 3 µs on a GIL build, and on
+/// free-threaded 3.14t most of the cost of a Python route (2.9.1 served a
+/// small-dict route at 6.5k req/s there against 47.7k on the GIL build).
+/// Creating the state once when the thread starts and leaving it detached makes
+/// each later attach a resume instead.
+mod thread_state {
+    use pyo3::ffi;
+    use std::cell::Cell;
+
+    thread_local! {
+        static KEPT: Cell<*mut ffi::PyThreadState> = const { Cell::new(std::ptr::null_mut()) };
+    }
+
+    pub(crate) fn finalizing() -> bool {
+        // SAFETY: both functions only read interpreter-global state.
+        unsafe {
+            #[cfg(Py_3_13)]
+            return ffi::Py_IsFinalizing() != 0;
+            #[cfg(not(Py_3_13))]
+            {
+                unsafe extern "C" {
+                    fn _Py_IsFinalizing() -> std::ffi::c_int;
+                }
+                _Py_IsFinalizing() != 0
+            }
+        }
+    }
+
+    /// `on_thread_start`: create this thread's state, then detach from it.
+    pub(crate) fn keep() {
+        // SAFETY: a runtime thread starts detached, so `PyGILState_Ensure`
+        // creates a fresh state and attaches it; `PyEval_SaveThread` detaches
+        // again and leaves the gilstate counter at one, which is what keeps the
+        // state alive across later attach/release pairs on this thread.
+        unsafe {
+            if ffi::Py_IsInitialized() == 0 || finalizing() {
+                return;
+            }
+            let _ = ffi::PyGILState_Ensure();
+            KEPT.with(|kept| kept.set(ffi::PyEval_SaveThread()));
+        }
+    }
+
+    /// `on_thread_stop`: delete the state, so a runtime thread that exits (an
+    /// idle blocking-pool thread, or every thread when the runtime is dropped)
+    /// does not leave it behind. Left in place once the interpreter is
+    /// finalizing, when attaching is no longer possible.
+    pub(crate) fn release() {
+        let tstate = KEPT.with(|kept| kept.replace(std::ptr::null_mut()));
+        if tstate.is_null() {
+            return;
+        }
+        // SAFETY: `tstate` is this thread's own state from `keep`, currently
+        // detached. Re-attaching it and releasing the gilstate counter `keep`
+        // took drops the counter to zero, which clears and deletes the state.
+        unsafe {
+            if ffi::Py_IsInitialized() == 0 || finalizing() {
+                return;
+            }
+            ffi::PyEval_RestoreThread(tstate);
+            ffi::PyGILState_Release(ffi::PyGILState_STATE::PyGILState_UNLOCKED);
+        }
+    }
+}
+
+/// The multi-threaded runtime `serve` and `eval_call` run on: every thread
+/// keeps one interpreter thread state (see [`thread_state`]).
+fn python_runtime() -> PyResult<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .on_thread_start(thread_state::keep)
+        .on_thread_stop(thread_state::release)
+        .build()
+        .map_err(|e| PyRuntimeError::new_err(format!("tokio runtime: {e}")))
+}
+
 /// Bridges [`PyBridge`] onto the Python-side dispatcher object.
 struct PythonBridge {
     dispatcher: Py<PyAny>,
@@ -347,10 +427,7 @@ fn serve(py: Python<'_>, manifest_json: &str, dispatcher: Py<PyAny>, workers: us
     let bridge = Arc::new(PythonBridge { dispatcher, workers });
 
     py.detach(|| {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| PyRuntimeError::new_err(format!("tokio runtime: {e}")))?;
+        let rt = python_runtime()?;
 
         rt.block_on(async move {
             let app = App::build(manifest, bridge)
@@ -571,10 +648,7 @@ fn eval_call(
     let bridge = Arc::new(PythonBridge { dispatcher, workers });
 
     py.detach(|| {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| PyRuntimeError::new_err(format!("tokio runtime: {e}")))?;
+        let rt = python_runtime()?;
         rt.block_on(async move {
             // Prefixed as `check` and `run` prefix it, so the eval reports
             // WC101 for an app that cannot boot (through 2.9.0 it was WC001,
