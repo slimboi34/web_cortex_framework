@@ -2594,13 +2594,6 @@ def _is_sequence_type(annotation: Any) -> bool:
     )
 
 
-class _Missing:
-    __slots__ = ()
-
-
-_MISSING = _Missing()
-
-
 _SQL_TYPES = {
     int: "INTEGER",
     float: "REAL",

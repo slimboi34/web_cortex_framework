@@ -1,15 +1,27 @@
 """Dispatch of requests from the Rust runtime onto Python handlers.
 
-The Rust side hands us ``(handler_id, request, completer)`` and expects the
-completer to be called exactly once, from any thread, whenever the handler is
-done. How we get there is entirely Python's business.
+Since 2.10.0 the per-request work is native (`webcortex._core`): the runtime
+queues a request without touching the interpreter, and a pool thread binds the
+handler's parameters, calls it, encodes the result and completes the request.
+This module keeps what is Python by nature or by contract:
+
+* the classes users see and subclass (`Response`, `HTTPError`, `InvalidJSON`),
+  and the names the rest of the package and the tests import;
+* the rules the native code defers to, called from Rust wherever a value is
+  not plain: `_fallback` and `jsonable` (how Python values become JSON),
+  `collect`/`acollect` (the result caps), the response checks, the JSON-body
+  parse for unusual bodies, and every error path (`_deliver_exception`,
+  `_unsendable`, `_refused`, the behaviour settlement);
+* the event loops for async handlers, and `Dispatcher`, which builds the
+  pools and holds the native dispatcher.
 
 Three pools, chosen by handler kind:
 
 * **async handlers** go to one of N worker threads, each running its own
   asyncio event loop. On a free-threaded interpreter those loops execute
   genuinely in parallel; on a GIL build they still overlap on I/O, so the same
-  code is correct either way — just slower.
+  code is correct either way — just slower. A small feed pool hands them over,
+  so the runtime never has to attach to the interpreter to do it.
 * **sync handlers** go to a thread pool, so a blocking call can never stall an
   event loop that other requests are sharing.
 * **behaviours** go to a pool of their own. A behaviour blocks its thread
@@ -21,6 +33,9 @@ Three pools, chosen by handler kind:
 
 Every worker thread is a daemon: a handler stuck past the shutdown drain
 deadline must not keep the process alive after SIGTERM.
+
+The 2.9.1 Python implementation lives on, frozen, as the test oracle
+(``tests/oracles/bridge_2_9_1.py``).
 """
 
 from __future__ import annotations
@@ -37,7 +52,6 @@ import itertools
 import json
 import math
 import os
-import queue
 import re
 import sys
 import threading
@@ -129,95 +143,13 @@ class _LoopWorker:
         self.loop.call_soon_threadsafe(self.loop.stop)
 
 
-class _Pool:
-    """A thread pool whose threads are daemons, started as work arrives.
-
-    ``concurrent.futures.ThreadPoolExecutor`` joins its threads when the
-    interpreter exits, so one handler blocked forever kept the process alive
-    after SIGTERM no matter what the drain deadline said. These threads are
-    daemons: once the runtime has drained (or given up), the process exits.
-
-    ``limit`` caps how many tasks may be admitted at once (queued or running);
-    :meth:`try_submit` refuses past it instead of queueing. ``None`` queues
-    without bound, as an executor does. With ``limit <= size`` every admitted
-    task has a thread of its own the moment it is admitted, which is what
-    lets a task wait on another task of the same pool without deadlocking.
-    (The executor's idle accounting overcounts, so a task could sit queued
-    behind a busy thread while the pool was below its size.)
-    """
-
-    def __init__(self, size: int, name: str, *, limit: int | None = None) -> None:
-        self._size = max(1, int(size))
-        self._name = name
-        self._limit = limit
-        self._queue: queue.SimpleQueue = queue.SimpleQueue()
-        self._lock = threading.Lock()
-        # Threads waiting for work that no admitted task has claimed yet.
-        self._idle = 0
-        self._threads: list[threading.Thread] = []
-        self._admitted = 0
-        self._closed = False
-
-    @property
-    def size(self) -> int:
-        return self._size
-
-    @property
-    def admitted(self) -> int:
-        """Tasks accepted and not yet finished."""
-        return self._admitted
-
-    def try_submit(self, task: Callable[[], None]) -> bool:
-        """Queue ``task``; False when the pool is closed or at its limit."""
-        with self._lock:
-            if self._closed:
-                return False
-            if self._limit is not None and self._admitted >= self._limit:
-                return False
-            self._admitted += 1
-            # Claim an idle thread for this task, or start one, up to size;
-            # past size (unlimited pools only) the task waits its turn.
-            if self._idle > 0:
-                self._idle -= 1
-            elif len(self._threads) < self._size:
-                t = threading.Thread(target=self._work, daemon=True,
-                                     name=f"{self._name}-{len(self._threads)}")
-                self._threads.append(t)
-                t.start()
-            self._queue.put(task)
-        return True
-
-    def _work(self) -> None:
-        while True:
-            task = self._queue.get()
-            if task is None:
-                return
-            try:
-                task()
-            except BaseException:  # pragma: no cover - tasks settle their own errors
-                traceback.print_exc()
-            finally:
-                with self._lock:
-                    self._admitted -= 1
-                    self._idle += 1
-
-    def shutdown(self) -> None:
-        """Refuse new work and let idle threads end. Never waits: a thread
-        still running a handler is a daemon and does not hold the process."""
-        with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            count = len(self._threads)
-        for _ in range(count):
-            self._queue.put(None)
-
-
-# The pool is native since 2.10.0: the same accounting (pinned by the tests),
-# but its threads run a Rust loop that waits detached and takes queued work
-# without re-attaching. The class above is the 2.9.1 definition, kept until the
-# bridge clean-up; `tests/oracles/bridge_2_9_1.py` holds it for good.
-_Pool = _core.Pool  # noqa: F811
+# A thread pool whose threads are daemons, started as work arrives: native
+# since 2.10.0, with the 2.9.1 accounting (pinned by the tests). Its threads
+# are `threading.Thread` objects running a Rust loop that waits detached and
+# takes queued work without re-attaching. `limit` caps admitted work, and with
+# `limit <= size` every admitted task has a thread at once, which is what lets
+# a behaviour wait on another behaviour without wedging the pool.
+_Pool = _core.Pool
 
 
 def behaviour_limit(workers: int) -> int:
@@ -394,121 +326,11 @@ def _gated(handler: Callable[..., Any], gate: Any, completer: Any, is_async: boo
     return run
 
 
-class Request:
-    """What a handler receives.
-
-    Intentionally small. Anything that can be declared instead of computed
-    belongs in the manifest, where Rust can act on it without waking Python.
-    """
-
-    __slots__ = ("_raw", "_json")
-
-    def __init__(self, raw: dict) -> None:
-        self._raw = raw
-        self._json: Any = _UNSET
-
-    @property
-    def method(self) -> str:
-        return self._raw["method"]
-
-    @property
-    def path(self) -> str:
-        return self._raw["path"]
-
-    @property
-    def params(self) -> dict:
-        return self._raw["path_params"]
-
-    @property
-    def query(self) -> dict:
-        """One value per key; a key given twice keeps its last value."""
-        return self._raw["query"]
-
-    def query_list(self, name: str) -> list[str]:
-        """Every value given for a query key, in order: ``?tag=a&tag=b`` is
-        ``["a", "b"]``. Empty when the key is absent."""
-        pairs = self._raw.get("query_all")
-        if pairs is None:
-            value = self._raw["query"].get(name)
-            return [] if value is None else [value]
-        return [v for k, v in pairs if k == name]
-
-    @property
-    def headers(self) -> dict:
-        return self._raw["headers"]
-
-    @property
-    def body(self) -> bytes:
-        return self._raw["body"]
-
-    @property
-    def scopes(self) -> list:
-        return self._raw["scopes"]
-
-    @property
-    def user(self) -> dict:
-        """The authenticated caller: ``{id, authenticated, scopes}``."""
-        return self._raw.get("user", {"id": "anonymous", "authenticated": False, "scopes": []})
-
-
-    def json(self) -> Any:
-        """Parsed JSON body, cached. ``None`` for an empty body.
-
-        A body that is not JSON raises :class:`InvalidJSON`, which is both an
-        ``HTTPError(400)`` (so an unhandled one answers the caller with a 400
-        rather than a 500: the client sent it) and a ``ValueError`` (so code
-        that catches ``json.JSONDecodeError``'s base class keeps working).
-        """
-        if self._json is _UNSET:
-            raw = self._raw["body"]
-            try:
-                parsed = json.loads(raw) if raw else None
-            except ValueError as e:  # JSONDecodeError and UnicodeDecodeError
-                raise InvalidJSON(f"request body is not valid JSON: {e}") from None
-            except RecursionError:
-                # `[[[[…]]]]` nested past the interpreter's stack: the client's
-                # fault, so a 400 like any other unparseable body, not a 500.
-                raise InvalidJSON("request body is not valid JSON: it is nested too deeply") from None
-            if _nested_too_deeply(raw, parsed):
-                # Python 3.14's json parses far deeper than 3.12/3.13 recurse, so
-                # the limit is explicit: the same body gets the same answer on
-                # every interpreter, and handlers never see a 10,000-level list.
-                raise InvalidJSON(f"request body is not valid JSON: it is nested more than "
-                                  f"{MAX_JSON_DEPTH} levels deep") from None
-            self._json = parsed
-        return self._json
-
-    def get(self, name: str, default: Any = None) -> Any:
-        """Look a value up across path params, query string, then JSON body.
-
-        Mirrors the Rust-side resolution order so a handler and a declarative
-        route read their inputs the same way.
-        """
-        if name in self.params:
-            return self.params[name]
-        if name in self.query:
-            return self.query[name]
-        body = self.json()
-        if isinstance(body, dict) and name in body:
-            return body[name]
-        return default
-
-    def __repr__(self) -> str:
-        return f"<Request {self.method} {self.path}>"
-
-
-class _Unset:
-    __slots__ = ()
-
-
-_UNSET = _Unset()
-
-# `Request` is native since 2.10.0 (`_core.Request`): the runtime's request is
-# turned into dicts only as a handler reads them, and `json()` parses in Rust,
-# deferring anything unusual to `_parse_json_body` below. `Request(raw_dict)`
-# behaves as the class above. The class above is kept until the bridge
-# clean-up; `tests/oracles/bridge_2_9_1.py` holds it for good.
-Request = _core.Request  # noqa: F811
+# What a handler receives, native since 2.10.0 (`_core.Request`). The
+# runtime's request becomes dicts only as a handler reads them; `json()`
+# parses in Rust and leaves anything unusual to `_parse_json_body` below.
+# `Request(raw_dict)` behaves exactly as the 2.9.1 class did.
+Request = _core.Request
 
 
 class Response:
@@ -976,14 +798,6 @@ def _settle_task(task: asyncio.Task, completer: Any) -> None:
     _deliver(task.result(), completer)
 
 
-def _settle_future(future: Any, completer: Any) -> None:
-    exc = future.exception()
-    if exc is not None:
-        _deliver_exception(exc, completer)
-        return
-    _deliver(future.result(), completer)
-
-
 def _sync_task(handler: Callable[[Any], Any], req: Any, completer: Any) -> None:
     """One sync handler call on a pool thread, settled on that thread."""
     try:
@@ -1004,44 +818,10 @@ def _behaviour_task(run: Callable[[], Any], completer: Any) -> None:
     _behaviour_result(result, completer)
 
 
-def _encode_for(value: Any, completer: Any) -> tuple[int, bytes, str, list]:
-    token = _ABANDONED.set(getattr(completer, "abandoned", None))
-    try:
-        return _encode(value)
-    finally:
-        _ABANDONED.reset(token)
-
-
-def _deliver(value: Any, completer: Any) -> None:
-    try:
-        status, body, content_type, headers = _encode_for(value, completer)
-    except HTTPError as e:
-        # A generator past the result caps, or one whose caller went away.
-        _deliver_exception(e, completer)
-        return
-    except Exception as e:
-        # Logged in full; the client sees the traceback only when tracebacks
-        # are explicitly exposed, as for an exception the handler raised.
-        detail = traceback.format_exc()
-        print(f"[webcortex] handler returned a value that cannot be sent:\n{detail}",
-              file=sys.stderr, flush=True)
-        _fail(completer, f"handler returned an unserialisable value:\n{detail}" if _EXPOSE_TRACEBACKS
-              else f"handler returned a value that cannot be sent ({type(e).__name__})")
-        return
-    try:
-        completer.complete(status, body, content_type, headers)
-    except Exception:
-        # The runtime refused the response (it re-checks status and headers).
-        # Fail the request with the reason instead of leaving it to time out.
-        detail = traceback.format_exc()
-        print(f"[webcortex] response refused:\n{detail}", file=sys.stderr, flush=True)
-        _fail(completer, detail if _EXPOSE_TRACEBACKS else "handler returned a response the server could not send")
-
-
 # `_deliver(value, completer)`, native since 2.10.0: `_encode` under the
 # completer's caller check, then `completer.complete(...)` (straight into the
 # runtime for its own completer). Every failure is one of the functions below.
-_deliver = _core.deliver  # noqa: F811
+_deliver = _core.deliver
 
 
 def _unsendable(exc: Exception, completer: Any) -> None:

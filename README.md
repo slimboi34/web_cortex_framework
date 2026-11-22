@@ -566,7 +566,7 @@ tested, the known limits, and what v2 added to the surface.
 
 ## Status
 
-v2.9.1. Working and tested: the manifest IR, router, native ops (static /
+v2.10.0. Working and tested: the manifest IR, router, native ops (static /
 query / proxy / page / files / flow), the free-threaded Python bridge,
 authentication and scopes, rate limiting, CORS, security headers, graceful
 shutdown, Behaviours with concurrent leaves, the agent runtime with handoffs,
@@ -585,10 +585,15 @@ planned stress test of 2.8: 70 defects fixed or documented, three of them high
 severity (see the [changelog](CHANGELOG.md) and the review in
 [SECURITY.md](SECURITY.md)). 2.9.1 fixes what machine-driven testing of 2.9.0
 found: about 1.2 million fuzzed requests, a differential test of the output
-validator against `jsonschema`, and property and mutation tests.
-**1,442 tests** (369 Rust, including 28 property tests, and 1,073 Python, including a 54-test
-adversarial suite, property and mutation-killing tests, and offline end-to-end suites that
-drive the whole agent stack over HTTP), clippy clean.
+validator against `jsonschema`, and property and mutation tests. 2.10 moves the
+per-request bridge into Rust, held byte-for-byte to the 2.9.1 Python by
+differential tests: small Python routes now run within 1.1–1.5x of a native
+route under load (2.9.1: 3.5–4.6x), free-threaded 3.14t is as fast as the GIL
+build, and Python load no longer stalls native routes (measured in
+[DESIGN.md](DESIGN.md#the-bridge-measured-2100)).
+**1,572 tests** (382 Rust, including 29 property tests, and 1,190 Python, including a 54-test
+adversarial suite, property, differential and mutation-killing tests, and offline end-to-end
+suites that drive the whole agent stack over HTTP), clippy clean.
 
 Not yet: Postgres, token-level SSE streaming, durable agent runs that survive a
 restart. See [DESIGN.md](DESIGN.md) for the roadmap, honest risk grading, and —

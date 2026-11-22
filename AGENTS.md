@@ -54,11 +54,15 @@ crates/webcortex-core/     Rust runtime: router, server, auth, db, mcp, openapi,
                            run traces and the OTLP exporter (trace.rs), the output
                            schema checker (schema.rs), cassettes (agent/replay.rs)
 crates/webcortex-py/       PyO3 bindings. Compiles to webcortex._core. The
-                           behaviour ctx lives in behaviour.rs
+                           behaviour ctx lives in behaviour.rs; the per-request
+                           bridge (2.10) in dispatch.rs, pool.rs, request.rs,
+                           jsonparse.rs, bind.rs, coerce.rs, encode.rs, pyjson.rs
+                           (§12, "The bridge")
 python/webcortex/          The Python package users import
   __init__.py                public exports + __version__
   app.py                     the WebCortex class — the whole declarative API
-  _bridge.py                 Request / Response / HTTPError / Dispatcher
+  _bridge.py                 Response / HTTPError / Dispatcher facade, and the
+                             Python rules the native bridge defers to
   schema.py                  type annotation → JSON Schema
   contextpack.py             `webcortex context`: the app described for a model
   errors.py                  the error catalogue, read from _core (never a second copy)
@@ -68,11 +72,14 @@ python/webcortex/          The Python package users import
   starters.py                templates used by `webcortex new`
 tests/                     pytest. test_pentest.py and test_security.py are
                            adversarial and should not be weakened to pass.
+                           oracles/bridge_2_9_1.py is the frozen 2.9.1 bridge
+                           that test_bridge_differential.py compares against
                            test_orchestration.py drives the whole agent stack
                            over HTTP against the offline fake provider
 docs/                      MkDocs site (built with --strict; see §10)
 examples/hello/            a complete app exercising every subsystem
 benchmarks/diagnostics/    the failure-reporting benchmark (2.4.0 vs current), RESULTS.md
+benchmarks/bridge/         the bridge benchmark protocol (runab.py's docstring)
 scout/                     a local-model reviewer for this repository (§13)
 ```
 
@@ -907,6 +914,15 @@ arrays, NaN/±inf as `null` (strict JSON has no spelling for them), and a
 reference cycle is a refused response rather than a crash. Behaviour results
 go through the same rules before they cross into Rust.
 
+Since 2.10 the encoder itself is native (`_core.encode_response`, which
+`_bridge._encode` names), byte-identical to
+`json.dumps(payload, default=_fallback, allow_nan=False)` with the
+`jsonable` second pass, and its depth limit is a fixed 1,000 levels. The
+rules stay in Python: change `_fallback`, never a Rust copy of it. The few
+types the encoder answers without calling `_fallback` (exact dates, `Decimal`,
+and `UUID`/enum/dataclass values that define none of its hooks) follow its
+rules exactly; `tests/test_bridge_differential.py` holds them to it.
+
 ---
 
 ## 10. The CLI
@@ -1132,6 +1148,54 @@ cargo audit
 Clippy warnings are errors in CI. A warning nobody fails on is a warning nobody
 reads.
 
+### The bridge (2.10)
+
+How a Python route runs, since 2.10.0. Runtime (tokio) threads never attach
+to the interpreter in steady state: `PythonBridge::submit` moves the request
+into a pool's queue and awaits a oneshot (`dispatch.rs`). The pools
+(`pool.rs`) are `threading.Thread(daemon=True)` objects whose target is a
+Rust loop: wait detached, attach, run, take the next queued job without
+detaching (up to 64 jobs or 0.5 ms). On the pool thread a sync handler is
+bound (`bind.rs`, `coerce.rs`), called, encoded (`encode.rs`, `pyjson.rs`) and
+completed; a typed handler that takes no `Request` gets no `Request` object.
+Async handlers go to their event loop from a small feed pool; behaviours are
+admitted on the runtime thread and run the Python `_behaviour_task`.
+
+Rust takes the hot success path; every cold or error path calls the existing
+Python function (`_deliver_exception`, `_unsendable`, `_refused`,
+`_parse_json_body`, `_fallback`, `jsonable`, `schema._coerce` for an
+annotation that did not resolve at boot). "Exact builtin fast path, otherwise
+ask Python": Rust handles only cases whose equivalence is provable. Python
+`_bridge` stays the facade, so the names tests and users import still work.
+
+Rules for changing it:
+
+- Equivalence is tested, not argued. `tests/oracles/bridge_2_9_1.py` is the
+  frozen 2.9.1 bridge; `tests/test_bridge_differential.py` compares it with the
+  current build on random and canned inputs (encode, JSON bodies, coercion,
+  binding and dispatch). Run it with `WEBCORTEX_DIFF_EXAMPLES=100000` before a
+  release that touches the bridge, under an RSS watchdog. Do not edit the
+  oracle; a behaviour change is a deliberate, documented difference.
+- Never write a Rust copy of an error message Python can produce: call the
+  Python function (`HTTPError(422, …)`'s text is made in Python, once; the
+  WC215 behaviour refusal is made by `Dispatcher` at boot).
+- Locking (the new class of bug; `pool.rs` has them at the top): no Python
+  and no blocking under the queue mutex; condvar waits only while detached;
+  decide "start a thread" under the lock and start it after; set `closed`
+  under the mutex, then notify all; never run Python inside a std `OnceLock`
+  or mutex (use `PyOnceLock`); a worker that wakes while the interpreter is
+  finalizing parks instead of re-attaching; a worker takes one job at a time,
+  and only when free.
+- New pyclasses must be `frozen` and `Sync` (the module is
+  `gil_used = false`). Iterate with PyO3's safe iterators; take a snapshot
+  (`PyDict_Items`, as CPython's own encoder does) when user code may run
+  during the walk.
+- `_core._runtime_attaches()` counts runtime-thread attaches by reason
+  (`thread_start`, `cold`); `tests/test_bridge_native.py` checks it.
+- Benchmarks follow `benchmarks/bridge/runab.py`'s protocol (release build,
+  old and new in the same session, five interleaved rounds, both 3.13 and
+  3.14t), or they are not quoted.
+
 ### Rules that CI enforces, so you may as well know them up front
 
 - **Docs build with `--strict`.** Every page listed in `mkdocs.yml` nav must
@@ -1163,11 +1227,12 @@ reads.
   build pass. They encode the security guarantees the README makes.
 - Do not embed a credential anywhere in a manifest, an example, or a test
   fixture. Use `*_env` parameters that name a variable.
-- Do not add a smoke check that imports `webcortex` without touching `_core`.
-  `webcortex.free_threaded()` lives in `_bridge.py` and only reads
-  `sys._is_gil_enabled`, so it passes cleanly on a build whose native module
-  cannot load at all. That false negative cost several hours; the explicit
-  `from webcortex import _core` in `ci.yml` exists to prevent a repeat.
+- Do not add a smoke check that only calls `webcortex.free_threaded()`. It
+  reads `sys._is_gil_enabled`, so it says nothing about the native module.
+  Through 2.9 it passed cleanly on a build whose `_core` could not load at
+  all, which cost several hours; since 2.10 `import webcortex` itself needs
+  `_core` (the bridge is native), and the explicit `from webcortex import
+  _core` in `ci.yml` still reports the reason on one line.
 - Do not make `json_schema_for` raise on unknown types (§9).
 - Do not remove `max_steps` / `token_budget` bounds from behaviours (§7).
 - Do not add a route kind that re-enters the dispatcher without passing

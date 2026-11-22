@@ -3,6 +3,99 @@
 Notable changes per release. Versions follow [semantic versioning](https://semver.org); before 2.0, minor
 bumps could contain breaking changes.
 
+## [2.10.0] — 2026-11-22
+
+The per-request bridge between the Rust runtime and Python handlers is native. In 2.9.1 a
+trivial Python route spent about 2.5 µs running Python and about 13 µs on the hand-off around
+it: a tokio thread attached to the interpreter, built the request as dicts, and called a
+Python dispatcher, whose pool thread bound the parameters and encoded the result in Python.
+Now the runtime queues the request without touching the interpreter, and a pool thread binds,
+calls, encodes and completes it in Rust. Everything a value-dependent rule decides is still the
+Python code that defined it in 2.9.1 (`_fallback`, `jsonable`, `schema._coerce` for an
+annotation that does not resolve at boot, every error path), and the results are held to 2.9.1
+byte for byte by differential tests against a frozen copy of the 2.9.1 bridge. No public API,
+decorator, manifest field, WC code or message changes.
+
+### Performance
+
+Measured with `benchmarks/bridge/` (release builds, `ab -k -n 20000`, five interleaved rounds
+with the published 2.9.1 wheel in the same session, 10-core arm64 Mac); the full table is in
+DESIGN.md §2, "The bridge, measured".
+
+- **Small synchronous Python routes run within 1.1–1.5x of a native route** at concurrency 32
+  (2.9.1: 3.5–4.6x): 49.5k → 156.5k req/s for a small dict, 36.9k → 139.8k with six typed
+  parameters, 37.0k → 155.8k with a JSON body bound to four parameters (CPython 3.13). At
+  concurrency 1 a small-dict route answers in 34.7 µs (41.7 µs).
+- **Free-threaded 3.14t is as fast as the GIL build**: the same routes went from 6–18k req/s
+  to 111–149k. Part of this ships alone as the first commit of the series (each runtime thread
+  keeps one interpreter thread state instead of creating and destroying one per call).
+- **Python load no longer stalls native routes**: with a heavy Python route loaded at
+  concurrency 32, a native route kept 82% of its throughput on 3.13 (2.9.1: 14%). On 3.14t it
+  kept 57% (2.9.1: 7%), the rest being CPU taken by Python threads that really run in parallel.
+- `async def` routes gain less (1.7x at concurrency 32; 5% at concurrency 1), since the
+  event-loop wake dominates; a route returning 100 dicts gains about 2x.
+- The standing claim that native routes run "roughly 1.7–2x" the Python bridge is withdrawn:
+  this session measured 3.5–4.6x for 2.9.1 at concurrency 32.
+
+### Changed
+
+- **`Request` is a native class** (`webcortex._core.Request`, still `webcortex.Request` and
+  `webcortex._bridge.Request`, now with `__module__ == "webcortex"`). `Request(raw_dict)`
+  behaves exactly as before, it can be subclassed, and `_raw` still reads the request dict. For
+  the runtime's own requests, `params`, `query`, `headers`, `user`, `scopes` and `body` become
+  Python objects on first access (and are kept, so identity and changes behave as before); a
+  typed handler that takes no `Request` gets none at all.
+- **Tracebacks for errors raised while binding parameters, encoding a result or dispatching no
+  longer show `_bridge.py` frames** (nor the `sync_handler`/`call` wrapper frames of
+  `_bind_handler`), and on 3.14 an error raised from a `_fallback` hook while encoding no
+  longer carries `json`'s "when serializing …" notes. Visible in the log, and to a client only
+  with `WEBCORTEX_DEBUG_ERRORS`.
+- **Annotations of dataclass and `TypedDict` parameters are read once**, when the `Dispatcher`
+  is built (at boot), when they resolve then; one that does not resolve at boot is still read
+  per request, as before.
+- **A valid JSON body nested past 512 levels gets the same message on every interpreter**:
+  "request body is not valid JSON: it is nested more than 512 levels deep". On 3.12/3.13 a body
+  nested past the C recursion limit (about 1,000 levels) used to say "it is nested too deeply".
+  Still a 400 (`WC205`).
+- **The response encoder's depth limit is a fixed 1,000 levels** (a deeper result is refused,
+  as before, with `RecursionError` in the log); 2.9.1's limit depended on the interpreter and
+  the thread's C stack.
+- **Async handlers are handed to their event loop from a small pool of their own**
+  (`webcortex-feed-N` threads, one per loop, started as needed), so the runtime never has to
+  attach to the interpreter to start one.
+- `import webcortex` needs the compiled extension (`_bridge` imports `_core`); it already did
+  for anything useful.
+- `webcortex._core.serve` and `eval_call` (private) require a `webcortex._bridge.Dispatcher`.
+- `schema.coercion_plan(annotation)` is new public API in `webcortex.schema`: the
+  annotation's half of `coerce`, as a plain tuple tree.
+
+### Unchanged on purpose
+
+Kept from 2.9.x and pinned by the unmodified suite: the separate, capped behaviour pool and
+`WC215`; bounded `ctx.*` waits and the deadline grace; daemon threads and a `shutdown()` that
+never waits; actuator checks at start (423/504); `MAX_JSON_DEPTH`; coercion that never raises
+and never loses information; the result caps (`WC406`) and closing a generator given up on;
+abandoned queued handlers still run; parameters are converted, not validated; the generator
+two-pass quirk of the `jsonable` retry; tracebacks hidden unless `WEBCORTEX_DEBUG_ERRORS`.
+
+### Tests
+
+- `tests/oracles/bridge_2_9_1.py` (test-only, never shipped) is the 2.9.1 bridge, frozen, and
+  `tests/test_bridge_differential.py` compares it with the current build: encoding (200,000
+  random payloads plus a 109x9 grid and every `Response` shape), request bodies (100,000
+  generated and byte-mutated bodies plus a 103-case corpus), coercion (100,000 annotation and
+  value pairs plus a 57x170 grid), binding and dispatch (20,000 random requests plus ~120 canned
+  ones over 13 handler shapes), and property tests. The suite runs it at 200 examples per test;
+  `WEBCORTEX_DIFF_EXAMPLES` raises that.
+- `tests/test_bridge_native.py`: runtime threads attach only to start pool threads
+  (`_core._runtime_attaches()`); a result another thread mutates while it is encoded never
+  crashes; a 1,000-deep list encodes on a pool thread and 1,001 levels is refused.
+- Rust unit tests and a proptest for the pool's accounting (carrying the intent of the 2.9.1
+  mutation killers for `_Pool`, whose Python body no longer exists), the escapes and the
+  integer formatting.
+- All 1,073 tests of 2.9.1 pass unmodified on 3.12, 3.13, 3.14 and 3.14t; 41 of 41 user
+  workflows pass with every result body identical to a 2.9.1 run.
+
 ## [2.9.1] — 2026-11-22
 
 Fixes from machine-driven testing of the published 2.9.0 wheel. Where 2.9.0 came from people

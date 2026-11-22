@@ -63,14 +63,17 @@ Everything else in this document is downstream of those five ideas.
 
 ## 2. What exists and has been measured
 
-Working today, with **369 Rust tests and 1,073 Python tests** passing and clippy
-clean (as of 2.9.1):
+Working today, with **382 Rust tests and 1,190 Python tests** passing and clippy
+clean (as of 2.10.0):
 
 **Runtime**
 - Manifest IR, boot-time validation, method-partitioned radix router
 - Native ops: `Static`, `Query` (SQLite via sqlx), `Proxy`, `Page` (minijinja),
   `Files`
-- Python bridge over PyO3 onto a free-threaded interpreter worker pool
+- Python bridge over PyO3 onto a free-threaded interpreter worker pool. Since
+  2.10 the runtime queues a request without touching the interpreter, and
+  binding, coercion, request parsing and response encoding run in Rust on the
+  pool thread (measured below)
 - Graceful shutdown with connection draining; per-request timeouts
 
 **Security**
@@ -150,14 +153,56 @@ CPU-bound Python handler, scaling with concurrency:
 - The **throughput table is not yet a meaningful comparison.** Both builds land
   at 25–33k req/s for I/O-shaped routes, and the GIL build is nominally *higher*
   on some rows. That is a strong hint the ~30k ceiling belongs to the stdlib
-  load generator, not to either server. The honest claim from this data is
-  narrow: *native routes sustain roughly 1.7–2x the throughput of the Python
-  bridge path within a build.* The absolute ceiling is unmeasured, and claiming a
-  number against Django or FastAPI would require `wrk`/`oha` and a tuned host.
-  That benchmark is owed before any performance marketing.
+  load generator, not to either server. The native-versus-Python ratio this
+  section used to quote ("roughly 1.7–2x") is superseded by the bridge
+  measurements below. The absolute ceiling is unmeasured, and claiming a number
+  against Django or FastAPI would require `wrk`/`oha` and a tuned host. That
+  benchmark is owed before any performance marketing.
 - Free-threading costs single-thread speed (the well-known ~5–10% CPython
   penalty, visible in the concurrency-1 rows). It wins only when you are
   actually concurrent — which a server is.
+
+### The bridge, measured (2.10.0)
+
+The protocol in `benchmarks/bridge/runab.py`: release builds (fat LTO), `ab -k
+-n 20000` at concurrency 32 and 1, the ten routes of `benchapp.py`, five rounds
+with the published 2.9.1 wheel and the 2.10.0 build interleaved in the same
+session, medians, server logs to `/dev/null`. 10-core arm64 Mac, CPython
+3.13.13 and 3.14.4t. Zero failed requests. Requests per second:
+
+| Route | 3.13, c=32: 2.9.1 → 2.10.0 | 3.14t, c=32: 2.9.1 → 2.10.0 | 3.13, c=1: 2.9.1 → 2.10.0 |
+|---|---:|---:|---:|
+| native (static) | 170,920 → 173,570 | 160,862 → 161,560 | 38,250 → 37,740 |
+| Python, small dict | 49,451 → 156,539 | 17,738 → 148,532 | 23,988 → 28,840 |
+| Python, takes `Request` | 49,666 → 155,767 | 10,100 → 144,119 | 24,043 → 28,931 |
+| Python, `async def` | 43,549 → 74,804 | 7,050 → 83,602 | 13,045 → 13,712 |
+| Python, 6 typed params | 36,894 → 139,799 | 7,176 → 135,811 | 19,312 → 27,179 |
+| Python, JSON body → 4 params | 37,025 → 155,806 | 6,603 → 139,330 | 18,939 → 27,375 |
+| Python, `req.json()` | 45,798 → 117,148 | 6,708 → 141,113 | 21,544 → 27,260 |
+| Python, returns a dataclass | 40,605 → 148,245 | 6,323 → 111,161 | 21,138 → 27,900 |
+| Python, same data as a dict | 48,416 → 151,773 | 6,323 → 141,402 | 23,613 → 28,920 |
+| Python, list of 100 dicts | 13,129 → 25,230 | 6,016 → 26,208 | 10,906 → 14,662 |
+
+What this supports, and no more:
+
+- **Small synchronous Python routes now run within 1.1–1.5x of a native
+  route** at concurrency 32, on both builds (2.9.1, measured in the same
+  session: 3.5–4.6x on 3.13), and within 1.3–1.4x at concurrency 1 (2.9.1:
+  1.6–2.0x). `ab` is single-threaded, so the native figure at concurrency 32 is
+  bound by the client: the true ratio is at least the one quoted, and the
+  Python routes are now close to that client limit too.
+- **Free-threaded 3.14t is no longer 7x slower than the GIL build** for Python
+  routes: 6–18k req/s became 111–149k.
+- `async def` routes gain less (1.7x on 3.13 at concurrency 32; c=1 latency
+  76.7 → 72.9 µs), because the event-loop wake dominates; payload-heavy routes
+  (100 dicts) gain about 2x, because building and encoding the payload is
+  real work.
+- **Python load no longer stalls native routes on a GIL build.** With `/py/big`
+  loaded at concurrency 32, a native route kept 82% of its throughput (2.9.1:
+  14%), because runtime threads no longer wait for the interpreter. On 3.14t it
+  kept 57% (2.9.1: 7%): there the Python threads really run in parallel and
+  take CPU from everything else on the box (71% with two workers instead of
+  ten), which is sharing, not a stall.
 
 ---
 

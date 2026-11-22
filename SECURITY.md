@@ -536,6 +536,62 @@ comparison, real providers, the proxy against a live upstream, approvals over MC
 on an open WebSocket, soak runs longer than 20 minutes, Linux and Windows, and mutation
 testing of the Rust code.
 
+## Review — 2.10.0 (the native bridge)
+
+2.10.0 moves the per-request bridge from Python into Rust: the worker pool, the `Request`
+object, request-body parsing, typed-parameter binding and coercion, response encoding and the
+dispatch path. The HTTP surface, the manifest, auth and every WC code are unchanged; what is
+new is Rust code that reads client input (the JSON body, path and query values) and Python
+objects a handler returns, and a new class of bug, the interaction of locks with the
+interpreter.
+
+**Request bodies.** The parser builds Python objects with an explicit stack (100,000 brackets
+cost memory, not C stack), never invents an error message, and defers anything unusual to the
+2.9.1 Python parse: any syntax error, invalid UTF-8 (covering BOMs, UTF-16/32 and
+`surrogatepass` input), `NaN`/`Infinity`, lone surrogates, raw control characters, and integers
+Python refuses (the 4,300-digit limit). `MAX_JSON_DEPTH` still holds: past 512 levels nothing
+more is built, the rest is only checked, and a valid body is a 400 (`WC205`) with the same
+message on every interpreter. Differentially tested against the 2.9.1 parse on 100,000
+generated and byte-mutated bodies and a 103-case corpus (deep, huge-integer, encoding and
+surrogate cases).
+
+**Encoding.** The encoder walks with its own stack and refuses more than 1,000 levels with a
+`RecursionError` (a refused response, as before), so a pool thread's C stack, which is smaller
+on some platforms, is never the limit. Cycles are refused as before. Dicts are walked from a
+snapshot of their items, as CPython's own encoder does, so a result another thread changes
+while it is encoded gives some consistent JSON or a refused response, never a crash
+(`tests/test_bridge_native.py`, run on 3.14t). Tracebacks still reach a client only with
+`WEBCORTEX_DEBUG_ERRORS`. Differentially tested against 2.9.1 on 200,000 random payloads
+(subclasses, hooks, NaN, odd keys, cycles, generators, every `Response` shape) plus a grid.
+
+**Coercion** still never raises what it swallowed and never loses information (property
+tests; 100,000 random annotation and value pairs against the 2.9.1 `coerce`). Every user
+class it constructs is a Python call, as before.
+
+**Locking.** The rules, written at the top of `pool.rs` and reviewed against every lock in
+the crate: no Python call and no blocking while the queue mutex is held; condvar waits only
+while detached from the interpreter; "start a thread" is decided under the lock and done
+after it (holding it across `Thread.start()` would let a second thread block on the mutex
+while holding the GIL); `closed` is set under the mutex and then every waiter notified; no
+Python inside a std `OnceLock` or mutex (`PyOnceLock` instead); a worker woken while the
+interpreter is finalizing parks rather than re-attaching (3.12/3.13 would `pthread_exit`
+through Rust frames); a worker takes one job at a time, and only when free, so with
+`limit <= size` every admitted behaviour has a thread at once and WC215 still refuses the
+rest. The pool's accounting is a plain struct with unit tests and a proptest against a model
+of its threads; a 100,000-task stress (16 submitters, capped and uncapped pools) is exact on
+3.13 and 3.14t.
+
+**Runtime threads.** They no longer wait for the interpreter in steady state, so Python load
+can no longer stall native routes, health checks or MCP. They attach only to start a pool
+thread (at most `size` times per pool), and on two cold paths (a refusal while shutting down,
+an unknown handler); `_core._runtime_attaches()` counts both. Each keeps one interpreter thread
+state for its life (also the fix for free-threaded 3.14t throughput), released when the thread
+ends.
+
+**Not tested here:** coverage-guided fuzzing of the new Rust parser and encoder (they were
+tested differentially and by property instead), Linux and Windows (the 1,000-deep encode on a
+pool thread is the case most likely to differ there), and mutation testing of the Rust code.
+
 ## Reporting
 
 Report a vulnerability privately through

@@ -209,7 +209,7 @@ or `@app.route(method, path)`.
 | `req.query_list(name)` | `list[str]` | Every value of a query key, in order (`?tag=a&tag=b`) |
 | `req.headers` | `dict` | Lower-cased keys |
 | `req.body` | `bytes` | Raw |
-| `req.json()` | `Any` | Parsed and cached. A body that is not JSON, or (since 2.9) is nested too deeply to parse, raises a `ValueError` that answers 400 `WC205` if you let it propagate |
+| `req.json()` | `Any` | Parsed and cached. A body that is not JSON, or (since 2.9) is nested more than 512 levels deep, raises a `ValueError` that answers 400 `WC205` if you let it propagate |
 | `req.user` | `dict` | `{id, authenticated, scopes}` |
 | `req.scopes` | `list` | Convenience |
 | `req.get(name, default)` | `Any` | Path → query → body |
