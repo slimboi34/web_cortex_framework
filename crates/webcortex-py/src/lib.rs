@@ -6,6 +6,7 @@
 //! free-threaded interpreter workers and calls back into [`Completer`].
 
 mod behaviour;
+mod pool;
 
 use behaviour::{BehaviourContext, BehaviourHalted, json_to_py, py_to_json};
 use webcortex_core::{App, Manifest, WebCortexRequest, WebCortexResponse, PyBridge};
@@ -737,6 +738,7 @@ fn _core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Completer>()?;
     m.add_class::<ValueCompleter>()?;
     m.add_class::<BehaviourContext>()?;
+    m.add_class::<pool::Pool>()?;
     m.add("BehaviourHalted", py.get_type::<BehaviourHalted>())?;
     m.add_function(wrap_pyfunction!(serve, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_manifest, m)?)?;

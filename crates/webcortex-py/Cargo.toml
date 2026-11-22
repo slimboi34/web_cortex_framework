@@ -30,6 +30,10 @@ futures.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
+[dev-dependencies]
+# The pool's state machine (src/pool.rs), tested without an interpreter.
+proptest = { version = "1", default-features = false, features = ["std", "bit-set"] }
+
 [build-dependencies]
 # Only for `use_pyo3_cfgs` (see build.rs); the same release pyo3 resolves to.
 pyo3-build-config = "0.29.2"

@@ -2844,6 +2844,7 @@ version = "2.9.1"
 dependencies = [
  "bytes",
  "futures",
+ "proptest",
  "pyo3",
  "pyo3-build-config",
  "serde_json",

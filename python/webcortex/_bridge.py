@@ -47,6 +47,8 @@ import uuid
 from collections.abc import Iterable, Mapping
 from typing import Any, Callable, Sequence
 
+from . import _core
+
 __all__ = ["Dispatcher", "free_threaded", "default_worker_count"]
 
 # Tracebacks go to the log always, and to the client only when explicitly
@@ -209,6 +211,13 @@ class _Pool:
             count = len(self._threads)
         for _ in range(count):
             self._queue.put(None)
+
+
+# The pool is native since 2.10.0: the same accounting (pinned by the tests),
+# but its threads run a Rust loop that waits detached and takes queued work
+# without re-attaching. The class above is the 2.9.1 definition, kept until the
+# bridge clean-up; `tests/oracles/bridge_2_9_1.py` holds it for good.
+_Pool = _core.Pool  # noqa: F811
 
 
 def behaviour_limit(workers: int) -> int:
