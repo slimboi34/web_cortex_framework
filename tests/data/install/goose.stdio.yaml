@@ -1,0 +1,9 @@
+extensions:
+  "acme":
+    type: "stdio"
+    name: "acme"
+    enabled: true
+    cmd: "uvx"
+    args: ["--from", "acme-tools==1.2.0", "acme", "mcp", "serve"]
+    env_keys: ["ACME_API_TOKEN"]
+    timeout: 300

@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "acme": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "acme-tools==1.2.0",
+        "acme",
+        "mcp",
+        "serve"
+      ],
+      "env": {
+        "ACME_API_TOKEN": "${ACME_API_TOKEN}"
+      }
+    }
+  }
+}

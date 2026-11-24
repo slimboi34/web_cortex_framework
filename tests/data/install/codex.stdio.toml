@@ -1,0 +1,4 @@
+[mcp_servers.acme]
+command = "uvx"
+args = ["--from", "acme-tools==1.2.0", "acme", "mcp", "serve"]
+env_vars = ["ACME_API_TOKEN"]

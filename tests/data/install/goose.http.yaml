@@ -1,0 +1,8 @@
+extensions:
+  "acme":
+    type: "streamable_http"
+    name: "acme"
+    enabled: true
+    uri: "https://acme.example.com/mcp"
+    env_keys: ["ACME_MCP_TOKEN"]
+    timeout: 300
