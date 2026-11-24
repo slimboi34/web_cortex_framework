@@ -275,7 +275,9 @@ hundred refused requests (one log line each); documented under what is not prote
 `test_definitions_lock.py` covers the digest, the lock and the manifest's `definitions`.
 From Jongo with the shared files: `test_guard_redos.py` (every pattern in the shared files, and
 the traceback scrub, linear on adversarial input) and `test_mutation_killers_guard.py`; the
-vectors add `redaction_time` and `redaction_long`.
+vectors add `redaction_time` and `redaction_long`. `test_guard_mapping_killers.py` kills the
+mutants of `guard/__init__.py` that survived a mutation pass (the status of each refusal, checked
+against the error catalogue, hints, `retryable`, `retry_after`, `replace()` outside tests).
 
 New: `test_agent_surfaces_api.py`, `test_mcp_protocol.py`, `test_mcp_reach.py`,
 `test_mcp_testclient.py`, `test_mcp_stdio.py`, `test_mcp_progress.py`, `test_mcp_cli.py`,

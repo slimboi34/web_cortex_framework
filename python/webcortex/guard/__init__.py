@@ -69,7 +69,7 @@ CODES: dict[tuple[str, str], str] = {
 #: The HTTP status a refusal is answered with, when it is the same for every reason of a code.
 _STATUS = {"WC700": 403, "WC701": 403, "WC702": 403, "WC703": 403, "WC707": 403, "WC708": 403, "WC709": 413,
            "WC710": 403, "WC711": 403, "WC719": 403, "WC720": 404, "WC721": 503, "WC722": 400, "WC106": 503,
-           "WC101": 500, "WC203": 504, "WC204": 413, "WC216": 504, "WC217": 502, "WC716": 502, "WC717": 429}
+           "WC101": 500, "WC203": 504, "WC204": 413, "WC217": 502, "WC716": 502, "WC717": 429}
 
 #: A hint per reason, naming the declaration that would allow the call (principle P2); the
 #: catalogue hint of the code otherwise.
