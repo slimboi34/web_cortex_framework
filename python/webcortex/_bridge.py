@@ -62,7 +62,10 @@ from collections.abc import Iterable, Mapping
 from typing import Any, Callable, Sequence
 
 from . import _core
-from ._redact import scrub as _scrub
+from .guard._core import REDACTOR as _REDACTOR
+
+#: Tracebacks are masked by the shared redactor (registered secrets, credential shapes; linear).
+_scrub = _REDACTOR.scrub
 
 __all__ = ["Dispatcher", "free_threaded", "default_worker_count"]
 

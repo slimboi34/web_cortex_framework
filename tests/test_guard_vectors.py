@@ -168,3 +168,26 @@ def test_every_runtime_vector_has_a_test():
         assert f'"{case["case"]}"' in http_tests, f"no test for the redirect vector {case['case']}"
     for case in VECTORS["path_runtime"]:
         assert f'"{case["case"]}"' in fs_tests, f"no test for the path vector {case['case']}"
+
+
+@pytest.mark.parametrize("case", VECTORS["redaction_time"]["cases"], ids=lambda c: f"{c['unit'][:20]}x{c['times']}")
+def test_redaction_is_linear_on_adversarial_input(case):
+    import time
+
+    text = (case["unit"] + " " * case.get("pad", 0)) * case["times"]
+    redactor = core.Redactor()
+    redactor.add("X", "registered-secret-0123456789")
+    started = time.perf_counter()
+    redactor.scrub(text)
+    assert time.perf_counter() - started < VECTORS["redaction_time"]["max_seconds"]
+
+
+@pytest.mark.parametrize("case", VECTORS["redaction_long"]["cases"], ids=lambda c: c["prefix"][:24])
+def test_a_long_secret_is_masked_whole(case):
+    secret = case["char"] * case["length"]
+    text = case["prefix"] + secret + case["suffix"]
+    shown = core.Redactor().scrub(text)
+    if case.get("user"):  # a long user name: the password after it is what must go
+        assert "pw12345" not in shown
+    else:
+        assert case["char"] * 16 not in shown, shown[:200]

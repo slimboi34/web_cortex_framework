@@ -66,14 +66,14 @@ _DEFAULT_DECLARATIONS = {"upstream": ["upstream"], "files": ["files"], "program"
 _ALLOW = re.compile(r"#\s*guard:\s*allow\s+([A-Za-z0-9_,\s]+?)(?:\s+(.*?))?\s*$")
 _SECRET_NAME = re.compile(r"(?i)(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?)$")
 _CREDENTIAL_LITERAL = re.compile(r"(?:\bsk-[A-Za-z0-9_\-]{16,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bxox[abposr]-[A-Za-z0-9-]{10,}"
-                                 r"|\bAKIA[0-9A-Z]{16}\b|-----BEGIN [A-Z ]*PRIVATE KEY-----)")
+                                 r"|\bAKIA[0-9A-Z]{16}\b|-----BEGIN [A-Z ]{0,64}PRIVATE KEY-----)")
 _INSTRUCTION = [
-    (re.compile(r"(?i)\bignore\s+(?:all|any)\s+(?:the\s+)?(?:previous|prior|above|earlier)"), "says to ignore previous "
+    (re.compile(r"(?i)\bignore\s{1,16}(?:all|any)\s{1,16}(?:the\s{1,16})?(?:previous|prior|above|earlier)"), "says to ignore previous "
                                                                                               "instructions"),
-    (re.compile(r"(?i)\bdo\s+not\s+(?:tell|mention|reveal|inform|show)\b"), "tells the model to keep something back"),
-    (re.compile(r"(?i)<\s*/?\s*system\s*>"), "contains a <system> tag"),
-    (re.compile(r"(?i)<\s*/?\s*(?:instructions|important)\s*>"), "contains an <instructions>/<important> tag"),
-    (re.compile(r"(?i)\byou\s+must\b"), "gives the model an order (\"you must\")"),
+    (re.compile(r"(?i)\bdo\s{1,16}not\s{1,16}(?:tell|mention|reveal|inform|show)\b"), "tells the model to keep something back"),
+    (re.compile(r"(?i)<\s{0,16}/?\s{0,16}system\s{0,16}>"), "contains a <system> tag"),
+    (re.compile(r"(?i)<\s{0,16}/?\s{0,16}(?:instructions|important)\s{0,16}>"), "contains an <instructions>/<important> tag"),
+    (re.compile(r"(?i)\byou\s{1,16}must\b"), "gives the model an order (\"you must\")"),
     (re.compile(r"[A-Za-z0-9+/=_-]{200,}"), "contains a blob of over 200 base64-like characters"),
 ]
 _INVISIBLE = re.compile("[\U000E0000-\U000E007F‪-‮⁦-⁩​-‏⁠-⁤﻿"
@@ -195,10 +195,11 @@ def _dependencies(text: str):
             return None
         deps = (data.get("project") or {}).get("dependencies")
         return [str(d) for d in deps] if isinstance(deps, list) else None
-    match = re.search(r"(?ms)^\[project\]\s*$(.*?)(?=^\[|\Z)", text)
+    match = re.search(r"(?ms)^\[project\][ \t]{0,64}$(.*?)(?=^\[|\Z)", text)
     if not match:
         return None
-    block = re.search(r"(?ms)^dependencies\s*=\s*\[(.*?)\]", match.group(1))
+    # the list ends at the "]" that closes its line, not at an extra's "]" (jongo[fast]>=0.9)
+    block = re.search(r"(?ms)^dependencies[ \t]{0,64}=[ \t]{0,64}\[(.*?)\][ \t]{0,64}(?:#[^\n]*)?$", match.group(1))
     if not block:
         return None
     return re.findall(r"[\"']([^\"']+)[\"']", block.group(1))

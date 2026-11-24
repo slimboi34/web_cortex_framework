@@ -101,15 +101,23 @@ def _scrub_detail(detail: dict) -> dict:
 
 # ------------------------------------------------------------------------------ redaction --
 
-_CREDENTIAL_URL = re.compile(r"(://[^:/@\s]*:)[^@\s]*@")
-_AUTH_HEADER = re.compile(r"(?i)\b((?:proxy-)?authorization[\"']?\s*[:=]\s*[\"']?)(?:(bearer|basic|token|digest)\s+)?"
-                          r"(?!\[(?:redacted|secret:)|(?:bearer|basic|token|digest)\s+\[(?:redacted|secret:))"
+# Every pattern runs in linear time on any input (no catastrophic backtracking): whitespace runs
+# are bounded ({0,64}); a URL's user part and password exclude "/" (RFC 3986 userinfo can't hold
+# one unencoded), so a scan from one "://" stops before the next and scans never overlap; and each
+# value pattern ends in a class that nothing follows, so it can't backtrack, costs the length of
+# what it masks, and masks a secret of any length whole (a bound there would show the tail of a
+# longer secret). The shared vectors time each pattern on adversarial input and mask
+# 100,000-character secrets.
+_CREDENTIAL_URL = re.compile(r"(://[^:/@\s]*:)[^@\s/]*@")
+_AUTH_HEADER = re.compile(r"(?i)\b((?:proxy-)?authorization[\"']?\s{0,64}[:=]\s{0,64}[\"']?)"
+                          r"(?:(bearer|basic|token|digest)\s{1,64})?"
+                          r"(?!\[(?:redacted|secret:)|(?:bearer|basic|token|digest)\s{1,64}\[(?:redacted|secret:))"
                           r"[^\s,;\"'}]+")
-_BEARER = re.compile(r"(?i)\b(bearer|basic)\s+(?!\[(?:redacted|secret:))[A-Za-z0-9._~+/=:-]{6,}")
+_BEARER = re.compile(r"(?i)\b(bearer|basic)\s{1,64}(?!\[(?:redacted|secret:))[A-Za-z0-9._~+/=:-]{6,}")
 _SECRET_PARAM = re.compile(r"(?i)(?<!\[)\b((?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|"
                            r"client[_-]?secret|token|secret|password|passwd|pwd|signature|sig|x-api-key)"
-                           r"[\"']?\s*[=:]\s*[\"']?)(?!\[(?:redacted|secret:))[^&\s#\"',;}]+")
-_QUOTED_PASSWORD = re.compile(r"(?i)(\"(?:password|passwd|secret|token|api_key|apikey)\"\s*:\s*\")[^\"]*(\")")
+                           r"[\"']?\s{0,64}[=:]\s{0,64}[\"']?)(?!\[(?:redacted|secret:))[^&\s#\"',;}]+")
+_QUOTED_PASSWORD = re.compile(r"(?i)(\"(?:password|passwd|secret|token|api_key|apikey)\"\s{0,64}:\s{0,64}\")[^\"]*(\")")
 
 #: The shortest value :meth:`Redactor.add` registers; shorter values would scrub ordinary words.
 MIN_REDACT = 6
@@ -496,6 +504,8 @@ class Origin:
         self.ip = None
         if name.startswith("["):
             self.ip = _ip_literal(name)
+            if self.ip is None:
+                raise GuardError("net", "origin_invalid", f"{host!r}: an IPv6 literal is [address]")
             self.host = f"[{self.ip.compressed}]"
         else:
             self.host = _ascii_host(name)
@@ -521,6 +531,8 @@ class Origin:
         rest = rest.rstrip("/")
         port = None
         if rest.startswith("["):
+            if "]" not in rest:
+                raise GuardError("net", "origin_invalid", f"{text!r}: an IPv6 literal is missing its ]")
             host, _, tail = rest.partition("]")
             host += "]"
             if tail:
@@ -649,6 +661,9 @@ def vet_url(policy: Policy, url: str):
     host = f"[{ip.compressed}]" if ip is not None and ip.version == 6 else (str(ip) if ip is not None else
                                                                            _ascii_host(host_text))
     path, _, fragment = remainder.partition("#")
+    if not path.isascii():
+        raise GuardError("net", "url_invalid", "the path or query has a non-ASCII character: percent-encode it "
+                                               "(an upstream's path variables and params= are encoded for you)")
     if not path.startswith("/"):
         path = "/" + path
     origin = policy.origin_for(scheme, host, port)

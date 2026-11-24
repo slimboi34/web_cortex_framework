@@ -1,8 +1,8 @@
 {
  "vectors_version": 1,
- "core_sha256": "13182cc90d81fe0e3760bb9570e25f40dd81cd0d077fe5700b9f9ba53b883138",
- "lint_sha256": "89a292f2dc112b9dbf1d4cb0a33a7ce84b65b0272b8fc3aef6d04730f9acf044",
- "install_sha256": "a32d08c827781f838a13abf5ac2dda9d50d3699411cd5c53f0b847cd0acc0238",
+ "core_sha256": "822217bd468810e22bb8a9b8090d24785125b7540d5297a7b2ba9aec1d8fb4d1",
+ "lint_sha256": "4c002091c5d486c669a0745fa3247d64c01aeb6135766bcaa0a1a0b0a6db3fc1",
+ "install_sha256": "562addea440bee7d64e5ab960c39c6f82d8ae1d2faca6aa24760927bade782b1",
  "about": "Shared conformance vectors for the guard core (PLAN-shared 8.1). Identical bytes in Jongo and WebCortex. Every refusal names the stable (kind, reason) the core raises; each framework maps them to its own codes.",
  "url": {
   "policy": [
@@ -1570,6 +1570,127 @@
      "duration_ms": 1,
      "output_bytes": 1
     }
+   }
+  ]
+ },
+ "redaction_time": {
+  "about": "scrub(unit * times) must finish in under max_seconds: no pattern may backtrack catastrophically.",
+  "max_seconds": 1.0,
+  "cases": [
+   {
+    "unit": "://a:",
+    "times": 200000
+   },
+   {
+    "unit": "://aaaaaaaaaaaaaaaaaaaa:pppppppppppppppppppp",
+    "times": 25000
+   },
+   {
+    "unit": "https://u:p",
+    "times": 100000
+   },
+   {
+    "unit": "authorization",
+    "pad": 40,
+    "times": 20000
+   },
+   {
+    "unit": "authorization:",
+    "times": 70000
+   },
+   {
+    "unit": "authorization: bearer",
+    "pad": 30,
+    "times": 20000
+   },
+   {
+    "unit": "bearer",
+    "pad": 50,
+    "times": 20000
+   },
+   {
+    "unit": "token=",
+    "times": 160000
+   },
+   {
+    "unit": "token",
+    "pad": 50,
+    "times": 20000
+   },
+   {
+    "unit": "api_key:",
+    "times": 120000
+   },
+   {
+    "unit": "\"password\": \"",
+    "times": 70000
+   },
+   {
+    "unit": "\"password\"",
+    "pad": 40,
+    "times": 20000
+   },
+   {
+    "unit": "[secret:X]",
+    "times": 100000
+   },
+   {
+    "unit": "\u202e\u200b",
+    "times": 250000
+   }
+  ]
+ },
+ "redaction_long": {
+  "about": "prefix + secret_char * length + suffix: no run of 16 secret characters may survive.",
+  "cases": [
+   {
+    "prefix": "Authorization: Bearer ",
+    "char": "A",
+    "length": 100000,
+    "suffix": " end"
+   },
+   {
+    "prefix": "authorization=",
+    "char": "B",
+    "length": 100000,
+    "suffix": ""
+   },
+   {
+    "prefix": "bearer ",
+    "char": "C",
+    "length": 100000,
+    "suffix": "\n"
+   },
+   {
+    "prefix": "GET /x?api_key=",
+    "char": "D",
+    "length": 100000,
+    "suffix": "&page=2"
+   },
+   {
+    "prefix": "{\"password\": \"",
+    "char": "E",
+    "length": 100000,
+    "suffix": "\"}"
+   },
+   {
+    "prefix": "postgres://app:",
+    "char": "F",
+    "length": 100000,
+    "suffix": "@db.example/x"
+   },
+   {
+    "prefix": "postgres://",
+    "char": "G",
+    "length": 5000,
+    "suffix": ":pw12345@db/x",
+    "user": true
+   },
+   {
+    "prefix": "Authorization:                                                            Bearer                                                            ",
+    "char": "H",
+    "length": 5000,
+    "suffix": ""
    }
   ]
  }

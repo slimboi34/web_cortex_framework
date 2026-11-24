@@ -659,9 +659,10 @@ has a repro that failed before the fix and a regression test):
   to the URL given (`webcortex/_http.py`; `test_mcp_cli.py`).
 - The log line for an unhandled handler exception printed the exception text verbatim, so a
   client library's `401 from https://api...?api_key=<token>` put the token in the server log
-  and, over stdio, on the harness's stderr. Tracebacks now pass through credential patterns
-  (Authorization values, `key=`/`token=`/`secret=` parameters, URL passwords) first
-  (`webcortex/_redact.py`; `test_agent_cli.py`). The caller's WC002 stays opaque and gains
+  and, over stdio, on the harness's stderr. Tracebacks now pass through the guard's shared
+  redactor first (`REDACTOR.scrub`: declared secret values and their encodings, Authorization
+  values, `key=`/`token=`/`secret=` parameters, URL passwords; linear time on hostile text,
+  timed by the shared vectors) (`test_agent_cli.py`). The caller's WC002 stays opaque and gains
   `"type"`, the exception class.
 
 **Limits and hygiene on every agent surface (2.11, tool servers).** One place in `surface.rs`,

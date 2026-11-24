@@ -57,4 +57,5 @@ def test_shared_files_use_only_the_standard_library():
             names = [a.name for a in node.names] if isinstance(node, ast.Import) else (
                 [node.module] if isinstance(node, ast.ImportFrom) and node.module else [])
             for name in names:
-                assert name.split(".")[0] in stdlib | {"__future__"}, f"{path}: {name} isn't in the standard library"
+                assert name.split(".")[0] in stdlib | {"__future__", "tomllib"}, (  # tomllib: 3.11+, guarded
+                    f"{path}: {name} isn't in the standard library")

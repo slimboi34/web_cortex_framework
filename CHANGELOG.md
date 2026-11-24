@@ -220,8 +220,10 @@ Changed comes first: items 18 to 22 change what an existing app's tools return o
 - **Tracebacks are logged without credentials.** The log line for an unhandled exception in a
   handler, behaviour or encoder printed the exception text as raised, and client libraries put
   the token they sent in their messages (`?api_key=...`, `Authorization: Bearer ...`,
-  `https://user:password@...`). Those shapes are now masked (`[redacted]`) before the traceback
-  is written, and before it is returned under `WEBCORTEX_DEBUG_ERRORS=1`.
+  `https://user:password@...`). The traceback now goes through the guard's shared redactor
+  (`REDACTOR.scrub`, the same one Jongo uses): declared secret values become `[secret:NAME]`,
+  those shapes `[redacted]` (a URL password `***`), before it is written and before it is
+  returned under `WEBCORTEX_DEBUG_ERRORS=1`.
 
 ### Known limits
 
@@ -240,6 +242,8 @@ Changed comes first: items 18 to 22 change what an existing app's tools return o
 - An app with no authentication answers a request that carries an API key with 401 (WC603), as
   every route does; the official SDK reports that as a generic HTTP error.
 - Typed parameters are still converted, not validated (`strict_params` deferred).
+- An integer outside the 64-bit range in a JSON argument or body crosses the Rust core as a
+  float (serde_json without arbitrary precision), on every surface; send such values as strings.
 - The Windows code paths (stdio OS handles, closed pipes) are covered by a new CI job and were
   not run locally.
 - Which Claude models refuse forced tool use, and which reject sampling parameters, is a list
@@ -269,6 +273,9 @@ with the token and a Host naming this machine, every error body has a code, and 
 survives. It found that a server whose stderr is an undrained pipe stops answering after a few
 hundred refused requests (one log line each); documented under what is not protected.
 `test_definitions_lock.py` covers the digest, the lock and the manifest's `definitions`.
+From Jongo with the shared files: `test_guard_redos.py` (every pattern in the shared files, and
+the traceback scrub, linear on adversarial input) and `test_mutation_killers_guard.py`; the
+vectors add `redaction_time` and `redaction_long`.
 
 New: `test_agent_surfaces_api.py`, `test_mcp_protocol.py`, `test_mcp_reach.py`,
 `test_mcp_testclient.py`, `test_mcp_stdio.py`, `test_mcp_progress.py`, `test_mcp_cli.py`,

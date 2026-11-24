@@ -508,7 +508,7 @@ def _merge_json(old: str | None, emitted: dict, force: bool, path: str):
     return json.dumps(document, indent=2, ensure_ascii=False) + "\n"
 
 
-_TOML_HEADER = re.compile(r"^\s*\[\s*([^\]\[]+?)\s*\]\s*(#.*)?$")
+_TOML_HEADER = re.compile(r"^[ \t]{0,64}\[([^\]\[]{1,1024})\][ \t]{0,64}(?:#.*)?$")  # linear: no overlapping runs
 
 
 def _toml_section_span(text: str, name: str):
@@ -520,7 +520,7 @@ def _toml_section_span(text: str, name: str):
     for line in lines:
         match = _TOML_HEADER.match(line)
         if match:
-            header = match.group(1).replace(" ", "")
+            header = match.group(1).replace(" ", "").replace("\t", "")
             mine = header in own or any(header.startswith(o + ".") for o in own)
             if start is None and mine:
                 start = offset
@@ -530,6 +530,13 @@ def _toml_section_span(text: str, name: str):
     if start is None:
         return None
     return start, (end if end is not None else len(text))
+
+
+try:
+    import tomllib as _tomllib  # noqa: F401 - Python 3.11+
+    _HAS_TOMLLIB = True
+except ImportError:  # Python 3.10: TOML is printed, never merged by hand
+    _HAS_TOMLLIB = False
 
 
 def _merge_toml(old: str | None, emitted: dict, force: bool, path: str):
@@ -601,6 +608,11 @@ def plan(emitted: dict, *, force: bool = False, forbidden=()) -> dict:
             raise InstallError("target_refused", f"refusing to write {path}: it is inside {folder} (installed "
                                                  "packages); run the command from your project directory",
                                {"path": path})
+    if emitted["format"] == "toml" and not _HAS_TOMLLIB:
+        out["path"] = None
+        out["note"] = (f"{emitted['client']}: printed only on this Python (merging TOML safely needs tomllib, Python "
+                       f"3.11+): paste the table into {path}")
+        return out
     old = _read(path)
     if emitted["format"] == "toml":
         new = _merge_toml(old, emitted, force, path)
