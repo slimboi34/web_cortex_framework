@@ -254,6 +254,9 @@ class WebCortex:
         self._tracing: dict = {"enabled": True}
         self._evals: list = []
         self._resources: list[Resource] = []
+        self._mcp: dict = {}
+        self._mcp_resources: list[dict] = []
+        self._mcp_prompts: list[dict] = []
         self._schema_sql: list[str] = []
         self._next_id = 0
 
@@ -287,6 +290,11 @@ class WebCortex:
         scopes: Sequence[str] = (),
         approval: str = "never",
         actuator: bool = False,
+        title: str | None = None,
+        destructive: bool | None = None,
+        open_world: bool | None = None,
+        examples: Sequence[dict] | None = None,
+        resource: str | None = None,
     ) -> int:
         method = method.upper()
         if method not in _HTTP_METHODS:
@@ -316,12 +324,24 @@ class WebCortex:
                     "read_only": read_only,
                     "idempotent": idempotent,
                     "scopes": [],
+                    **_tool_extras(f"{method} {path}", title, destructive, open_world, examples),
                 },
                 "scopes": list(scopes),
                 "approval": approval,
                 "actuator": bool(actuator),
             }
         )
+        if resource is not None:
+            if method != "GET":
+                raise ValueError(f"route {method} {path}: resource= needs a GET route (a resource is read)")
+            self._mcp_resources.append({
+                "uri": _resource_uri(resource, f"route {method} {path}"),
+                "name": tool_name or _derive_tool_name(method, path),
+                "title": title or summary,
+                "description": description,
+                "mime_type": "application/json",
+                "route_id": rid,
+            })
         return rid
 
     def route(
@@ -337,6 +357,12 @@ class WebCortex:
         approval: str = "never",
         actuator: bool = False,
         summary: str = "",
+        description: str = "",
+        title: str | None = None,
+        destructive: bool | None = None,
+        open_world: bool | None = None,
+        examples: Sequence[dict] | None = None,
+        resource: str | None = None,
     ) -> Callable:
         """Register a Python handler.
 
@@ -354,6 +380,15 @@ class WebCortex:
         engaged (`POST /_webcortex/halt`, or `webcortex halt`), whoever calls
         it and however: HTTP, an agent, a behaviour, a flow or MCP. Pair it
         with `approval="required"` when a human should see each move first.
+
+        Agent surfaces (MCP and the agent CLI) read four more, all optional:
+        `title` (a human name), `destructive` (whether a call may destroy
+        something; undeclared, a tool that is not read-only counts as
+        destructive and the CLI asks for ``--yes``), `open_world` (MCP
+        ``openWorldHint``) and `examples` (argument objects shown in CLI help
+        and AGENTS.md). `resource="notes://{id}"` also offers a GET route as
+        an MCP resource at that URI or level-1 template, whose variables are
+        the route's path parameters. `description` replaces the docstring.
         """
 
         def decorator(fn: Callable) -> Callable:
@@ -365,7 +400,7 @@ class WebCortex:
             handler_index = len(self._handlers)
             self._handlers.append(_bind_handler(fn, wants_request))
 
-            doc = inspect.getdoc(fn) or ""
+            doc = description or inspect.getdoc(fn) or ""
             self._add_route(
                 method,
                 path,
@@ -381,6 +416,11 @@ class WebCortex:
                 scopes=scopes,
                 approval=approval,
                 actuator=actuator,
+                title=title,
+                destructive=destructive,
+                open_world=open_world,
+                examples=examples,
+                resource=resource,
             )
             return fn
 
@@ -400,6 +440,208 @@ class WebCortex:
 
     def delete(self, path: str, **kw: Any) -> Callable:
         return self.route("DELETE", path, **kw)
+
+    # ------------------------------------------------------------------
+    # Agent surfaces: MCP tools, resources, prompts, and the agent CLI
+    # ------------------------------------------------------------------
+
+    def tool(
+        self,
+        name: str | Callable | None = None,
+        *,
+        description: str = "",
+        title: str | None = None,
+        read_only: bool | None = None,
+        idempotent: bool | None = None,
+        destructive: bool | None = None,
+        open_world: bool | None = None,
+        scopes: Sequence[str] = (),
+        approval: str = "never",
+        actuator: bool = False,
+        examples: Sequence[dict] | None = None,
+        expose_at: str | None = None,
+    ) -> Callable:
+        """Declare a function as a tool: an MCP tool, an agent CLI command and
+        an HTTP endpoint (``POST /tools/<name>``, or ``expose_at``).
+
+        Exactly ``@app.post(path, tool=True, tool_name=name, ...)``; the name
+        defaults to the function's. A POST tool that does not say otherwise
+        counts as destructive, so the CLI asks for ``--yes``: declare
+        ``destructive=False`` for one that only adds, or ``read_only=True``.
+
+        Example::
+
+            @app.tool("search_notes", read_only=True, examples=[{"query": "invoice"}])
+            def search_notes(query: str, limit: int = 10) -> list[Note]:
+                \"\"\"Search note titles and bodies.\"\"\"
+        """
+
+        def decorator(fn: Callable) -> Callable:
+            tool_name = name if isinstance(name, str) else fn.__name__
+            path = expose_at or f"/tools/{tool_name}"
+            return self.route(
+                "POST", path, tool=True, tool_name=tool_name, description=description, title=title,
+                read_only=read_only, idempotent=idempotent, destructive=destructive, open_world=open_world,
+                scopes=scopes, approval=approval, actuator=actuator, examples=examples,
+            )(fn)
+
+        if callable(name):
+            return decorator(name)
+        return decorator
+
+    def mcp_resource(
+        self,
+        uri: str,
+        *,
+        name: str | None = None,
+        title: str = "",
+        description: str = "",
+        mime_type: str = "application/json",
+        scopes: Sequence[str] = (),
+        expose_at: str | None = None,
+    ) -> Callable:
+        """Offer a function's result as an MCP resource.
+
+        ``uri`` is a fixed URI (``notes://recent``) or an RFC 6570 level-1
+        template (``notes://{id}``) whose variables are the function's
+        parameters. It is served by an ordinary GET route,
+        ``/resources/<name>[/{param}...]`` (or ``expose_at``), held to
+        ``scopes`` like any route. Returning ``str`` gives text, ``bytes`` a
+        blob, anything else JSON. The ``webcortex://`` scheme is reserved.
+
+        Example::
+
+            @app.mcp_resource("notes://recent", title="Recent notes", scopes=["notes:read"])
+            def recent() -> list[Note]:
+                \"\"\"The ten most recently edited notes.\"\"\"
+        """
+        checked_uri = _resource_uri(uri, f"mcp_resource({uri!r})")
+        variables = re.findall(r"\{([^{}]*)\}", checked_uri)
+
+        def decorator(fn: Callable) -> Callable:
+            res_name = name or fn.__name__
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", res_name or ""):
+                raise ValueError(f"mcp_resource({uri!r}): name {res_name!r} may contain only letters, "
+                                 "digits, '_' and '-'")
+            request_param = _request_param(fn)
+            params = [p for p in inspect.signature(fn).parameters if p != request_param]
+            if sorted(params) != sorted(variables):
+                raise ValueError(
+                    f"mcp_resource({uri!r}): the template's variables {sorted(variables)} must be exactly "
+                    f"the parameters of {fn.__name__}() {sorted(params)}")
+            path = expose_at or (f"/resources/{res_name.replace('_', '-')}"
+                                 + "".join(f"/{{{v}}}" for v in variables))
+            self.route("GET", path, scopes=scopes, description=description, title=title or None,
+                       read_only=True)(_resource_handler(fn, mime_type))
+            route = self._routes[-1]
+            self._mcp_resources.append({
+                "uri": checked_uri,
+                "name": res_name,
+                "title": title,
+                "description": route["description"],
+                "mime_type": mime_type,
+                "route_id": route["id"],
+            })
+            return fn
+
+        return decorator
+
+    def mcp_prompt(
+        self,
+        name: str | Callable | None = None,
+        *,
+        title: str = "",
+        description: str = "",
+        scopes: Sequence[str] = (),
+        expose_at: str | None = None,
+    ) -> Callable:
+        """Offer a function as an MCP prompt template.
+
+        Every parameter must be a ``str`` (MCP prompt arguments are strings).
+        Return a ``str`` (one user message) or a list of
+        ``{"role": "user" | "assistant", "content": str}``. Served by
+        ``POST /prompts/<name>`` (or ``expose_at``), held to ``scopes``.
+
+        Example::
+
+            @app.mcp_prompt("summarise_note", title="Summarise a note")
+            def summarise_note(id: str, style: str = "short") -> str:
+                return f"Read notes://{id} and summarise it in a {style} paragraph."
+        """
+
+        def decorator(fn: Callable) -> Callable:
+            prompt_name = name if isinstance(name, str) else fn.__name__
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", prompt_name or ""):
+                raise ValueError(f"mcp_prompt: name {prompt_name!r} may contain only letters, digits, '_' and '-'")
+            hints = _schema.type_hints(fn)
+            arguments = []
+            for pname, p in inspect.signature(fn).parameters.items():
+                annotation = hints.get(pname, p.annotation)
+                if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) \
+                        or not _is_str_annotation(annotation):
+                    raise ValueError(
+                        f"mcp_prompt {prompt_name!r}: parameter {pname!r} must be annotated str "
+                        "(MCP prompt arguments are strings)")
+                arguments.append({"name": pname, "description": "",
+                                  "required": p.default is inspect.Parameter.empty})
+            path = expose_at or f"/prompts/{prompt_name.replace('_', '-')}"
+            self.route("POST", path, scopes=scopes, description=description, title=title or None,
+                       read_only=True)(fn)
+            route = self._routes[-1]
+            self._mcp_prompts.append({
+                "name": prompt_name,
+                "title": title,
+                "description": route["description"],
+                "arguments": arguments,
+                "route_id": route["id"],
+            })
+            return fn
+
+        if callable(name):
+            return decorator(name)
+        return decorator
+
+    def mcp(
+        self,
+        *,
+        instructions: str | None = None,
+        page_size: int = 200,
+        builtins: bool = True,
+        output_schemas: bool = True,
+        mount: str | None = None,
+    ) -> None:
+        """Server-level MCP settings.
+
+        ``instructions`` is what the server tells a client about itself
+        (default: the app's description). ``page_size`` bounds each page of
+        the list methods. ``builtins=False`` hides the ``webcortex_*`` tools.
+        ``output_schemas=False`` stops advertising and enforcing each tool's
+        ``outputSchema`` (a result that does not match is otherwise WC321).
+        ``mount="/mcp"`` serves the same endpoint at a second path.
+        """
+        self._mcp = {
+            "instructions": instructions or "",
+            "page_size": _positive_int("mcp", "page_size", page_size),
+            "builtins": bool(builtins),
+            "output_schemas": bool(output_schemas),
+            "mount": mount,
+        }
+
+    def _mcp_settings(self) -> dict:
+        return {"instructions": "", "page_size": 200, "builtins": True, "output_schemas": True,
+                "mount": None, **self._mcp}
+
+    def cli(self, argv: Sequence[str] | None = None, *, prog: str | None = None) -> int:
+        """Run this app's own agent CLI and return the exit status.
+
+        Give it a console script (``[project.scripts] notes = "api:main"``)
+        whose ``main`` is ``raise SystemExit(app.cli())``. Every tool becomes
+        a command with flags from its schema; output is one JSON document off
+        a TTY; exit codes are stable. See ``docs/agent-cli.md``.
+        """
+        from . import agentcli
+
+        return agentcli.main(self, list(argv) if argv is not None else None, prog=prog)
 
     # ------------------------------------------------------------------
     # Declarative routes — these never enter the interpreter at request time
@@ -665,7 +907,7 @@ class WebCortex:
                 ),
                 input_schema=body_schema(not generated_key, insertable),
                 output_schema=body_schema(True, []),
-                tool_name=f"create_{name}", scopes=writes, **common,
+                destructive=False, tool_name=f"create_{name}", scopes=writes, **common,
             )
         )
         res.route_ids.append(
@@ -677,7 +919,7 @@ class WebCortex:
                 description=f"Overwrite every writable field of a {name} row. Responds 404 when no row matches.",
                 input_schema=body_schema(True, [primary_key, *writable]),
                 output_schema=body_schema(True, []),
-                tool_name=f"update_{name}", scopes=writes, **common,
+                destructive=True, tool_name=f"update_{name}", scopes=writes, **common,
             )
         )
         res.route_ids.append(
@@ -1305,6 +1547,10 @@ class WebCortex:
         expose_at: str | None = None,
         tool: bool = True,
         input_schema: dict | None = None,
+        title: str | None = None,
+        destructive: bool | None = None,
+        open_world: bool | None = None,
+        examples: Sequence[dict] | None = None,
     ) -> None:
         """Declare an orchestration as data, executed in Rust.
 
@@ -1397,6 +1643,7 @@ class WebCortex:
             tool=tool, tool_name=name,
             read_only=False, idempotent=False,
             scopes=guard,
+            title=title, destructive=destructive, open_world=open_world, examples=examples,
         )
 
     # ------------------------------------------------------------------
@@ -1421,6 +1668,10 @@ class WebCortex:
         expose_scopes: Sequence[str] | None = None,
         tool: bool = True,
         options: dict | None = None,
+        title: str | None = None,
+        destructive: bool | None = None,
+        open_world: bool | None = None,
+        examples: Sequence[dict] | None = None,
     ) -> Callable:
         """Declare a Behaviour: a procedure whose control flow is real Python.
 
@@ -1523,6 +1774,7 @@ class WebCortex:
                 read_only=False,
                 idempotent=False,
                 scopes=guard,
+                title=title, destructive=destructive, open_world=open_world, examples=examples,
             )
             return fn
 
@@ -1564,6 +1816,10 @@ class WebCortex:
         tool: bool = True,
         output: Any = None,
         options: dict | None = None,
+        title: str | None = None,
+        destructive: bool | None = None,
+        open_world: bool | None = None,
+        examples: Sequence[dict] | None = None,
     ) -> None:
         """Declare an agent that lives inside the application.
 
@@ -1761,6 +2017,7 @@ class WebCortex:
             tool=tool, tool_name=name,
             read_only=False, idempotent=False,
             scopes=guard,
+            title=title, destructive=destructive, open_world=open_world, examples=examples,
         )
 
     # ------------------------------------------------------------------
@@ -2031,6 +2288,9 @@ class WebCortex:
             "watchers": self._watchers,
             "models": self._models,
             "tracing": self._tracing,
+            "mcp": self._mcp_settings(),
+            "mcp_resources": self._mcp_resources,
+            "mcp_prompts": self._mcp_prompts,
         }
 
     def manifest_json(self) -> str:
@@ -2466,6 +2726,81 @@ def _behaviour_input_schema(fn: Callable) -> dict:
     if schema.get("type") == "object" and "properties" in schema:
         return schema
     return {"type": "object", "properties": {}, "additionalProperties": True}
+
+
+def _tool_extras(who: str, title: Any, destructive: Any, open_world: Any, examples: Any) -> dict:
+    """The agent-surface fields of a route's ``tool`` entry, checked."""
+    out: dict = {}
+    if title is not None:
+        if not isinstance(title, str):
+            raise ValueError(f"{who}: title must be a string")
+        if title:
+            out["title"] = title
+    for key, value in (("destructive", destructive), ("open_world", open_world)):
+        if value is not None:
+            if not isinstance(value, bool):
+                raise ValueError(f"{who}: {key} must be True, False or None")
+            out[key] = value
+    if examples is not None:
+        if isinstance(examples, (str, bytes, dict)) or not isinstance(examples, Iterable):
+            raise ValueError(f"{who}: examples must be a list of argument dicts")
+        items = []
+        for i, ex in enumerate(examples):
+            if not isinstance(ex, dict):
+                raise ValueError(f"{who}: examples[{i}] must be a dict of arguments")
+            items.append(jsonable(ex))
+        if items:
+            out["examples"] = items
+    return out
+
+
+def _resource_uri(uri: Any, who: str) -> str:
+    """``uri`` when it is a usable MCP resource URI or level-1 template."""
+    if not isinstance(uri, str) or not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:.", uri or ""):
+        raise ValueError(f"{who}: {uri!r} is not a resource URI (e.g. notes://recent or notes://{{id}})")
+    if uri.split(":", 1)[0].lower() == "webcortex":
+        raise ValueError(f"{who}: the webcortex:// scheme is reserved for the framework's own resources")
+    for var in re.findall(r"\{([^{}]*)\}", uri):
+        if not re.fullmatch(r"[A-Za-z0-9_]+", var):
+            raise ValueError(f"{who}: {{{var}}} is not a level-1 template variable (a plain name)")
+    return uri
+
+
+def _resource_handler(fn: Callable, mime_type: str) -> Callable:
+    """``fn`` with a ``str`` result sent as text and ``bytes`` as a blob, under
+    ``mime_type`` (plain text / octet-stream when that is a JSON type)."""
+    json_type = mime_type.split(";")[0].strip().lower() in ("application/json", "") \
+        or mime_type.split(";")[0].strip().lower().endswith("+json")
+
+    def shape(value: Any) -> Any:
+        if isinstance(value, str):
+            return Response(value, content_type="text/plain; charset=utf-8" if json_type else mime_type)
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            return Response(bytes(value), content_type="application/octet-stream" if json_type else mime_type)
+        return value
+
+    if _is_async_callable(fn):
+        @functools.wraps(fn)
+        async def async_resource(*args: Any, **kwargs: Any) -> Any:
+            return shape(await fn(*args, **kwargs))
+
+        return async_resource
+
+    @functools.wraps(fn)
+    def resource(*args: Any, **kwargs: Any) -> Any:
+        return shape(fn(*args, **kwargs))
+
+    return resource
+
+
+def _is_str_annotation(annotation: Any) -> bool:
+    """``str``, ``Optional[str]`` or ``str | None``."""
+    import typing
+
+    if annotation is str:
+        return True
+    args = typing.get_args(annotation)
+    return bool(args) and str in args and all(a in (str, type(None)) for a in args)
 
 
 def _path_params(path: str) -> list[str]:

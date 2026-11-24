@@ -56,6 +56,15 @@ Shared options on every route-declaring call:
 | `read_only` | by method | MCP hint |
 | `idempotent` | by method | MCP hint |
 | `summary` | docstring | |
+| `description` | docstring | Replaces the docstring as the tool's description (`route` and the shorthands) |
+| `title` | `summary` | A human name: MCP `title`, the CLI's help heading |
+| `destructive` | not declared | Whether a call may destroy something. Not declared, a tool that is not read-only counts as destructive: MCP omits `destructiveHint` (clients assume `true`) and the agent CLI asks for `--yes` ([rules](mcp.md#destructive-tools)) |
+| `open_world` | proxies and actuators | MCP `openWorldHint` |
+| `examples` | `None` | Argument dicts shown in CLI help, `describe` and AGENTS.md; never sent in an MCP description |
+| `resource` | `None` | Also offer this GET route as an MCP resource at this URI or level-1 template (`"notes://{id}"`) |
+
+`app.agent`, `app.behaviour` and `app.flow` take `title`, `destructive`, `open_world` and
+`examples` too.
 
 Typed parameters are converted to their annotations, but a value that cannot be converted
 reaches the handler unchanged: see [Routing](routing.md#two-handler-styles).
@@ -120,6 +129,42 @@ Forwards only `content-type` and `accept`, never the caller's credentials. A `3x
 upstream is relayed with its `Location`, never followed.
 
 ---
+
+## Agent surfaces
+
+The same declarations are an MCP server and an agent CLI. See [MCP server](mcp.md) and
+[Agent CLI](agent-cli.md).
+
+### `@app.tool(name=None, *, description="", title=None, read_only=None, idempotent=None, destructive=None, open_world=None, scopes=(), approval="never", actuator=False, examples=None, expose_at=None)`
+
+Function-first sugar: exactly `@app.post(expose_at or "/tools/<name>", tool=True, tool_name=name, ...)`.
+The name defaults to the function's.
+
+### `@app.mcp_resource(uri, *, name=None, title="", description="", mime_type="application/json", scopes=(), expose_at=None)`
+
+`uri` is fixed (`notes://recent`) or an RFC 6570 level-1 template (`notes://{id}`) whose
+variables are exactly the function's parameters. Served by `GET /resources/<name>[/{param}...]`
+(or `expose_at`). Returning `str` gives text, `bytes` a blob, anything else JSON. The
+`webcortex://` scheme is reserved; a gated route cannot be a resource (boot error).
+
+### `@app.mcp_prompt(name=None, *, title="", description="", scopes=(), expose_at=None)`
+
+Every parameter must be annotated `str`. Return a `str` (one user message) or a list of
+`{"role": "user" | "assistant", "content": str}`. Served by `POST /prompts/<name>`.
+
+### `app.mcp(*, instructions=None, page_size=200, builtins=True, output_schemas=True, mount=None)`
+
+| Option | Default | |
+|---|---|---|
+| `instructions` | the app's `description` | What the server tells a client about itself |
+| `page_size` | `200` | Items per page of each list method |
+| `builtins` | `True` | Offer the `webcortex_*` tools and `webcortex://` resources to callers who may read the control plane |
+| `output_schemas` | `True` | Advertise each tool's `outputSchema` and hold results to it (`WC321` on a mismatch) |
+| `mount` | `None` | A second path serving the same endpoint, e.g. `"/mcp"` |
+
+### `app.cli(argv=None, *, prog=None) -> int`
+
+The app's own agent CLI, for a console script: `raise SystemExit(app.cli())`.
 
 ## Security
 
