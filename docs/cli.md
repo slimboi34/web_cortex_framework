@@ -200,6 +200,21 @@ the output is safe to paste into a chat or a ticket. Header names and
 environment variable names stay. `--show-secrets` prints the manifest as
 declared. The Markdown context pack never included those values.
 
+## `webcortex mcp`
+
+The app as an MCP server, and its client configuration. See [MCP server](mcp.md).
+
+```console
+$ webcortex mcp serve api.py --stdio --scopes notes:read   # MCP on stdin/stdout
+$ webcortex mcp serve api.py --http                        # same as webcortex run
+```
+
+`serve --stdio` speaks one JSON-RPC message per line on stdin/stdout; everything a handler
+prints goes to stderr. Identity: `WEBCORTEX_API_KEY` / `WEBCORTEX_TOKEN` through the app's own
+authenticator (a refused credential stops the server with `WC603`), else `--scopes`, else
+anonymous. `--cwd DIR` changes directory before loading the app (for clients whose config has
+no working directory).
+
 ## `webcortex mcp-config`
 
 Print what an MCP client needs to reach this app: the `mcpServers` entry that

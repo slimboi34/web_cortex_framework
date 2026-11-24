@@ -58,14 +58,15 @@ class LocalApp:
                   scopes: Any = None, who: str = "cli", from_env: bool = True) -> dict:
         """The principal a call runs as.
 
-        A key or token (given, or ``WEBCORTEX_API_KEY`` / ``WEBCORTEX_TOKEN``)
-        goes through the app's own authenticator and the principal has exactly
-        its scopes; one it refuses raises :class:`IdentityError`, never an
-        anonymous fallback. Otherwise ``scopes`` is an explicit grant by the
-        person running this process (``<who>:<os user>``). Otherwise anonymous,
-        with the app's anonymous scopes.
+        A key or token (given, or else ``WEBCORTEX_API_KEY`` /
+        ``WEBCORTEX_TOKEN`` when ``from_env``) goes through the app's own
+        authenticator and the principal has exactly its scopes; one it refuses
+        raises :class:`IdentityError`, never an anonymous fallback. Otherwise
+        ``scopes`` is an explicit grant by the person running this process
+        (``<who>:<os user>``). Otherwise anonymous, with the app's anonymous
+        scopes.
         """
-        if key is None and token is None and scopes is None and from_env:
+        if key is None and token is None and from_env:
             key = os.environ.get("WEBCORTEX_API_KEY") or None
             token = None if key else (os.environ.get("WEBCORTEX_TOKEN") or None)
         if key is not None or token is not None:

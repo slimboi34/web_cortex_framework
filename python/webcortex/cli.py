@@ -641,6 +641,8 @@ def _parser() -> argparse.ArgumentParser:
     trace.add_argument("--key", default=None,
                        help="admin API key or JWT bearer token (default: $WEBCORTEX_API_KEY, then $WEBCORTEX_TOKEN)")
 
+    _mcp_parser(sub)
+
     explain = sub.add_parser("explain", help="explain an error code (WCnnn), or list them all")
     explain.add_argument("code", nargs="?", default=None)
     explain.add_argument("--list", action="store_true", help="list every code")
@@ -779,9 +781,57 @@ def _cmd_eval(app: Any, args: argparse.Namespace) -> int:
     return 0 if report["ok"] else 1
 
 
+def _mcp_parser(sub: Any) -> None:
+    """`webcortex mcp ...`: the app as an MCP server, and its client config."""
+    mcp = sub.add_parser("mcp", help="serve the app over MCP (stdio or HTTP), configure clients, call it")
+    msub = mcp.add_subparsers(dest="mcp_command", required=True)
+
+    def target(p: argparse.ArgumentParser) -> None:
+        p.add_argument("target", nargs="?", default=DEFAULT_MODULE,
+                       help="module path or module:attr (default: api.py)")
+
+    serve = msub.add_parser("serve", help="serve MCP over stdio (default) or HTTP")
+    target(serve)
+    how = serve.add_mutually_exclusive_group()
+    how.add_argument("--stdio", action="store_true", help="speak MCP on stdin/stdout (the default)")
+    how.add_argument("--http", action="store_true", help="serve HTTP and MCP at {control}/mcp: `webcortex run`")
+    serve.add_argument("--scopes", default=None,
+                       help="comma-separated scopes to grant this process when no WEBCORTEX_API_KEY/"
+                            "WEBCORTEX_TOKEN is set (stdio)")
+    serve.add_argument("--workers", type=int, default=None)
+    serve.add_argument("--cwd", default=None, help="change to this directory before loading the app")
+    serve.add_argument("--host", default=None, help="with --http")
+    serve.add_argument("--port", type=int, default=None, help="with --http")
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    if args.mcp_command == "serve":
+        if args.http:
+            if args.cwd:
+                os.chdir(args.cwd)
+            _load_dotenv()
+            args.command = "run"
+            return _run(argparse.ArgumentParser(prog="webcortex"), args)
+        from .mcpserve import claim_stdio, serve
+
+        claimed = claim_stdio()
+        if args.cwd:
+            try:
+                os.chdir(args.cwd)
+            except OSError as e:
+                print(f"webcortex mcp: [WC107] cannot change to {args.cwd}: {e}", file=sys.stderr)
+                return 8
+        _load_dotenv()
+        return serve(lambda: _load_app(args.target), scopes=args.scopes, workers=args.workers, claimed=claimed)
+    raise CLIError("WC110", f"unknown mcp command {args.mcp_command!r}")
+
+
 def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     if args.command == "new":
         return _cmd_new(args)
+
+    if args.command == "mcp":
+        return _cmd_mcp(args)
 
     if args.command == "explain":
         return _cmd_explain(args)

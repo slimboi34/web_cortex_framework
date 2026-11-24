@@ -183,6 +183,37 @@ impl LocalApp {
         py.detach(|| Ok(webcortex_core::surface::preflight(&inner.app, name, &args, &caller).to_json().to_string()))
     }
 
+    /// Serve MCP over stdio on `in_fd` / `out_fd` as `principal_json` until
+    /// the input ends; returns a JSON summary. The descriptors (on Windows,
+    /// OS handles) must be the caller's own duplicates: this takes ownership
+    /// and closes them. Logs go to stderr.
+    #[pyo3(signature = (in_fd, out_fd, principal_json = None))]
+    fn serve_stdio(&self, py: Python<'_>, in_fd: i64, out_fd: i64, principal_json: Option<&str>) -> PyResult<String> {
+        let inner = self.inner()?;
+        let caller = principal_from(principal_json)?;
+        webcortex_core::init_tracing_stderr("warn");
+        let input = owned_file(in_fd)?;
+        let output = owned_file(out_fd)?;
+        py.detach(move || {
+            let app = inner.app.clone();
+            let summary = inner
+                .rt()
+                .block_on(async move {
+                    webcortex_core::mcp::stdio::serve(
+                        app,
+                        tokio::fs::File::from_std(input),
+                        tokio::fs::File::from_std(output),
+                        caller,
+                    )
+                    .await
+                })
+                .map_err(|e| PyRuntimeError::new_err(format!("stdio transport failed: {e}")))?;
+            Ok(json!({"requests": summary.requests, "cancelled": summary.cancelled,
+                      "abandoned": summary.abandoned})
+            .to_string())
+        })
+    }
+
     /// Whether this app refuses actuators (built in-process).
     #[getter]
     fn in_process(&self) -> PyResult<bool> {
@@ -205,3 +236,28 @@ impl LocalApp {
     }
 }
 
+/// A file owning the descriptor (handle, on Windows) the caller duplicated
+/// for this transport.
+#[cfg(unix)]
+fn owned_file(fd: i64) -> PyResult<std::fs::File> {
+    use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+    let fd = RawFd::try_from(fd).map_err(|_| PyValueError::new_err("not a file descriptor"))?;
+    if fd < 0 {
+        return Err(PyValueError::new_err("not a file descriptor"));
+    }
+    // SAFETY: the Python caller duplicated this descriptor (os.dup) for the
+    // transport alone and hands over its ownership; nothing else closes it.
+    Ok(std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+#[cfg(windows)]
+fn owned_file(handle: i64) -> PyResult<std::fs::File> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
+    if handle == 0 || handle == -1 {
+        return Err(PyValueError::new_err("not a handle"));
+    }
+    // SAFETY: the Python caller duplicated a descriptor for the transport
+    // alone (os.dup) and passes its OS handle (msvcrt.get_osfhandle), never
+    // using that descriptor again; ownership is handed over.
+    Ok(std::fs::File::from(unsafe { OwnedHandle::from_raw_handle(handle as isize as RawHandle) }))
+}

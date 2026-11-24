@@ -20,6 +20,7 @@ pub mod era;
 mod page;
 pub mod prompts;
 pub mod resources;
+pub mod stdio;
 pub mod tools;
 
 use crate::app::App;
