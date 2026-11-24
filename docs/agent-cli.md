@@ -43,7 +43,9 @@ same expectations.
 | `<tool> [flags]` | Shorthand when the name is not a reserved word |
 | `resource list` · `resource read <uri>` | MCP resources |
 | `prompt list` · `prompt get <name> [--arg value ...]` | MCP prompts |
-| `mcp serve --stdio` | The app as a stdio MCP server (any other flag is refused with WC110, never ignored) |
+| `mcp serve [--stdio \| --http ...]` | The app as an MCP server, stdio by default ([below](#mcp-serve-config-install-pin-verify)) |
+| `mcp config \| install --client a,b` | Client entries, pinned and secret-free; `install --write` merges them into each client's file |
+| `mcp pin [--write]` · `mcp verify` | The definitions digest in `tools.lock`; verify exits 8 (WC732) when a definition changed |
 | `agents-md [--write] [--file AGENTS.md]` | The AGENTS.md block for this CLI and MCP server |
 | `--help` · `<tool> --help` · `--version` | |
 
@@ -154,6 +156,47 @@ its MCP endpoint. The server enforces everything; `list` and `--help` show exact
 credential can call. Same flags, same output, same exit codes: a test runs one script both ways.
 A redirect is never followed: the key or token goes only to the URL given, and an answer that
 redirects is WC108, exit 7, naming the origin it pointed at.
+
+## `mcp serve`, `config`, `install`, `pin`, `verify`
+
+Every generated CLI (`app.cli()`, a `ToolServer`'s `main`, `webcortex cli TARGET`) has the
+standalone server's commands of the shared contract (10.2). Flags only tighten what the code
+declares; an unknown flag is WC110, never ignored.
+
+```console
+$ acme mcp serve                                        # stdio: what an MCP client launches
+$ acme mcp serve --http --port 8765 --token-env ACME_MCP_TOKEN
+$ acme mcp serve --read-only --tools list_issues,get_issue --audit-log -
+$ acme mcp install --client claude-code,cursor,vscode --write
+$ acme mcp pin --write && acme mcp verify
+```
+
+| `mcp serve` flag | |
+|---|---|
+| `--stdio` (default) | JSON-RPC on stdin/stdout; refusals to start go to stderr with the exit status |
+| `--http [--host 127.0.0.1] [--port N]` | MCP only (no tool routes, no control plane) with the Host check; needs `--token-env VAR` (clients send `Authorization: Bearer <token>`; `x-api-key` works too) or the app's own authentication; `--no-token` is accepted on a loopback bind only, with a warning. A non-loopback bind without a token, or no token and no `--no-token`, is WC730, exit 8 |
+| `--read-only` · `--tools a,b` | Offer only read-only tools, or only these; the others are unknown on every surface |
+| `--scopes a,b` | stdio: scopes granted to this process when no key is set |
+| `--audit-log PATH\|-` | The JSONL audit log ([MCP](mcp.md#the-audit-log)) |
+| `--env-file PATH` | `KEY=VALUE` lines loaded before serving (a set variable wins); refused unless only its owner can read it (WC714, exit 8). Declared secrets are read again after it loads |
+| `--expect-digest sha256:HEX` | Refuse to start (WC732, exit 8) if the tool definitions changed |
+
+A required `app.secret(...)` that is missing or unusable refuses to start: WC106, exit 8.
+
+`mcp config` prints, `mcp install` writes (with `--write` or `--yes`; `--dry-run` shows the
+change; asked on a terminal). `--client` takes `claude-code`, `claude-desktop`, `cursor`, `codex`,
+`vscode`, `gemini`, `windsurf`, `goose`, `agent-sdk`, `json`; `--launcher uvx|pipx|path|python`
+(default `uvx` for a published package: `uvx --from acme-tools==1.2.0 acme mcp serve`; an
+unpublished or editable one cannot be pinned, gets the console script's path and a WC733 warning);
+`--scope project|user`; `--transport http --url URL --token-env VAR`; `--name`; `--lock tools.lock`
+(adds `--expect-digest`); `--env-file` (Claude Desktop, which expands nothing). Entries name each
+required secret in the client's own syntax (`${VAR}`, `${env:VAR}`, `${input:VAR}`, `env_vars`) and
+never hold a value; writes merge, keep a `.bak`, are idempotent, refuse to replace a different entry
+without `--force` (WC109), never write inside site-packages (WC734), refuse symbolic links, and keep
+user-level files 0600. The emitters are shared with Jongo (`guard/_install.py`).
+
+`mcp pin` writes `tools.lock`: the agent-defs-v1 digest of the tool, resource and prompt
+definitions (a hash per item), the same algorithm as Jongo's. `mcp verify` names what changed.
 
 ## AGENTS.md
 

@@ -312,6 +312,10 @@ class WebCortex:
         if audit is not None and (not isinstance(audit, str) or not audit):
             raise ValueError("WebCortex: audit= is a file path, or '-' for stderr")
         self._audit_path = audit
+        # The module that declared the app: what `mcp install` launches.
+        import sys as _sys
+
+        self._module = _sys._getframe(1).f_globals.get("__name__")
 
         # A default root route is added at manifest time *only* if the app did
         # not define its own. Registering it here instead would make `/` the one

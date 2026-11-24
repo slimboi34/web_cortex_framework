@@ -79,6 +79,15 @@ Built on 2.10.0, whose bridge and hot path are unchanged.
   Guard refusals are WC700–WC722 (plus WC106, WC203, WC204, WC210 and WC217 where they already
   meant the same thing), with `capability` and `retryable` in the error and the shared contract's
   exit statuses.
+- **`<prog> mcp serve | config | install | pin | verify`** in every generated CLI (shared contract
+  10.2): stdio by default; `--http` serves MCP only, with the Host check, and needs `--token-env VAR`
+  (sent as `Authorization: Bearer`) or `--no-token` on a loopback bind (WC730 otherwise);
+  `--read-only`, `--tools`, `--audit-log`, `--env-file` (0600 or refused, WC714), `--expect-digest`;
+  a missing required secret refuses to start (WC106). `config`/`install` use the shared install
+  emitters (claude-code, claude-desktop, cursor, codex, vscode, gemini, windsurf, goose, agent-sdk,
+  json) with a pinned `uvx`/`pipx` launcher; `pin`/`verify` keep `tools.lock`. The manifest gains
+  `package`, `capabilities`, `limits`, per-command `untrusted`/`timeout`/`max_output` and
+  `mcp.launchers`.
 - **The audit log**: `WebCortex(audit=PATH)` / `--audit-log` / `WEBCORTEX_AUDIT_LOG` writes one
   JSON line per tool call, resource read and prompt get on an agent surface (the shared contract's
   `"audit": 1` record: surface, principal, target, argument digest and keys, outcome, code,

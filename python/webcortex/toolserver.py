@@ -110,6 +110,7 @@ class ToolServer(WebCortex):
                          tool_max_concurrent=tool_max_concurrent, audit=audit, allowed_hosts=allowed_hosts, **kw)
         self.mcp(builtins=False, instructions=instructions)
         self._tools_only = True
+        self._module = caller
         self._policy.enforce = "strict"
         self._package = {"name": dist, "version": version or found} if dist else None
 

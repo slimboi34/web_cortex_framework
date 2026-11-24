@@ -436,17 +436,18 @@ if __name__ == "__main__":
 '''
 
 
-def test_mcp_serve_http_is_refused_not_served_as_stdio(tmp_path):
-    """`<prog> mcp serve --http` used to drop the flag and serve stdio."""
+def test_mcp_serve_http_is_never_served_as_stdio(tmp_path):
+    """`<prog> mcp serve --http` used to drop the flag and serve stdio. Since W4 it serves HTTP;
+    without a token (or --no-token) it refuses (WC730), and an unknown flag is WC110."""
     (tmp_path / "leaky.py").write_text(LEAKY, encoding="utf-8")
     init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
             "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}
-    for flags in (["--http"], ["--http", "--port", "1"], ["--bogus"], ["--stdio", "--port", "8000"]):
+    for flags, code, status in ((["--http"], "WC730", 8), (["--http", "--port", "1"], "WC730", 8),
+                                (["--bogus"], "WC110", 2), (["--stdio", "--http"], "WC110", 2)):
         r = subprocess.run([sys.executable, "leaky.py", "mcp", "serve", *flags], cwd=tmp_path, capture_output=True,
                            text=True, input=json.dumps(init) + "\n", timeout=60)
-        doc = json.loads(r.stdout)
-        assert r.returncode == 2 and doc["ok"] is False and doc["error"]["code"] == "WC110", (flags, r.stdout)
-        assert "over stdio" not in r.stderr, flags
+        assert r.returncode == status and code in r.stdout + r.stderr, (flags, r.stdout, r.stderr)
+        assert '"jsonrpc"' not in r.stdout and "over stdio" not in r.stderr, flags
     r = subprocess.run([sys.executable, "leaky.py", "mcp", "serve", "--stdio"], cwd=tmp_path, capture_output=True,
                        text=True, input=json.dumps(init) + "\n", timeout=60)
     assert r.returncode == 0 and json.loads(r.stdout.splitlines()[0])["result"]["serverInfo"]["name"] == "leaky"

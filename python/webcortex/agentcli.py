@@ -5,7 +5,7 @@
     <prog> <tool> [flags]             # when the name is not a reserved word
     <prog> resource list | read <uri>
     <prog> prompt list | get <name> [--arg value ...]
-    <prog> mcp serve --stdio
+    <prog> mcp serve [--stdio | --http ...] | config | install | pin | verify
     <prog> agents-md [--write] [--file AGENTS.md]
 
 Run as ``app.cli()`` (the app's own console script) or ``webcortex cli
@@ -649,12 +649,46 @@ class Program:
             from .mcptools import http_url
 
             http = http_url(self.app)
+        commands = [self.command_entry(t) for t in self.tools()]
+        extra: dict = {}
+        launchers = None
+        if self.app is not None:
+            # Contract 10.5: what the server may reach (names, never a value), its limits,
+            # and per command whether results are untrusted and its own limits.
+            from . import standalone
+
+            app_manifest = self.app.manifest()
+            server_cfg = app_manifest["server"]
+            if app_manifest.get("package"):
+                extra["package"] = app_manifest["package"]
+            extra["capabilities"] = {**app_manifest["capabilities"],
+                                     "secrets": [{"name": s["name"], "required": s["required"]}
+                                                 for s in app_manifest["secrets"]]}
+            extra["limits"] = {"timeout": server_cfg["request_timeout_secs"],
+                               "max_output": server_cfg["max_output_bytes"],
+                               "max_concurrent": server_cfg["max_concurrent"]}
+            by_name = {}
+            from .contextpack import _derive_tool_name
+
+            for r in self.app._routes:
+                if r["tool"].get("expose"):
+                    by_name[r["tool"].get("name") or _derive_tool_name(r["method"], r["path"])] = r
+            for c in commands:
+                r = by_name.get(c["name"])
+                if r is not None:
+                    declared = r.get("untrusted")
+                    c["untrusted"] = bool(declared) if declared is not None else bool(
+                        r["tool"].get("open_world", r["op"].get("kind") == "proxy" or r.get("actuator")))
+                    c["timeout"] = r.get("timeout_secs") or server_cfg["request_timeout_secs"]
+                    c["max_output"] = r.get("max_output_bytes") or server_cfg["max_output_bytes"]
+            launchers = standalone.launchers(self.app, self.prog)
         return {
             "manifest": 1,
             "name": name,
             "version": version,
             "framework": {"name": "webcortex", "version": __version__},
-            "commands": [self.command_entry(t) for t in self.tools()],
+            **extra,
+            "commands": commands,
             "resources": self.every("resources/list", "resources") + self.every("resources/templates/list",
                                                                                 "resourceTemplates"),
             "prompts": self.every("prompts/list", "prompts"),
@@ -673,7 +707,8 @@ class Program:
                               "limits and sessions last one invocation",
             },
             "mcp": {"stdio": self.stdio_argv, "http": http,
-                    "protocol_versions": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]},
+                    "protocol_versions": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"],
+                    **({"launchers": launchers} if launchers else {})},
         }
 
     # -- calling -------------------------------------------------------------
@@ -796,19 +831,92 @@ class Program:
         return 0
 
     def mcp(self, rest: list[str]) -> int:
-        if rest[:1] != ["serve"] or len(rest) > 1:
-            raise CLIFailure("WC110", "use: mcp serve --stdio")
-        for flag, _ in self.args.flags:
-            # Every flag is the CLI's own here: an unknown one is refused, never
-            # ignored (`--http` used to be dropped and stdio served instead).
-            if flag == "--http":
-                raise CLIFailure("WC110", f"{self.prog} mcp serve speaks stdio only",
-                                 "use: mcp serve --stdio, or `webcortex run` to serve the app over HTTP.")
-            raise CLIFailure("WC110", f"mcp serve has no flag {flag}", "use: mcp serve --stdio [--scopes a,b]")
-        from .mcpserve import serve
+        """``mcp serve | config | install | pin | verify`` (shared contract 10.2), parsed here
+        from the raw arguments: every flag is the CLI's own, and an unknown one is refused,
+        never ignored or taken as --url remote mode."""
+        from . import standalone
 
-        app = self.app
-        return serve(lambda: app, scopes=self.args.opt("scopes"))
+        sub = rest[0] if rest else ""
+        if sub not in standalone.SPECS or len(rest) > 1:
+            raise CLIFailure("WC110", "use: mcp serve [--stdio | --http] | config | install | pin | verify",
+                             f"`{self.prog} mcp serve --help`")
+        raw = list(self.args.raw)
+        raw.remove("mcp")
+        raw.remove(sub)
+        self.url = None
+        try:
+            opts = standalone.parse(sub, raw)
+            if self.app is None:
+                raise standalone.Failure("WC102", f"mcp {sub} needs the app, not --url", exit=8)
+            if opts.get("help"):
+                spec = " ".join(f"{k}{' VALUE' if v else ''}" for k, v in standalone.SPECS[sub].items())
+                self.emit({"ok": True, "result": {"usage": f"{self.prog} mcp {sub} {spec}"}},
+                          text=f"usage: {self.prog} mcp {sub} {spec}")
+                return 0
+            if sub == "serve":
+                if opts.get("http"):
+                    return standalone.serve(self.app, opts, prog=self.prog)
+                try:
+                    return standalone.serve(self.app, opts, prog=self.prog)
+                except standalone.Failure as e:
+                    # Over stdio, stdout belongs to the protocol: a refusal to start goes to
+                    # stderr (where the client logs it), with the exit status.
+                    print(f"{self.prog} mcp: [{e.code}] {e.message}" + (f" ({e.hint})" if e.hint else ""),
+                          file=sys.stderr, flush=True)
+                    return e.exit or 8
+            if sub in ("config", "install"):
+                return self.mcp_config(sub, opts)
+            if sub == "pin":
+                path = Path(opts.get("file") or "tools.lock")
+                doc = standalone.lock_document(self.app)
+                text = json.dumps(doc, indent=2, sort_keys=True) + "\n"
+                changed = None
+                if opts.get("write"):
+                    changed = not path.exists() or path.read_text(encoding="utf-8") != text
+                    if changed:
+                        path.write_text(text, encoding="utf-8", newline="\n")
+                self.emit({"ok": True, "result": {"file": str(path), "written": bool(changed), **doc}},
+                          text=(f"{'wrote' if changed else 'unchanged:' if opts.get('write') else 'would write'} "
+                                f"{path}\nsha256:{doc['sha256']}"))
+                return 0
+            report = standalone.verify(self.app, Path(opts.get("file") or "tools.lock"))
+            if not report["ok"]:
+                what = "; ".join(f"{part} {k}: {', '.join(v)}" for part in ("changed", "added", "removed")
+                                 for k, v in report[part].items() if v) or "the instructions"
+                raise standalone.Failure("WC732", f"the tool definitions changed since they were pinned ({what})",
+                                         "Review the change, then `mcp pin --write` and install again.", exit=8)
+            self.emit({"ok": True, "result": report}, text=f"ok: sha256:{report['sha256']}")
+            return 0
+        except standalone.Failure as e:
+            raise CLIFailure(e.code, e.message, e.hint, exit=e.exit) from None
+
+    def mcp_config(self, sub: str, opts: dict) -> int:
+        from . import standalone
+
+        write = sub == "install"
+        if write and not (opts.get("write") or opts.get("yes") or opts.get("dry-run")):
+            if not (sys.stdin.isatty() and sys.stdout.isatty()):
+                raise CLIFailure("WC322", "mcp install writes client config files, and there is no terminal to ask",
+                                 "Pass --write (or --yes) to write them, or --dry-run to see the change.")
+            plan = standalone.configure(self.app, {**opts, "dry-run": True}, prog=self.prog, write=True)
+            for c in plan["clients"]:
+                print(f"{c['client']}: {c['path'] or '(printed only)'}", file=sys.stderr)
+            if input("Write them? [y/N] ").strip().lower() not in ("y", "yes"):
+                raise CLIFailure("WC322", "nothing written")
+        result = standalone.configure(self.app, opts, prog=self.prog, write=write)
+        lines = []
+        for c in result["clients"]:
+            where = c["path"] or "(paste it where the notes say)"
+            state = ""
+            if write:
+                state = " (dry run)" if c.get("dry_run") else (" written" if c.get("written") else " unchanged")
+            lines += [f"# {c['client']} ({c['scope']}): {where}{state}", c["text"].rstrip()]
+            if c["command"]:
+                lines += ["# or:", c["command"]]
+            lines += [f"# {n}" for n in c["notes"]]
+        lines += [f"# warning [{w['code']}]: {w['message']}" for w in result["warnings"]]
+        self.emit({"ok": True, "result": result}, text="\n".join(lines))
+        return 0
 
     def agents_md(self) -> int:
         block = agents_md_block(self)

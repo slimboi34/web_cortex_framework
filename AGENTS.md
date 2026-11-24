@@ -983,6 +983,9 @@ Rules:
   code by `guard.CODES[(kind, reason)]`, `capability` and `retryable` in the error. New reasons
   need a row there (a test fails otherwise) and every new WC code a catalogue entry and a docs row.
 - The manifest holds secret NAMES only. Do not add a code path that writes a value to it.
+- `<prog> mcp serve|config|install|pin|verify` live in `python/webcortex/standalone.py`, parsed
+  from the raw argv (never through `--url` mode). `--http` is MCP only and needs a token or an
+  explicit `--no-token` on loopback; install entries come from the shared `guard/_install.py`.
 
 `check()`, `openapi()`, `typescript_client()` and `security_report()` all
 `from . import _core`. They are the first things to fail when the extension is
