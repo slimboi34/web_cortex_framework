@@ -1092,3 +1092,114 @@ proptest! {
         }
     }
 }
+
+// ------------------------------------------------------ MCP (2.11 methods)
+
+/// An app with tools, a resource, a template and a prompt, built once.
+fn mcp_app() -> &'static (tokio::runtime::Runtime, std::sync::Arc<webcortex_core::App>) {
+    static APP: OnceLock<(tokio::runtime::Runtime, std::sync::Arc<webcortex_core::App>)> = OnceLock::new();
+    APP.get_or_init(|| {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let m: webcortex_core::Manifest = serde_json::from_value(json!({
+            "name": "fuzz",
+            "routes": [
+                {"id": 0, "method": "GET", "path": "/a", "op": {"kind": "static", "body": [1]},
+                 "tool": {"expose": true, "name": "a", "read_only": true},
+                 "output_schema": {"type": "array"}},
+                {"id": 1, "method": "POST", "path": "/b/{id}", "op": {"kind": "static", "body": {"ok": true}},
+                 "tool": {"expose": true, "name": "b"}},
+                {"id": 2, "method": "POST", "path": "/gated", "op": {"kind": "static", "body": {}},
+                 "tool": {"expose": true, "name": "gated"}, "approval": "required"},
+                {"id": 3, "method": "GET", "path": "/r/{id}", "op": {"kind": "static", "body": "text"}},
+                {"id": 4, "method": "POST", "path": "/p", "op": {"kind": "static", "body": "hello"},
+                 "input_schema": {"type": "object", "properties": {"x": {"type": "string"}}}},
+                {"id": 5, "method": "GET", "path": "/fixed", "op": {"kind": "static", "body": {"f": 1}}}
+            ],
+            "mcp": {"page_size": 2},
+            "mcp_resources": [{"uri": "n://{id}", "name": "n", "route_id": 3},
+                              {"uri": "n://fixed", "name": "f", "route_id": 5}],
+            "mcp_prompts": [{"name": "p", "arguments": [{"name": "x"}], "route_id": 4}]
+        }))
+        .unwrap();
+        let app = rt.block_on(webcortex_core::App::build_without_python(m)).unwrap().into_arc();
+        (rt, app)
+    })
+}
+
+fn arb_mcp_method() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just("server/discover".to_string()), Just("initialize".to_string()), Just("ping".to_string()),
+        Just("tools/list".to_string()), Just("tools/call".to_string()), Just("resources/list".to_string()),
+        Just("resources/templates/list".to_string()), Just("resources/read".to_string()),
+        Just("prompts/list".to_string()), Just("prompts/get".to_string()),
+        Just("webcortex/preflight".to_string()), "[a-z/]{0,12}",
+    ]
+}
+
+fn arb_mcp_params() -> impl Strategy<Value = Value> {
+    let meta = prop_oneof![
+        Just(Value::Null),
+        Just(json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}})),
+        arb_json().prop_map(|v| json!({"io.modelcontextprotocol/protocolVersion": v})),
+        arb_json().prop_map(|v| json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                                      "io.modelcontextprotocol/clientCapabilities": {}, "progressToken": v})),
+    ];
+    let name = prop_oneof![Just(json!("a")), Just(json!("b")), Just(json!("gated")), Just(json!("p")),
+                           Just(json!("webcortex_status")), arb_json()];
+    let uri = prop_oneof![Just(json!("n://fixed")), "n://[a-z%0-9/é]{0,8}".prop_map(Value::from), arb_json()];
+    let cursor = prop_oneof![Just(Value::Null), "[A-Za-z0-9_-]{0,24}".prop_map(Value::from), arb_json()];
+    (meta, name, uri, cursor, arb_json(), any::<bool>()).prop_map(|(meta, name, uri, cursor, args, as_object)| {
+        if !as_object {
+            return args;
+        }
+        let mut p = json!({"name": name, "uri": uri, "arguments": args, "cursor": cursor});
+        if !meta.is_null() {
+            p["_meta"] = meta;
+        }
+        p
+    })
+}
+
+proptest! {
+    #![proptest_config(cases(0.5))]
+
+    /// Any message through the MCP processor, with or without headers: no
+    /// panic, a JSON-RPC answer (or none for a notification), every error
+    /// carrying a catalogued WC code, and only the statuses the eras use.
+    #[test]
+    fn mcp_any_message_gets_a_coded_answer(
+        method in arb_mcp_method(),
+        params in arb_mcp_params(),
+        id in prop_oneof![Just(Value::Null), any::<i64>().prop_map(Value::from), "[a-z]{0,4}".prop_map(Value::from)],
+        with_headers in any::<bool>(),
+        header_method in prop_oneof![Just(None), "[a-z/]{0,10}".prop_map(Some)],
+    ) {
+        let (rt, app) = mcp_app();
+        let mut msg = json!({"jsonrpc": "2.0", "method": method, "params": params});
+        if !id.is_null() {
+            msg["id"] = id;
+        }
+        let mut headers = BTreeMap::new();
+        headers.insert("mcp-protocol-version".to_string(), "2026-07-28".to_string());
+        headers.insert("mcp-method".to_string(), header_method.unwrap_or_else(|| method.clone()));
+        let caller = webcortex_core::Principal::anonymous();
+        let mut conn = webcortex_core::mcp::Conn::local(&caller, webcortex_core::surface::Surface::McpHttp);
+        if with_headers {
+            conn.headers = Some(&headers);
+        }
+        let body = serde_json::to_vec(&msg).unwrap();
+        let answer = rt.block_on(webcortex_core::mcp::process(app, &body, &conn));
+        prop_assert!([200u16, 202, 400, 404].contains(&answer.status), "status {}", answer.status);
+        if let Some(v) = answer.body {
+            prop_assert_eq!(&v["jsonrpc"], "2.0");
+            if let Some(e) = v.get("error") {
+                let code = e["data"]["code"].as_str().unwrap_or("");
+                prop_assert!(errors::lookup(code).is_some(), "uncoded error {}", e);
+                prop_assert!(e["code"].is_i64());
+            } else {
+                prop_assert!(v["result"].is_object(), "{}", v);
+            }
+        }
+    }
+}

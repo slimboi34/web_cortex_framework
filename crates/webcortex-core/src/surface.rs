@@ -449,7 +449,12 @@ pub async fn call(app: &App, name: &str, args: &Value, caller: &Principal, ctx: 
 
     let limit = time_limit(app, route);
     let edge_trace = crate::app::EdgeTrace::default();
-    let dispatch = crate::app::with_edge_trace(edge_trace.clone(), app.tool_response(name, args, caller, 0, None, None));
+    // Boxed: the dispatch future (agents, flows, behaviours inside) is large,
+    // and held inline it overflows a runtime thread's stack in a debug build.
+    let dispatch = Box::pin(crate::app::with_edge_trace(
+        edge_trace.clone(),
+        app.tool_response(name, args, caller, 0, None, None),
+    ));
     let run = async {
         match &ctx.progress {
             Some(sink) => PROGRESS.scope(sink.clone(), dispatch).await,
@@ -659,7 +664,7 @@ pub async fn read_resource(app: &App, uri: &str, caller: &Principal) -> Result<R
     req.principal = caller.clone();
     req.route_id = Some(route.id);
     req.path_params = path_params;
-    let res = match tokio::time::timeout(time_limit(app, route), app.dispatch(req)).await {
+    let res = match tokio::time::timeout(time_limit(app, route), Box::pin(app.dispatch(req))).await {
         Ok(res) => res,
         Err(_) => return Err(ReadError::Failed(SurfaceError::new("WC203", "reading the resource timed out"))),
     };
@@ -729,7 +734,7 @@ pub async fn get_prompt(
     req.route_id = Some(route.id);
     req.headers.insert("content-type".into(), "application/json".into());
     req.body = bytes::Bytes::from(serde_json::to_vec(args).unwrap_or_default());
-    let res = match tokio::time::timeout(time_limit(app, route), app.dispatch(req)).await {
+    let res = match tokio::time::timeout(time_limit(app, route), Box::pin(app.dispatch(req))).await {
         Ok(res) => res,
         Err(_) => return Err(Some(SurfaceError::new("WC203", "rendering the prompt timed out"))),
     };
@@ -809,7 +814,7 @@ mod tests {
     #[tokio::test]
     async fn descriptors_carry_title_output_schema_meta_and_honest_destructive_hints() {
         let app = app(json!([]), json!([])).await;
-        let tools: Vec<Value> = list_tools(&app, &anyone()).iter().map(crate::mcp::tool_descriptor).collect();
+        let tools: Vec<Value> = list_tools(&app, &anyone()).iter().map(|t| crate::mcp::tools::descriptor(t, crate::mcp::era::Era::Legacy)).collect();
         let by = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap().clone();
         let get = by("get_note");
         assert_eq!(get["title"], "Get a note");

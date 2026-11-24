@@ -924,7 +924,8 @@ async fn route_request(
     };
 
     let mut reply = if let Some(rest) = control {
-        Reply::Full(control_plane(app, &method, rest, &body, &principal, request_id).await)
+        let mcp = McpRequest { headers: &headers, rate_key: app.rate_limiter.is_some().then(|| rate_key.clone()) };
+        Reply::Full(control_plane(app, &method, rest, &body, &principal, request_id, mcp).await)
     } else {
         let timeout = std::time::Duration::from_secs(secs);
         // The run a request starts writes its trace id here, so a 504 can
@@ -1197,6 +1198,14 @@ async fn drain(body: &mut Incoming) {
 /// Everything except `/health` requires the `webcortex:admin` scope when any
 /// authentication is configured. An open MCP endpoint is an open door to every
 /// tool in the app.
+/// What the MCP endpoint needs from the HTTP request beyond the body.
+struct McpRequest<'a> {
+    headers: &'a std::collections::BTreeMap<String, String>,
+    /// The caller's rate-limit key: a legacy batch's second and later
+    /// `tools/call` each cost a token (the POST paid for the first).
+    rate_key: Option<String>,
+}
+
 async fn control_plane(
     app: &Arc<App>,
     method: &str,
@@ -1204,6 +1213,7 @@ async fn control_plane(
     body: &[u8],
     principal: &Principal,
     request_id: &str,
+    mcp_req: McpRequest<'_>,
 ) -> WebCortexResponse {
     let auth_configured = !app.manifest.auth.api_keys.is_empty() || app.manifest.auth.jwt.is_some();
     if let Some(refused) = control_refusal(app, rest, principal) {
@@ -1355,16 +1365,22 @@ async fn control_plane(
             }),
         ),
 
-        ("POST", "/mcp") => mcp::handle_request(app, body, principal, request_id).await,
+        ("POST", "/mcp") => {
+            let conn = mcp::Conn {
+                caller: principal,
+                surface: crate::surface::Surface::McpHttp,
+                request_id,
+                headers: Some(mcp_req.headers),
+                rate_key: mcp_req.rate_key,
+                prepaid: true,
+                progress: None,
+            };
+            mcp::handle_http(app, body, &conn).await
+        }
 
-        ("GET", "/mcp") => WebCortexResponse::json(
-            200,
-            &serde_json::json!({
-                "transport": "streamable-http",
-                "protocolVersion": mcp::PROTOCOL_VERSION,
-                "hint": "POST JSON-RPC to this endpoint",
-            }),
-        ),
+        // 2026-07-28: no server stream, no session to delete (was a 200 info
+        // document through 2.10).
+        ("GET" | "DELETE", "/mcp") => mcp::method_not_allowed(method),
 
         ("GET", "/routes") => WebCortexResponse::json(
             200,
