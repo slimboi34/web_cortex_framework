@@ -15,10 +15,14 @@ Rust without changing:
 
 Equal results must be type-exact (``True`` is not ``1``, ``1`` is not
 ``1.0``; NaN and ``-0.0`` compare by ``repr``); failures must be the same
-exception type with the same message. The one intended difference (PLAN
-§3.3): a *valid* body nested past the interpreter's recursion limit, which
+exception type with the same message. The intended differences: (PLAN
+§3.3) a *valid* body nested past the interpreter's recursion limit, which
 2.9.1 on CPython 3.12/3.13 reports as "nested too deeply", may now say "nested
-more than 512 levels deep", as it already does on 3.14.
+more than 512 levels deep", as it already does on 3.14; and (2.11.0) an
+unhandled exception, which 2.9.1 reported with ``fail("internal error")``, is
+now the same 500 WC002 error as a response that also names the exception's
+class (``"type"``), so an agent can tell a bug from a missing variable
+(:func:`as_2_9_1` maps it back, and checks every other field).
 
 Run more examples locally:
 
@@ -1449,6 +1453,27 @@ def test_binding_matches_2_9_1(bound, case):
         assert old == new, (index, raw, old, new)
 
 
+def as_2_9_1(calls: list) -> list:
+    """The 2.11.0 delivery of an unhandled exception, as 2.9.1 made it: a
+    500 WC002 response whose body is exactly the runtime's own error plus
+    ``type`` becomes ``("fail", message)``. Anything else is left alone."""
+    out = []
+    for call in calls:
+        if call[0] == "complete" and call[1] == 500 and call[3] == "application/json" \
+                and call[4] == [("x-webcortex-error", "WC002")]:
+            from webcortex.errors import error_body
+
+            body = json.loads(call[2])
+            err = body.get("error", {})
+            expected = error_body(500, err.get("message", ""), "WC002")
+            if isinstance(err.get("type"), str) and err["type"] and \
+                    {"error": {k: v for k, v in err.items() if k != "type"}} == expected:
+                out.append(("fail", err["message"]))
+                continue
+        out.append(call)
+    return out
+
+
 @DIFF
 @given(handler_requests())
 def test_dispatch_matches_2_9_1(bound, case):
@@ -1460,7 +1485,7 @@ def test_dispatch_matches_2_9_1(bound, case):
         new_d.submit(index, copy.deepcopy(raw), new)
         old_calls, new_calls = old.wait(), new.wait()
     assert len(new_calls) == 1, new_calls
-    assert new_calls == old_calls, (index, raw)
+    assert as_2_9_1(new_calls) == old_calls, (index, raw)
 
 
 def _req(query=None, path_params=None, body=b"", query_all=None, **extra):
@@ -1514,6 +1539,6 @@ def test_dispatch_grid_matches_2_9_1(bound):
             old_d.submit(index, copy.deepcopy(raw), old)
             new_d.submit(index, copy.deepcopy(raw), new)
             old_calls, new_calls = old.wait(), new.wait()
-            if old_calls != new_calls or len(new_calls) != 1:
+            if old_calls != as_2_9_1(new_calls) or len(new_calls) != 1:
                 bad.append((index, raw, old_calls, new_calls))
     assert not bad, f"{len(bad)} differences, first: {bad[:3]}"

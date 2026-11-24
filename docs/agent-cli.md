@@ -76,7 +76,10 @@ Global flags: `--url`, `--key`, `--token-env VAR`, `--scopes a,b`, `--json`, `--
     result alone: a string as plain text, anything else as one line of JSON.
   - Every built-in (`list`, `describe`, `schema`, `manifest`, ...) answers in the same envelope:
     `{"ok": true, "result": {...}}`.
-  - `{"ok": false, "error": {"code": "WC206", "message": "...", "hint": "..."}}`.
+  - `{"ok": false, "error": {"code": "WC206", "message": "...", "hint": "..."}}`. An unhandled
+    exception in the tool is `WC002` with the opaque message `internal error` and `"type"`, the
+    exception's class (`KeyError`, `RuntimeError`), so an agent can tell a bug from a missing
+    setting; the traceback is in the log, with credentials masked.
   - Agents ignore keys they do not know.
 - A terminal, or `--text`: readable text; errors on stderr.
 - Progress (`--progress`) and notes go to stderr, never stdout. No prompts, colour or `getpass`

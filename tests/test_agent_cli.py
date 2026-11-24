@@ -445,3 +445,68 @@ def test_mcp_serve_http_is_refused_not_served_as_stdio(tmp_path):
     r = subprocess.run([sys.executable, "leaky.py", "mcp", "serve", "--stdio"], cwd=tmp_path, capture_output=True,
                        text=True, input=json.dumps(init) + "\n", timeout=60)
     assert r.returncode == 0 and json.loads(r.stdout.splitlines()[0])["result"]["serverInfo"]["name"] == "leaky"
+
+
+def test_unhandled_exception_is_logged_redacted_and_typed(tmp_path):
+    """The traceback of an unhandled exception goes to stderr without the
+    credential a client library put in its message; the caller's WC002 stays
+    opaque but names the exception class."""
+    (tmp_path / "leaky.py").write_text(LEAKY, encoding="utf-8")
+    env = {**os.environ, "ACME_API_TOKEN": LEAK_TOKEN, "WEBCORTEX_LOG": "warn"}
+    env.pop("WEBCORTEX_DEBUG_ERRORS", None)
+    r = subprocess.run([sys.executable, "leaky.py", "leak"], cwd=tmp_path, env=env, capture_output=True, text=True,
+                       timeout=60)
+    assert r.returncode == 1
+    err = json.loads(r.stdout)["error"]
+    assert err["code"] == "WC002" and err["message"] == "internal error" and err["type"] == "RuntimeError"
+    assert "RuntimeError: 401 from" in r.stderr, "the traceback is still logged"
+    assert LEAK_TOKEN not in r.stdout + r.stderr
+    msgs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "leak", "arguments": {}}}]
+    r = subprocess.run([sys.executable, "leaky.py", "mcp", "serve", "--stdio"], cwd=tmp_path, env=env,
+                       input="".join(json.dumps(m) + "\n" for m in msgs), capture_output=True, text=True, timeout=60)
+    answers = {a.get("id"): a for a in map(json.loads, r.stdout.splitlines())}
+    assert answers[2]["result"]["isError"] is True
+    assert answers[2]["result"]["structuredContent"]["error"]["type"] == "RuntimeError"
+    assert LEAK_TOKEN not in r.stdout + r.stderr and "unhandled handler exception" in r.stderr
+
+
+def test_unhandled_exception_type_reaches_the_http_route(tmp_path):
+    with serve(LEAKY, tmp_path, env={"ACME_API_TOKEN": LEAK_TOKEN}) as base:
+        from mcp_helpers import post
+
+        status, _, body = post(base, {}, path="/tools/leak")
+    assert status == 500 and body["error"]["code"] == "WC002" and body["error"]["type"] == "RuntimeError"
+    log = (tmp_path / "server.log").read_text()
+    assert "unhandled handler exception" in log and LEAK_TOKEN not in log
+
+
+@pytest.mark.parametrize("text, kept", [
+    ("GET https://u:hunter2-secret@db.example/x", "https://u:[redacted]@db.example/x"),
+    ("Authorization: Bearer abcdef123456", "Authorization: Bearer [redacted]"),
+    ("headers={'authorization': 'Basic dXNlcjpwYXNz'}", "'authorization': 'Basic [redacted]'"),
+    ("?api_key=SEKRET1&page=2", "?api_key=[redacted]&page=2"),
+    ("token=abc.def.ghi rest", "token=[redacted] rest"),
+    ("client_secret: 'zzz999'", "client_secret: '[redacted]'"),
+    ("x-api-key: k-123456789", "x-api-key: [redacted]"),
+    ("a plain message with no credential", "a plain message with no credential"),
+])
+def test_scrub_masks_credential_shapes(text, kept):
+    from webcortex._redact import scrub
+
+    out = scrub(text)
+    assert kept in out, out
+    assert scrub(out) == out, "idempotent"
+
+
+def test_scrub_is_linear_on_hostile_input():
+    import time
+
+    from webcortex._redact import scrub
+
+    hostile = "://a:" * 200_000 + "token=" * 100_000 + "Bearer " * 100_000
+    started = time.perf_counter()
+    scrub(hostile)
+    assert time.perf_counter() - started < 5.0

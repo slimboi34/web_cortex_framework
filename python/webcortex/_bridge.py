@@ -62,6 +62,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any, Callable, Sequence
 
 from . import _core
+from ._redact import scrub as _scrub
 
 __all__ = ["Dispatcher", "free_threaded", "default_worker_count"]
 
@@ -135,7 +136,7 @@ class _LoopWorker:
         try:
             task = self.loop.create_task(_run_async(coro_fn, completer))
         except Exception:
-            _fail(completer, traceback.format_exc())
+            _fail(completer, _scrub(traceback.format_exc()))
             return
         task.add_done_callback(lambda t: _settle_task(t, completer))
 
@@ -828,7 +829,7 @@ def _unsendable(exc: Exception, completer: Any) -> None:
     """`_deliver`: the handler's value could not be encoded."""
     # Logged in full; the client sees the traceback only when tracebacks are
     # explicitly exposed, as for an exception the handler raised.
-    detail = "".join(traceback.format_exception(exc))
+    detail = _scrub("".join(traceback.format_exception(exc)))
     print(f"[webcortex] handler returned a value that cannot be sent:\n{detail}",
           file=sys.stderr, flush=True)
     _fail(completer, f"handler returned an unserialisable value:\n{detail}" if _EXPOSE_TRACEBACKS
@@ -838,7 +839,7 @@ def _unsendable(exc: Exception, completer: Any) -> None:
 def _refused(exc: Exception, completer: Any) -> None:
     """`_deliver`: the runtime refused the response (it re-checks status and
     headers). Fail the request with the reason instead of leaving it to time out."""
-    detail = "".join(traceback.format_exception(exc))
+    detail = _scrub("".join(traceback.format_exception(exc)))
     print(f"[webcortex] response refused:\n{detail}", file=sys.stderr, flush=True)
     _fail(completer, detail if _EXPOSE_TRACEBACKS else "handler returned a response the server could not send")
 
@@ -862,10 +863,19 @@ def _deliver_exception(exc: BaseException, completer: Any) -> None:
                  completer)
         return
 
-    detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-    # Always logged in full, so nothing is lost by not returning it.
+    # Logged in full, less credentials (Authorization values, key=/token=
+    # parameters, URL passwords): a client library's message often carries
+    # the very token it sent.
+    detail = _scrub("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
     print(f"[webcortex] unhandled handler exception:\n{detail}", file=sys.stderr, flush=True)
-    _fail(completer, detail if _EXPOSE_TRACEBACKS else "internal error")
+    # The caller keeps the opaque message, plus the exception's class, so an
+    # agent can tell a bug (KeyError) from configuration (a missing variable).
+    from .errors import error_body
+
+    body = error_body(500, detail if _EXPOSE_TRACEBACKS else "internal error", "WC002")
+    cause = exc.__cause__ if isinstance(exc, _HandlerExit) and exc.__cause__ is not None else exc
+    body["error"]["type"] = type(cause).__name__
+    _deliver(Response(body, 500, headers={"x-webcortex-error": "WC002"}), completer)
 
 
 def _settle_behaviour(future: Any, completer: Any) -> None:
@@ -886,12 +896,12 @@ def _behaviour_failed(exc: BaseException, completer: Any) -> None:
             completer.complete({"halted": True, "reason": str(exc)})
             return
         except Exception:
-            traceback.print_exc()
+            print(_scrub(traceback.format_exc()), file=sys.stderr, flush=True)
             return
     if isinstance(exc, ResultTooLarge):
         _fail(completer, f"{exc.code}: {exc.message}")
         return
-    detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    detail = _scrub("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
     print(f"[webcortex] behaviour failed:\n{detail}", file=sys.stderr, flush=True)
     _fail(completer, detail if _EXPOSE_TRACEBACKS else "behaviour failed")
 
@@ -903,7 +913,7 @@ def _behaviour_result(value: Any, completer: Any) -> None:
     except (ResultTooLarge, _CallerGone) as e:
         _fail(completer, f"{e.code}: {e.message}")
     except Exception:
-        detail = traceback.format_exc()
+        detail = _scrub(traceback.format_exc())
         print(f"[webcortex] behaviour returned an unconvertible value:\n{detail}",
               file=sys.stderr, flush=True)
         _fail(completer, detail if _EXPOSE_TRACEBACKS else
@@ -916,4 +926,4 @@ def _fail(completer: Any, message: str) -> None:
     try:
         completer.fail(message)
     except Exception:  # pragma: no cover
-        traceback.print_exc()
+        print(_scrub(traceback.format_exc()), file=sys.stderr, flush=True)

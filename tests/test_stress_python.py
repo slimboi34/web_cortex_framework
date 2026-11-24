@@ -756,6 +756,15 @@ def test_the_result_caps_are_read_from_the_environment():
     assert out.stdout.split() == ["7", str(64 * 1024 * 1024)]
 
 
+def _failed(call) -> str:
+    """The exception class an unhandled-exception answer names: since 2.11.0
+    a 500 WC002 response with ``type`` (it was ``fail("internal error")``)."""
+    kind, status, raw, *_ = call
+    err = json.loads(raw)["error"]
+    assert (kind, status, err["code"], err["message"]) == ("complete", 500, "WC002", "internal error"), call
+    return err["type"]
+
+
 def test_sys_exit_in_an_async_handler_does_not_kill_its_event_loop():
     # 2.5.3: SystemExit escaped the task into run_forever(), the loop thread
     # died, and every later request queued on that loop timed out (504).
@@ -770,8 +779,8 @@ def test_sys_exit_in_an_async_handler_does_not_kill_its_event_loop():
 
     d = Dispatcher([exits, interrupts, fine], workers=2)
     try:
-        assert _dispatch(d, 0)[0] == "fail"
-        assert _dispatch(d, 1)[0] == "fail"
+        assert _failed(_dispatch(d, 0)) == "SystemExit"
+        assert _failed(_dispatch(d, 1)) == "KeyboardInterrupt"
         for _ in range(8):  # both loops, several times
             kind, status, raw, *_ = _dispatch(d, 2)
             assert (kind, status, json.loads(raw)) == ("complete", 200, {"ok": True})
@@ -788,7 +797,7 @@ def test_sys_exit_in_a_sync_handler_fails_only_that_request():
 
     d = Dispatcher([exits, fine], workers=1)
     try:
-        assert _dispatch(d, 0)[0] == "fail"
+        assert _failed(_dispatch(d, 0)) == "SystemExit"
         assert _dispatch(d, 1)[:2] == ("complete", 200)
     finally:
         d.shutdown()

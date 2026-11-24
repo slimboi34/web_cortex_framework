@@ -127,6 +127,10 @@ Built on 2.10.0, whose bridge and hot path are unchanged.
     because it refuses `temperature`, `top_p` and `top_k` on every model (WebCortex sends
     `temperature` whenever an app sets it); under it such a call fails before it is sent,
     with WC101. Every other request and response field WebCortex uses is unaffected.
+17. An unhandled exception in a Python handler is still `WC002` with the message `internal error`,
+    and its error object now names the exception's class: `"type": "KeyError"`, on the HTTP route,
+    over MCP (`structuredContent.error`) and in the agent CLI's envelope. A failing surface error
+    also carries `capability` and `retryable` when the handler's error body sets them.
 
 ### Security
 
@@ -138,6 +142,11 @@ Built on 2.10.0, whose bridge and hot path are unchanged.
   `Location` header. A redirect is now WC108, naming the origin it pointed at (exit 7 from the
   agent CLI), and nothing is sent there. The operator commands had done this since 2.2 (`halt`,
   `release`) and 2.5 (`status`, `doctor`).
+- **Tracebacks are logged without credentials.** The log line for an unhandled exception in a
+  handler, behaviour or encoder printed the exception text as raised, and client libraries put
+  the token they sent in their messages (`?api_key=...`, `Authorization: Bearer ...`,
+  `https://user:password@...`). Those shapes are now masked (`[redacted]`) before the traceback
+  is written, and before it is returned under `WEBCORTEX_DEBUG_ERRORS=1`.
 
 ### Known limits
 

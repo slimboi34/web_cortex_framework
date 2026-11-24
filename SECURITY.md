@@ -630,6 +630,12 @@ has a repro that failed before the fix and a regression test):
   `urllib`'s default opener, sending the API key, bearer token or admin key to whatever host a
   3xx named. They now refuse every redirect (WC108) and name its origin; the credential goes only
   to the URL given (`webcortex/_http.py`; `test_mcp_cli.py`).
+- The log line for an unhandled handler exception printed the exception text verbatim, so a
+  client library's `401 from https://api...?api_key=<token>` put the token in the server log
+  and, over stdio, on the harness's stderr. Tracebacks now pass through credential patterns
+  (Authorization values, `key=`/`token=`/`secret=` parameters, URL passwords) first
+  (`webcortex/_redact.py`; `test_agent_cli.py`). The caller's WC002 stays opaque and gains
+  `"type"`, the exception class.
 
 **Trust statement for in-process surfaces.** The stdio server and the agent CLI without `--url`
 run with the operating-system user's authority: they hold the app's secrets and database already,

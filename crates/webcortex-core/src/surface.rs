@@ -135,6 +135,8 @@ impl CallCtx {
 /// A failure, shaped once for every surface: `{code, message, hint}` from the
 /// catalogue, plus the HTTP status the route answered with (the agent CLI maps
 /// exit codes from it), `retry_after` for a rate limit and the run's trace id.
+/// `extra` holds the optional keys of the shared agent-CLI contract a handler's
+/// error body may carry (see [`ERROR_EXTRA_KEYS`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SurfaceError {
     pub code: String,
@@ -143,7 +145,15 @@ pub struct SurfaceError {
     pub status: Option<u16>,
     pub retry_after: Option<u64>,
     pub trace_id: Option<String>,
+    pub extra: serde_json::Map<String, Value>,
 }
+
+/// Keys of a handler's error body that reach every surface's error object:
+/// `type` (the class of an unhandled exception, WC002), `capability` (the
+/// guard capability a refusal concerns), both strings of at most 200 bytes,
+/// and `retryable`, a boolean. Anything else in the body stays on the HTTP
+/// route.
+pub const ERROR_EXTRA_KEYS: [&str; 3] = ["type", "capability", "retryable"];
 
 impl SurfaceError {
     pub fn new(code: &str, message: impl Into<String>) -> Self {
@@ -154,6 +164,7 @@ impl SurfaceError {
             status: crate::errors::lookup(code).and_then(|e| e.status),
             retry_after: None,
             trace_id: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -172,6 +183,9 @@ impl SurfaceError {
         }
         if let Some(t) = &self.trace_id {
             e["trace_id"] = json!(t);
+        }
+        for (k, v) in &self.extra {
+            e[k.as_str()] = v.clone();
         }
         e
     }
@@ -609,7 +623,21 @@ pub fn error_from_response(res: &WebCortexResponse) -> SurfaceError {
         .or_else(|| body.get("trace_id"))
         .and_then(|t| t.as_str())
         .map(str::to_string);
-    SurfaceError { code, message, hint, status: Some(res.status), retry_after, trace_id }
+    let mut extra = serde_json::Map::new();
+    if let Some(err) = err {
+        for key in ERROR_EXTRA_KEYS {
+            match (key, err.get(key)) {
+                ("retryable", Some(v @ Value::Bool(_))) => {
+                    extra.insert(key.to_string(), v.clone());
+                }
+                ("type" | "capability", Some(Value::String(s))) if s.len() <= 200 => {
+                    extra.insert(key.to_string(), Value::String(s.clone()));
+                }
+                _ => {}
+            }
+        }
+    }
+    SurfaceError { code, message, hint, status: Some(res.status), retry_after, trace_id, extra }
 }
 
 /// `tool_called` / `tool_refused` in the audit trail, with the door the call
@@ -1143,5 +1171,25 @@ mod tests {
             .map(|p| p["subject"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(found, vec!["agent hot", "agent topp", "behaviour b"]);
+    }
+
+    #[test]
+    fn contract_keys_of_an_error_body_reach_the_surface_error() {
+        let body = json!({"error": {"status": 500, "code": "WC002", "message": "internal error", "hint": "h",
+                                    "type": "RuntimeError", "capability": "net", "retryable": false,
+                                    "traceback": "never copied", "detail": {"nested": 1}}});
+        let mut res = WebCortexResponse::json(500, &body);
+        res.headers.push(("x-webcortex-error".into(), "WC002".into()));
+        let e = error_from_response(&res);
+        assert_eq!(e.code, "WC002");
+        let j = e.to_json();
+        assert_eq!(j["type"], "RuntimeError");
+        assert_eq!(j["capability"], "net");
+        assert_eq!(j["retryable"], false);
+        assert!(j.get("traceback").is_none() && j.get("detail").is_none(), "{j}");
+        // A long or non-scalar value is dropped, not truncated.
+        let body = json!({"error": {"code": "WC002", "message": "m", "type": "x".repeat(201), "retryable": "yes"}});
+        let j = error_from_response(&WebCortexResponse::json(500, &body)).to_json();
+        assert!(j.get("type").is_none() && j.get("retryable").is_none(), "{j}");
     }
 }
