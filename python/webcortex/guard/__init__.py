@@ -192,6 +192,30 @@ class AppUpstream(Upstream):
         return super().replace(base_url, **changes)
 
 
+class AppSecret(Secret):
+    """:class:`Secret` as ``app.secret(...)`` returns it: each value it loads (at start, and on
+    every :meth:`reload`, as a rotated ``NAME_FILE`` or a refreshed token does) is also given to
+    the runtime's result hygiene, so a rotated value is masked in results too (review round 1:
+    only the Python redactor learned it)."""
+
+    __slots__ = ()
+
+    def _load(self) -> None:
+        super()._load()
+        value = self._value
+        if value:
+            try:
+                from .. import _core
+
+                register = getattr(_core, "register_secret", None)
+                if register is not None and self.problem() != "placeholder":
+                    register(self.name, value)
+                    if value.strip() != value:
+                        register(self.name, value.strip())
+            except ImportError:  # pragma: no cover - the extension is always there
+                pass
+
+
 class RefusingUpstream:
     """The handle of an upstream a plain app declared without the flags its URL needs (plain
     http, or a private address): every call raises the refusal; ``webcortex check`` lists it."""

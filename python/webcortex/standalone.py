@@ -204,9 +204,9 @@ def prepare_http(app: Any, opts: dict, offered: list[str]) -> tuple[str, int]:
         app.api_key(token_env, id="mcp-client", scopes=sorted(scopes))
         app._auth["bearer_api_keys"] = True
         # The token is a secret like any other: scrubbed from every result.
-        from .guard import Secret
+        from .guard import AppSecret
 
-        app._policy.secrets.setdefault(token_env, Secret(token_env, required=True, min_length=16))
+        app._policy.secrets.setdefault(token_env, AppSecret(token_env, required=True, min_length=16))
     elif not own_auth and not opts.get("no-token"):
         raise Failure("WC730", f"mcp serve --http on {host} needs a token",
                       "Pass --token-env VAR (clients send 'Authorization: Bearer <token>'), or --no-token on a "
@@ -217,8 +217,86 @@ def prepare_http(app: Any, opts: dict, offered: list[str]) -> tuple[str, int]:
     return host, port
 
 
+class _RedactingStream:
+    """``sys.stderr`` (and, over stdio, ``sys.stdout``) while a tool server runs: what tool code
+    writes goes out a line at a time through the shared redactor, via the runtime's
+    non-blocking log writer (decision D2; review round 1: ``print(token, file=sys.stderr)``
+    and ``logging`` wrote the raw secret). A C extension writing to descriptor 2 directly is
+    not covered."""
+
+    def __init__(self, raw: Any) -> None:
+        import threading
+
+        self._raw = raw
+        self._buf = ""
+        self._lock = threading.Lock()
+
+    def _emit(self, text: str) -> None:
+        from .guard import REDACTOR
+
+        text = REDACTOR.scrub(text)
+        try:
+            from . import _core
+
+            _core.log_line(text)
+        except Exception:  # noqa: BLE001 - no writer: the plain stream
+            self._raw.write(text)
+
+    def write(self, s: Any) -> int:
+        if not isinstance(s, str):
+            return self._raw.write(s)
+        with self._lock:
+            self._buf += s
+            if "\n" in self._buf:
+                head, _, self._buf = self._buf.rpartition("\n")
+                self._emit(head + "\n")
+            if len(self._buf) > 65536:
+                text, self._buf = self._buf, ""
+                self._emit(text)
+        return len(s)
+
+    def flush(self) -> None:
+        with self._lock:
+            text, self._buf = self._buf, ""
+        if text:
+            self._emit(text)
+
+    def writable(self) -> bool:
+        return True
+
+    def __getattr__(self, name: str) -> Any:  # fileno, isatty, encoding, errors, buffer ...
+        return getattr(self._raw, name)
+
+
+def redact_stdio() -> None:
+    """Install the redacting ``sys.stderr`` and a log-record factory that scrubs every record's
+    message and exception text (any logger, any handler), once per process."""
+    import logging
+
+    if isinstance(sys.stderr, _RedactingStream):
+        return
+    sys.stderr = _RedactingStream(sys.stderr)
+    from .guard import REDACTOR
+
+    previous = logging.getLogRecordFactory()
+
+    def factory(*args: Any, **kwargs: Any) -> logging.LogRecord:
+        record = previous(*args, **kwargs)
+        try:
+            message = record.getMessage()
+        except Exception:  # noqa: BLE001 - a broken format string is logging's to report
+            return record
+        record.msg, record.args = REDACTOR.scrub(message), None
+        if record.exc_info and not record.exc_text:
+            record.exc_text = REDACTOR.scrub(logging.Formatter().formatException(record.exc_info))
+        return record
+
+    logging.setLogRecordFactory(factory)
+
+
 def serve(app: Any, opts: dict, *, prog: str) -> int:
     """``<prog> mcp serve``: stdio (the default) or ``--http``."""
+    redact_stdio()
     if opts.get("http") and opts.get("stdio"):
         raise Failure("WC110", "choose --stdio or --http", exit=2)
     if opts.get("env-file"):

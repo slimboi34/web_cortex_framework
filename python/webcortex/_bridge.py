@@ -912,8 +912,18 @@ def _deliver_exception(exc: BaseException, completer: Any) -> None:
 
     body = error_body(500, detail if _EXPOSE_TRACEBACKS else "internal error", "WC002")
     cause = exc.__cause__ if isinstance(exc, _HandlerExit) and exc.__cause__ is not None else exc
-    body["error"]["type"] = type(cause).__name__
+    body["error"]["type"] = _public_type(cause)
     _deliver(Response(body, 500, headers={"x-webcortex-error": "WC002"}), completer)
+
+
+def _public_type(exc: BaseException) -> str:
+    """The exception's class name if it is a built-in one, else its nearest built-in base:
+    a class name is data a handler chose (review round 1: ``type("Err_" + token, ...)`` put the
+    token in the error)."""
+    for cls in type(exc).__mro__:
+        if cls.__module__ == "builtins":
+            return cls.__name__
+    return "Exception"
 
 
 def _settle_behaviour(future: Any, completer: Any) -> None:

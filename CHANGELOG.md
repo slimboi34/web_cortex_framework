@@ -54,7 +54,7 @@ Changed comes first: items 18 to 22 change what an existing app's tools return o
     `temperature` whenever an app sets it); under it such a call fails before it is sent,
     with WC101. Every other request and response field WebCortex uses is unaffected.
 17. An unhandled exception in a Python handler is still `WC002` with the message `internal error`,
-    and its error object now names the exception's class: `"type": "KeyError"`, on the HTTP route,
+    and its error object now names the exception's built-in class (`"type": "KeyError"`; an app's own exception class is reported as its nearest built-in base), on the HTTP route,
     over MCP (`structuredContent.error`) and in the agent CLI's envelope. A failing surface error
     also carries `capability` and `retryable` when the handler's error body sets them.
 18. **Every tool on the agent surfaces (MCP over HTTP and stdio, the CLI, the test client) now has
@@ -209,6 +209,13 @@ Changed comes first: items 18 to 22 change what an existing app's tools return o
 
 ### Security
 
+- **Review round 1, result hygiene.** Declared secrets are also masked as hex, lower-case
+  percent-encoding, JSON `\u` escapes and base64 at any offset (a Basic credential); invisible
+  characters are stripped before secrets are looked for; binary resources are scrubbed; a secret
+  reloaded at run time (`reload()`, a rotated `NAME_FILE`) is masked from then on; a result that is
+  not strict JSON (NaN, a lone surrogate) is read leniently and cleaned; standalone, tool code's
+  stderr and log records pass the redactor; the error `"type"` names only built-in exception
+  classes; repeated `"://"` no longer makes cleaning slow.
 - **Review round 1, network.** `--host [::1]` no longer turns the Host check off (and `::1`,
   `localhost` start); a tool server bound beyond loopback without a token refuses to start
   (WC730) however it is started (`webcortex run`, `app.run()`, `WEBCORTEX_HOST`, not only

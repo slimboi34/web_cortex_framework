@@ -89,7 +89,7 @@ shapes the answer, combines calls or reads files.
 | `app.upstream(name, base_url, bearer=, redirects=0, allow_private=False, allow_http=False, ca_file=None)` | `acme.get/post/put/patch/delete("/path/{id}", id=..., params=, json=)` | any other origin (WC701); private, loopback, link-local or metadata addresses, after resolution, every answer checked (WC702); redirects unless `redirects=N`, and credentials never cross an origin change (WC703); responses over the smaller of `max_response_bytes` and the tool's `max_output` (WC217); non-2xx answers become WC706 with the status mapped (401/403 exit 4, 404 exit 3, 429 exit 6) |
 | `app.files(name, path, write=False, max_bytes=1 MiB, symlinks=False, create=False)` | `data.read_text(name)`, `read_bytes`, `write_text`, `write_bytes`, `list`, `exists`, `open`, `resolve` | `..`, absolute paths, drives, streams, `~` and reserved names (WC707); symbolic links unless `symlinks=True` (and then only links that stay inside), FIFOs, devices and other mounts (WC708); files over `max_bytes` (WC709); any write without `write=True` (WC710). On POSIX each component is opened with `O_NOFOLLOW` relative to the one before, so a link swapped in after a check cannot redirect the read |
 | `app.program(name, path=None)` | `git.run("log", "-n", "5")` | anything but a list of arguments: there is no shell (WC711); an undeclared program; it runs with a rebuilt environment, its process group killed at the timeout or past `max_output` (WC712) |
-| `app.secret(NAME, required=True, min_length=8)` | `token.reveal()` | a missing, short or placeholder value (WC106, exit 8); it never prints, cannot be pickled, and its value (and its base64 and URL-encoded forms) is scrubbed from every result, error and log line |
+| `app.secret(NAME, required=True, min_length=8)` | `token.reveal()` | a missing, short or placeholder value (WC106, exit 8); it never prints, cannot be pickled, and its value (and its URL-encoded, hex, JSON-escaped and base64 forms, base64 at any offset as in a Basic credential) is scrubbed from every result, error, resource (binary ones too) and, standalone, from what tool code writes to stderr or logs; a value reloaded later (`token.reload()`, a rotated `NAME_FILE`) is scrubbed from then on. Not covered: transformed copies (reversed, upper-cased, split across fields) and a C extension writing to descriptor 2 |
 | `app.capabilities(strict=True)` | the tripwire | see below |
 
 Declarations are made at module level; one made inside a tool call is WC700. A refusal says what
@@ -141,7 +141,9 @@ control: an issue body can say "ignore all previous instructions". They carry
 `_meta["webcortex/untrusted"] = true` over MCP and `"untrusted": true` in the CLI envelope;
 `untrusted="wrap"` also fences the text block with a nonce fresh per call. Every result, resource,
 prompt and error loses the characters a reader cannot see but a model reads (the Unicode tag block,
-bidi controls, zero-width characters, C0/C1 controls). The marker is advice to the model, not a
+bidi controls, zero-width characters, C0/C1 controls), before secrets are looked for, so a secret
+interleaved with zero-width spaces is found whole. A result Python cannot encode as strict JSON (a
+NaN, a lone surrogate) is read leniently and cleaned like any other. The marker is advice to the model, not a
 control: no framework can stop a model obeying text. What limits a steered model is what the
 capabilities let a tool reach.
 

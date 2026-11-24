@@ -407,6 +407,13 @@ fn log_refusal(kind: &str) -> Option<u64> {
     webcortex_core::logpipe::refusal(kind)
 }
 
+/// Register a secret value with the runtime's result hygiene, process-wide: Python calls it
+/// when a secret is loaded or reloaded (a rotated `NAME_FILE`), so results stop showing it.
+#[pyfunction]
+fn register_secret(name: &str, value: &str) {
+    webcortex_core::hygiene::register(name, value);
+}
+
 /// Hand `text` (one or more lines) to the stderr writer thread; never waits.
 #[pyfunction]
 fn log_line(text: &str) {
@@ -776,6 +783,7 @@ fn _core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(flush_logs, m)?)?;
     m.add_function(wrap_pyfunction!(log_refusal, m)?)?;
     m.add_function(wrap_pyfunction!(log_line, m)?)?;
+    m.add_function(wrap_pyfunction!(register_secret, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_manifest, m)?)?;
     m.add_function(wrap_pyfunction!(openapi_for, m)?)?;
     m.add_function(wrap_pyfunction!(typescript_client, m)?)?;

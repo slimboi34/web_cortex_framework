@@ -886,7 +886,7 @@ class WebCortex:
                 raise ValueError(f"app.secret({name!r}) is already declared with other options")
             return existing
         try:
-            secret = _guard.Secret(name, required=required, min_length=min_length)
+            secret = _guard.AppSecret(name, required=required, min_length=min_length)
         except _guard.GuardError as e:
             raise ValueError(f"app.secret: {e.message}") from None
         self._policy.secrets[name] = secret
@@ -976,7 +976,7 @@ class WebCortex:
         elif bearer_env and re.fullmatch(r"[A-Z][A-Z0-9_]*", bearer_env):
             # The older spelling: the same variable, registered so its value is
             # scrubbed, but not required (a gateway app boots without it).
-            bearer = self._policy.secrets.get(bearer_env) or _guard.Secret(bearer_env, required=False)
+            bearer = self._policy.secrets.get(bearer_env) or _guard.AppSecret(bearer_env, required=False)
             self._policy.secrets.setdefault(bearer_env, bearer)
         plain: dict[str, str] = {}
         secret_headers: dict[str, str] = {}

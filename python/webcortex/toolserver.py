@@ -117,5 +117,9 @@ class ToolServer(WebCortex):
         self._package = {"name": dist, "version": version or found} if dist else None
 
     def main(self, argv: Sequence[str] | None = None) -> NoReturn:
-        """The console-script entry: ``[project.scripts] acme = "acme_tools.server:main"``."""
+        """The console-script entry: ``[project.scripts] acme = "acme_tools.server:main"``.
+        Standalone: what tool code writes to stderr or logs is redacted (``redact_stdio``)."""
+        from .standalone import redact_stdio
+
+        redact_stdio()
         raise SystemExit(self.cli(argv))

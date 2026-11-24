@@ -48,24 +48,89 @@ pub fn is_placeholder(value: &str) -> bool {
         || (v.starts_with("${") && v.ends_with('}'))
 }
 
-/// The forms of a secret value scrubbed: itself, its URL-encoded forms, and its standard and
-/// URL-safe base64 (padded or not). Shorter than [`MIN_REDACT`] forms are dropped.
+/// The forms of a secret value scrubbed: itself; its URL-encoded forms, with upper- and
+/// lower-case hex; its hex (both cases); its JSON `\u` escaping of non-ASCII characters; and its
+/// standard and URL-safe base64 (padded or not) at every byte offset: the characters a base64
+/// stream holds for the value wherever it starts, so `base64("bot:" + secret)`, a Basic
+/// credential, is caught as well as `base64(secret)` (review round 1, decision D2). Forms
+/// shorter than [`MIN_REDACT`] are dropped, and offset base64 slices shorter than 8.
 pub fn forms(value: &str) -> Vec<String> {
-    let mut out = vec![
-        value.to_string(),
+    let mut out = vec![value.to_string()];
+    for encoded in [
         utf8_percent_encode(value, QUOTE_ALL).to_string(),
         utf8_percent_encode(value, QUOTE_PLUS).to_string().replace(' ', "+"),
         utf8_percent_encode(value, QUOTE_PATH).to_string(),
-    ];
+    ] {
+        out.push(lower_percent_hex(&encoded));
+        out.push(encoded);
+    }
+    let hex: String = value.bytes().map(|b| format!("{b:02x}")).collect();
+    out.push(hex.to_ascii_uppercase());
+    out.push(hex);
+    if !value.is_ascii() {
+        let escaped: String = value
+            .encode_utf16()
+            .map(|u| if u < 0x80 { (u as u8 as char).to_string() } else { format!("\\u{u:04x}") })
+            .collect();
+        out.push(escaped.clone());
+        out.push(escaped.replace("\\u", "\\U").to_string());
+    }
+    let n = value.len();
     for engine in [&base64::engine::general_purpose::STANDARD, &base64::engine::general_purpose::URL_SAFE] {
         let b = engine.encode(value.as_bytes());
         out.push(b.trim_end_matches('=').to_string());
         out.push(b);
+        for k in 0..3usize {
+            let mut bytes = vec![0u8; k];
+            bytes.extend_from_slice(value.as_bytes());
+            let enc = engine.encode(&bytes);
+            // The characters whose six bits all fall inside the value.
+            let (from, to) = ((8 * k).div_ceil(6), (8 * (k + n)) / 6);
+            if to > from && to - from >= 8 && to <= enc.len() {
+                out.push(enc[from..to].to_string());
+            }
+        }
     }
     out.retain(|f| f.len() >= MIN_REDACT);
     out.sort();
     out.dedup();
     out
+}
+
+/// `%C3%A4` as `%c3%a4`.
+fn lower_percent_hex(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c == '%' {
+            for _ in 0..2 {
+                if let Some(h) = chars.next() {
+                    out.push(h.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Values registered after start-up, process-wide: a secret Python reloaded (a rotated
+/// `NAME_FILE`, a refreshed token). Every [`Hygiene`] masks these as well as its own, so the
+/// list follows rotation (review round 1: a rotated value reached the model raw).
+static ROTATED: std::sync::LazyLock<std::sync::RwLock<Vec<(String, String)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Register `value` under `name` for every app in the process (see [`ROTATED`]).
+pub fn register(name: &str, value: &str) {
+    let mut h = Hygiene::default();
+    h.add(name, value);
+    if h.values.is_empty() {
+        return;
+    }
+    let mut all = ROTATED.write().unwrap_or_else(|p| p.into_inner());
+    all.extend(h.values);
+    all.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    all.dedup_by(|a, b| a.0 == b.0);
 }
 
 /// The declared secret values and the credential patterns, applied to outgoing text.
@@ -111,20 +176,42 @@ impl Hygiene {
         h
     }
 
-    /// `text` with registered values replaced, then credential patterns masked, then
-    /// invisible characters removed.
+    /// `text` with invisible characters removed, then registered values replaced, then
+    /// credential patterns masked (decision D2: stripping first, so a secret interleaved with
+    /// zero-width characters is whole again when the scrub looks for it).
     pub fn clean<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        let scrubbed = self.scrub(text);
-        match strip_invisible(&scrubbed) {
-            Cow::Borrowed(_) => scrubbed,
-            Cow::Owned(s) => Cow::Owned(s),
+        let stripped = strip_invisible(text);
+        let scrubbed = match &stripped {
+            Cow::Borrowed(t) => self.scrub(t),
+            Cow::Owned(t) => Cow::Owned(self.scrub(t).into_owned()),
+        };
+        match scrubbed {
+            // A scrub that decoded `\u` escapes may have revealed invisible characters.
+            Cow::Owned(s) if !s.is_ascii() => Cow::Owned(strip_invisible(&s).into_owned()),
+            other => other,
         }
     }
 
     /// Registered values and credential patterns only.
     pub fn scrub<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        // This app's values first, then the ones registered since start (each list longest
+        // first); no copy of either is made.
+        let rotated = ROTATED.read().unwrap_or_else(|p| p.into_inner());
+        let values = || self.values.iter().chain(rotated.iter());
+        // Text that spells characters as JSON `\u` escapes (escaped on purpose, or the raw
+        // text of a body that could not be parsed) is read decoded when that reveals a secret.
+        if text.contains("\\u") && values().next().is_some() {
+            let decoded = decode_u_escapes(text);
+            if decoded != text && values().any(|(f, _)| decoded.contains(f.as_str())) {
+                return Cow::Owned(self.scrub_with(values(), &decoded).into_owned());
+            }
+        }
+        self.scrub_with(values(), text)
+    }
+
+    fn scrub_with<'a, 'v>(&self, values: impl Iterator<Item = &'v (String, String)>, text: &'a str) -> Cow<'a, str> {
         let mut out: Cow<'a, str> = Cow::Borrowed(text);
-        for (form, name) in &self.values {
+        for (form, name) in values {
             if out.contains(form.as_str()) {
                 out = Cow::Owned(out.replace(form.as_str(), &format!("[secret:{name}]")));
             }
@@ -138,6 +225,35 @@ impl Hygiene {
         let s = mask_quoted_passwords(&s);
         let s = mask_after_keys(&s, PARAM_KEYS, Mode::Param);
         if s == *out { out } else { Cow::Owned(s) }
+    }
+
+    /// Registered values (and their forms) replaced in raw bytes: a binary resource that holds a
+    /// secret (review round 1: blobs were sent as they were).
+    pub fn scrub_bytes<'a>(&self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
+        let rotated = ROTATED.read().unwrap_or_else(|p| p.into_inner());
+        let mut out: Cow<'a, [u8]> = Cow::Borrowed(bytes);
+        for (form, name) in self.values.iter().chain(rotated.iter()) {
+            let needle = form.as_bytes();
+            if needle.is_empty() || out.len() < needle.len() {
+                continue;
+            }
+            if out.windows(needle.len()).any(|w| w == needle) {
+                let mask = format!("[secret:{name}]").into_bytes();
+                let mut next = Vec::with_capacity(out.len());
+                let mut i = 0;
+                while i < out.len() {
+                    if out[i..].starts_with(needle) {
+                        next.extend_from_slice(&mask);
+                        i += needle.len();
+                    } else {
+                        next.push(out[i]);
+                        i += 1;
+                    }
+                }
+                out = Cow::Owned(next);
+            }
+        }
+        out
     }
 
     /// Clean every string in `value` (object keys too), in place. Returns whether anything changed.
@@ -187,6 +303,43 @@ pub fn resolve_secret(name: &str, env: &impl Fn(&str) -> Option<String>) -> Opti
     (!text.is_empty()).then_some(text)
 }
 
+/// `text` with JSON `\uXXXX` escapes (and surrogate pairs) decoded; a lone surrogate becomes
+/// U+FFFD. Other backslashes are kept.
+pub fn decode_u_escapes(text: &str) -> String {
+    let b = text.as_bytes();
+    let hex4 = |i: usize| -> Option<u32> {
+        let s = text.get(i..i + 4)?;
+        if s.bytes().all(|c| c.is_ascii_hexdigit()) { u32::from_str_radix(s, 16).ok() } else { None }
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut copied = 0;
+    while i + 1 < b.len() {
+        if b[i] == b'\\' && (b[i + 1] == b'u' || b[i + 1] == b'U') && let Some(u) = hex4(i + 2) {
+            out.push_str(&text[copied..i]);
+            let mut used = 6;
+            let c = if (0xD800..0xDC00).contains(&u) {
+                match (b.get(i + 6..i + 8), hex4(i + 8)) {
+                    (Some(b"\\u") | Some(b"\\U"), Some(lo)) if (0xDC00..0xE000).contains(&lo) => {
+                        used = 12;
+                        char::from_u32(0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00))
+                    }
+                    _ => None,
+                }
+            } else {
+                char::from_u32(u)
+            };
+            out.push(c.unwrap_or('\u{FFFD}'));
+            i += used;
+            copied = i;
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
 /// A cheap pre-check: no pattern can match text without one of these (case-insensitive).
 fn may_hold_a_credential(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
@@ -213,7 +366,10 @@ fn mask_url_passwords(text: &str) -> String {
         if j < b.len() && b[j] == b':' {
             let pw = j + 1;
             let mut k = pw;
-            while k < b.len() && k - pw < MAX_URL_PASSWORD && b[k] != b'@' && !b[k].is_ascii_whitespace() {
+            // password: [^@\s/] (RFC 3986 userinfo holds no "/", as the shared core has it): a
+            // scan from one "://" stops at the next, so "://" repeated is linear (review round 1:
+            // it scanned 256 bytes per "://", 0.7 s/MB).
+            while k < b.len() && k - pw < MAX_URL_PASSWORD && !matches!(b[k], b'@' | b'/') && !b[k].is_ascii_whitespace() {
                 k += 1;
             }
             if k < b.len() && b[k] == b'@' && k > pw && &text[pw..k] != MASK {
@@ -532,6 +688,75 @@ mod tests {
         let h = Hygiene::default();
         assert!(matches!(h.clean("a plain result, 42 rows"), Cow::Borrowed(_)));
         assert!(matches!(strip_invisible("line\nnext\ttab"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn secrets_are_masked_in_every_registered_form() {
+        // Review round 1 (wc-exec 02): base64 at offsets (a Basic "user:token"), hex, lower-case
+        // percent-encoding, JSON escapes, and a copy interleaved with zero-width spaces.
+        use base64::engine::general_purpose::{STANDARD, URL_SAFE};
+        let v = "sk-live-Q7f3Kp9Zt2Wm8Xv4";
+        let mut h = Hygiene::default();
+        h.add("T", v);
+        let leaks = [
+            STANDARD.encode(format!("bot:{v}")),
+            STANDARD.encode(format!("x{v}")),
+            STANDARD.encode(format!("xy{v}")),
+            URL_SAFE.encode(format!("x{v}")),
+            format!("{}-and-more", STANDARD.encode(v)),
+            v.bytes().map(|b| format!("{b:02x}")).collect(),
+            v.bytes().map(|b| format!("{b:02X}")).collect(),
+            v.replace('-', "\\u002d"),
+            v.chars().map(|c| c.to_string()).collect::<Vec<_>>().join("\u{200b}"),
+        ];
+        for leak in leaks {
+            let out = h.clean(&format!("value: {leak} end")).into_owned();
+            assert!(out.contains("[secret:T]"), "{leak} -> {out}");
+        }
+        let mut u = Hygiene::default();
+        u.add("U", "pässwört-Value-12345678");
+        for leak in ["p%c3%a4ssw%c3%b6rt-Value-12345678", "p\\u00e4ssw\\u00f6rt-Value-12345678"] {
+            assert!(u.clean(leak).contains("[secret:U]"), "{leak}");
+        }
+    }
+
+    #[test]
+    fn a_rotated_value_is_masked_by_every_hygiene() {
+        let h = Hygiene::default();
+        let fresh = "rotated-value-ZZZZ9999YYYY-hygiene-test";
+        assert!(h.clean(fresh).contains(fresh));
+        register("ROTATED_TEST", fresh);
+        assert_eq!(h.clean(&format!("auth {fresh}")), "auth [secret:ROTATED_TEST]");
+    }
+
+    #[test]
+    fn bytes_are_scrubbed_of_registered_values() {
+        let mut h = Hygiene::default();
+        h.add("T", "blob-secret-0123456789");
+        let raw = b"\x00\x01header:blob-secret-0123456789\xff".to_vec();
+        let out = h.scrub_bytes(&raw);
+        assert_eq!(&*out, b"\x00\x01header:[secret:T]\xff".as_slice());
+        assert!(matches!(h.scrub_bytes(b"nothing here"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn repeated_url_schemes_are_linear() {
+        // Review round 1 (wc-exec 12): "://" repeated cost 256 steps a byte.
+        let h = Hygiene::default();
+        let hostile = "://".repeat(1_000_000);
+        let started = std::time::Instant::now();
+        let _ = h.clean(&hostile);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        assert_eq!(h.clean("https://user:pw/x@host/"), "https://user:pw/x@host/", "a / ends the password");
+        assert_eq!(h.clean("https://user:hunter2@host/"), "https://user:[redacted]@host/");
+    }
+
+    #[test]
+    fn u_escapes_decode_with_surrogates() {
+        assert_eq!(decode_u_escapes("a\\u00e4b"), "a\u{e4}b");
+        assert_eq!(decode_u_escapes("\\ud83d\\ude00"), "\u{1F600}");
+        assert_eq!(decode_u_escapes("x\\udce9y"), "x\u{FFFD}y");
+        assert_eq!(decode_u_escapes("no escapes \\n here"), "no escapes \\n here");
     }
 
     #[test]

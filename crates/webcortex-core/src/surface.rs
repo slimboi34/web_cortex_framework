@@ -999,7 +999,9 @@ pub async fn read_resource(app: &App, uri: &str, caller: &Principal) -> Result<R
             Err(_) => Ok(app.hygiene().clean(text).into_owned()),
         },
         (true, Ok(text)) => Ok(app.hygiene().clean(text).into_owned()),
-        _ => Err(base64(&res.body)),
+        // Bytes are sent as base64, with any registered secret replaced first (review round 1:
+        // a binary resource holding the token went out as it was).
+        _ => Err(base64(&app.hygiene().scrub_bytes(&res.body))),
     };
     let untrusted = route.untrusted(true) != Untrusted::No;
     Ok(ResourceContents { uri: uri.to_string(), mime_type, body, untrusted })

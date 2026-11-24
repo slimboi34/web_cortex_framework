@@ -677,6 +677,27 @@ tests in `middleware.rs`, `netguard.rs`, `app.rs`):
 - The Rust address classifier called `::a.b.c.d` and `::ffff:0:a.b.c.d` public (Python: reserved);
   169.254.170.23 is now a metadata address.
 
+**Review round 1 (2.11): result hygiene.** Regression tests: `test_review_hygiene.py` and the
+Rust units in `hygiene.rs` and `http.rs`.
+
+- A declared secret left in forms the runtime did not register. Fixed: base64 at any byte
+  offset (`base64("bot:" + token)`, a Basic credential), hex in either case, lower-case
+  percent-encoding, and JSON `\u` escapes (text holding escapes is read decoded when that reveals
+  a secret).
+- Fixed: a copy interleaved with zero-width spaces. Invisible characters are now stripped before
+  secrets are looked for.
+- Fixed: a binary resource. Its bytes are scrubbed before base64.
+- Fixed: an exception class named after the token. Only built-in exception names are reported
+  in `"type"`.
+- A rotated secret (`NAME_FILE` rewritten, `reload()`) reached results raw, because the runtime
+  read the environment once. Every value Python loads is now registered with the runtime too.
+- A result Python encodes as invalid JSON (NaN, a lone surrogate) was relayed as raw text, whose
+  escapes passed the hygiene. It is now read leniently and cleaned like any other.
+- Standalone, `print(..., file=sys.stderr)` and `logging` in tool code wrote the raw token. Both
+  now go through the shared redactor. A C extension writing to descriptor 2 is not covered.
+- `"://"` repeated made cleaning cost about 0.7 s/MB; a URL password now ends at `/`, and the
+  scan is linear.
+
 **Log output cannot stop a server (2.11).** The raw-socket fuzz of `mcp serve --http` found that
 every log line was written on the request's own thread, so once stdout or stderr was a pipe nobody
 read (a harness that never drains it), a few hundred unauthenticated requests (one refusal line
