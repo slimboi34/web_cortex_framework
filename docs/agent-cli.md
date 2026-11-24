@@ -1,0 +1,148 @@
+# Agent CLI
+
+Every tool of a WebCortex app is also a command an AI agent can run from a shell. The same
+declaration is an HTTP endpoint, an [MCP tool](mcp.md) and a CLI command.
+
+```python
+# api.py
+app = WebCortex("notes")
+
+@app.tool("search_notes", read_only=True, examples=[{"query": "invoice", "limit": 5}])
+def search_notes(query: str, limit: int = 10) -> list[Note]:
+    """Search note titles and bodies."""
+
+def main() -> None:                    # pyproject: [project.scripts] notes = "api:main"
+    raise SystemExit(app.cli())
+```
+
+```console
+$ notes list
+$ notes search_notes --query invoice --limit 5
+$ echo '{"title": "a", "body": "b"}' | notes add_note --input -
+$ notes delete_note --id 3 --dry-run
+$ notes delete_note --id 3 --yes
+$ notes librarian --input-text "tidy up duplicates" --yes
+$ notes mcp serve --stdio
+```
+
+No code is needed to try it: `webcortex cli [target] <command> ...` is the same CLI for any app
+(`webcortex cli api.py search_notes --query invoice`).
+
+The conventions below are shared with Jongo's generated CLIs, so an agent can drive either with the
+same expectations.
+
+## Commands
+
+| Command | |
+|---|---|
+| `list [--kind tools\|resources\|prompts]` | What this caller can use |
+| `describe <tool>` | Description, flags, schemas, annotations, examples, whether `--yes` is needed, exit codes |
+| `schema [<tool>]` | `{input, output}` JSON Schemas |
+| `manifest` | Everything above as one JSON document (no secrets) |
+| `call <tool> [flags]` | Always works, whatever the tool is called |
+| `<tool> [flags]` | Shorthand when the name is not a reserved word |
+| `resource list` · `resource read <uri>` | MCP resources |
+| `prompt list` · `prompt get <name> [--arg value ...]` | MCP prompts |
+| `mcp serve --stdio` | The app as a stdio MCP server |
+| `agents-md [--write] [--file AGENTS.md]` | The AGENTS.md block for this CLI and MCP server |
+| `--help` · `<tool> --help` · `--version` | |
+
+Reserved words: `list`, `describe`, `schema`, `manifest`, `call`, `resource`, `prompt`, `mcp`,
+`agents-md`, `help`, `version`. A tool with one of those names is reached with `call <name>`;
+`webcortex check` says so.
+
+## Arguments
+
+- Flags come from the tool's input schema: `--name value` or `--name=value`; `_` and `-` are
+  interchangeable. Booleans are `--flag` / `--no-flag`. Arrays repeat the flag or take one JSON
+  array. Objects take JSON or `@file.json`. Integers and numbers are parsed strictly. An `enum` is
+  checked.
+- `--input '{...}'`, `--input @file.json` or `--input -` (stdin) gives the whole argument object;
+  flags override its keys. **Stdin is read only for an explicit `-`.**
+- Agents take `--input-text "..."` (their `input`) and `--session-id`.
+- A global flag a tool has an argument of the same name for (`--text`, `--url`, `--key` ...) is
+  that tool's flag on that command. `--input`, `--json`, `--yes` and `--dry-run` are always
+  global: pass such an argument with `--input`.
+
+Global flags: `--url`, `--key`, `--token-env VAR`, `--scopes a,b`, `--json`, `--text`
+(`--output json|text`), `--raw`, `--dry-run`, `--yes`/`-y`, `--timeout`, `--progress`, `--quiet`.
+
+## Output
+
+- Not a terminal, or `--json`: exactly **one JSON document on one line** on stdout, success or
+  failure. U+2028, U+2029 and U+0085 are escaped, so no line reader splits it.
+  - `{"ok": true, "tool": "search_notes", "result": ..., "trace_id": "..."}`; `--raw` prints the
+    result alone.
+  - `{"ok": false, "error": {"code": "WC206", "message": "...", "hint": "..."}}`.
+  - Agents ignore keys they do not know.
+- A terminal, or `--text`: readable text; errors on stderr.
+- Progress (`--progress`) and notes go to stderr, never stdout. No prompts, colour or `getpass`
+  unless stdin and stdout are a terminal. A closed pipe (`| head`) exits quietly.
+
+## Exit codes
+
+| code | meaning |
+|---|---|
+| 0 | success |
+| 1 | the tool ran and failed: an error result, a 5xx |
+| 2 | usage or invalid arguments: unknown command or flag, bad JSON input, WC110, WC206, 400, 422 |
+| 3 | not found: 404, a missing record or resource |
+| 4 | not authenticated or not permitted: 401, 403, a refused credential |
+| 5 | confirmation required: a destructive command without `--yes`, off a terminal (WC322) |
+| 6 | rate limited: 429 (WC401), `retry_after` in the error |
+| 7 | unavailable: `--url` unreachable (WC108), timed out (408, 504), 503 |
+| 8 | the app could not be loaded: WC101–WC107 |
+| 9 | human approval required: an approval gate (WC309), a run awaiting approval |
+| 10 | halted, or an actuator not available here: 423 (WC502), WC507 |
+| 130 | interrupted (SIGINT) |
+
+The mapping is by code for those named, then by HTTP status. The table is `agentcli.EXIT_CODES`
+and is in `manifest`.
+
+## Destructive commands, `--yes` and `--dry-run`
+
+A tool may destroy something unless it says otherwise: `destructive=False` or `read_only=True`
+(see [the rules](mcp.md#destructive-tools)). Such a tool needs `--yes`. On a terminal the CLI
+asks once; off one it refuses with `WC322`, exit 5, and a hint naming `--yes` and `--dry-run`.
+`--yes` is a visible flag on purpose: an agent harness can match it in its permission rules.
+
+`--yes` never approves anything. An approval-gated tool (`approval="required"`) is exit 9 with or
+without it: it runs only when an agent calls it and a human approves the suspended run on the
+served app.
+
+`--dry-run` resolves the tool, checks scopes, the approval gate, the emergency stop and required
+arguments, and never calls the handler:
+
+```json
+{"ok": true, "dry_run": true, "command": "delete_note", "arguments": {"id": 3},
+ "destructive": true, "would_run": true, "method": "DELETE", "path": "/notes/3"}
+```
+
+It exits 0 when the call would run, otherwise with the status the real call would give, and the
+`refusal` (`{code, message, hint}`) says why.
+
+## In-process or `--url`
+
+By default the app runs **in this process**: no server is needed.
+
+- Identity: `WEBCORTEX_API_KEY` / `WEBCORTEX_TOKEN` (or `--key`, `--token-env VAR`) through the
+  app's own authenticator; a refused credential is exit 4, never an anonymous fallback. Else
+  `--scopes a,b`, a grant by whoever runs the command. Else anonymous: with auth configured, only
+  tools anyone may call are visible, and a note on stderr says so.
+- What it cannot do: actuators are refused (exit 10, WC507), approvals cannot be granted, and rate
+  limits and in-memory sessions last one invocation.
+- Whoever can run this command already holds the app's secrets and database: scopes, `--yes` and
+  the gate are guard rails here, not a boundary ([SECURITY.md](https://github.com/slimboi34/web_cortex_framework/blob/main/SECURITY.md)).
+
+`--url URL` (or `WEBCORTEX_URL`) talks to the running app over MCP instead: the app's base URL or
+its MCP endpoint. The server enforces everything; `list` and `--help` show exactly what that
+credential can call. Same flags, same output, same exit codes: a test runs one script both ways.
+
+## AGENTS.md
+
+`<prog> agents-md` (or `webcortex agents-md [target]`) prints a block between
+`<!-- webcortex:agent-surfaces:start -->` and `<!-- webcortex:agent-surfaces:end -->`: how to
+start the MCP server over stdio and HTTP, each command with an example, the output and exit-code
+contract, which commands need `--yes`, which are gated, and what in-process mode cannot do.
+`--write` replaces only that block in `AGENTS.md` (or appends it) and leaves the rest of the
+file alone; running it again changes nothing. It never contains a key.

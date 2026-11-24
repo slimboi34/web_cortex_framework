@@ -646,6 +646,15 @@ def _parser() -> argparse.ArgumentParser:
 
     _mcp_parser(sub)
 
+    agent_cli = sub.add_parser("cli", add_help=False,
+                               help="the app's tools as an agent-friendly CLI: webcortex cli [target] <command> ...")
+    agent_cli.add_argument("argv", nargs=argparse.REMAINDER)
+    agents_md = sub.add_parser("agents-md", help="print (or --write) the AGENTS.md block for this app's CLI and MCP")
+    agents_md.add_argument("target", nargs="?", default=DEFAULT_MODULE,
+                           help="module path or module:attr (default: api.py)")
+    agents_md.add_argument("--write", action="store_true", help="replace the marked block in the file")
+    agents_md.add_argument("--file", default="AGENTS.md")
+
     explain = sub.add_parser("explain", help="explain an error code (WCnnn), or list them all")
     explain.add_argument("code", nargs="?", default=None)
     explain.add_argument("--list", action="store_true", help="list every code")
@@ -1049,12 +1058,47 @@ def _json_arguments(inline: str | None, source: str | None) -> dict:
     return value
 
 
+def _looks_like_target(word: str) -> bool:
+    module = word.partition(":")[0]
+    return word.endswith(".py") or (":" in word and bool(module)) or Path(module + ".py").is_file()
+
+
+def _cmd_agent_cli(args: argparse.Namespace) -> int:
+    """`webcortex cli [target] ...` and `webcortex agents-md [target]`: the
+    agent CLI of an app, with no code of its own (see agentcli.py)."""
+    from . import agentcli
+
+    if args.command == "agents-md":
+        target, argv = args.target, ["agents-md", *(["--write"] if args.write else []), "--file", args.file]
+    else:
+        argv = list(args.argv)
+        target = argv.pop(0) if argv and _looks_like_target(argv[0]) else DEFAULT_MODULE
+    _load_dotenv()
+    remote = "--url" in argv or any(a.startswith("--url=") for a in argv) or bool(os.environ.get("WEBCORTEX_URL"))
+    app = None
+    if not (remote and not Path(target.partition(":")[0]).exists() and target == DEFAULT_MODULE):
+        try:
+            app = _load_app(target)
+        except CLIError as e:
+            json_mode = "--json" in argv or not sys.stdout.isatty()
+            agentcli._report({"code": e.code, "message": e.message, "hint": e.hint}, json_mode)
+            return 8
+    module, _, attr = target.partition(":")
+    path = Path(module if module.endswith(".py") else module + ".py").resolve()
+    shown = str(path) + (f":{attr}" if attr else "")
+    prog = "webcortex cli" + ("" if target == DEFAULT_MODULE else f" {target}")
+    return agentcli.main(app, argv, prog=prog, stdio_argv=["webcortex", "mcp", "serve", shown, "--stdio"])
+
+
 def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     if args.command == "new":
         return _cmd_new(args)
 
     if args.command == "mcp":
         return _cmd_mcp(args)
+
+    if args.command in ("cli", "agents-md"):
+        return _cmd_agent_cli(args)
 
     if args.command == "explain":
         return _cmd_explain(args)
