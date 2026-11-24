@@ -739,6 +739,29 @@ The Rust side follows the same vectors:
   `quote(safe="")` does;
 - the new metadata addresses.
 
+**Review round 2 (2.11).** Each item has a repro in `test_review_round2.py`, written against
+WebCortex before any fix.
+
+- **J1 (reproduced, fixed):** one peer's idle connections could hold all 64 slots of a tool server.
+  A peer now holds at most 8 (`max_connections_per_peer`; loopback is a peer too), and the
+  pre-auth header deadline is 5 s. The docs recommend a reverse proxy for any non-loopback
+  exposure and list what the built-in server does and does not withstand.
+- **J2 (reproduced, fixed):** over HTTP a tool's `print()` reached stdout raw, and anywhere a
+  write to `sys.__stdout__` or `sys.__stderr__` did. Standalone, both now point at the redacting
+  stream. A raw `os.write(1, ...)` is not covered.
+- **J3 (reproduced, fixed):** the output cap was measured on the handler's body, but a result is
+  sent twice (text and structured) and JSON-escaped, so 2-4x the cap went out. The cap is now
+  measured on the bytes sent, for tools, resources and prompts.
+- **J4:**
+  - An untrusted resource's own error now carries `"untrusted": true` in the JSON-RPC
+    `error.data` (reproduced, fixed).
+  - A strict-mode refusal in a prompt already kept its code, WC719 (not reproduced).
+- **G4 (reproduced, fixed):** the Rust proxy refused `..`-containing values but sent ". ",
+  ".%20" and ".\u00ad". A value of only dots and spaces, once invisible characters are gone, is
+  now refused.
+- **G3 (not reproduced):** the Rust proxy's client never follows a redirect, so no header reaches
+  another origin. A test pins it.
+
 **Review round 1 (2.11): D4 and D8 checked on WebCortex.** These were demonstrated on Jongo.
 Each has a repro in `test_review_framework.py`.
 - **Reproduced and fixed:**

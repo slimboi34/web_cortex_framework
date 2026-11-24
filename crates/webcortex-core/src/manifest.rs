@@ -1083,6 +1083,11 @@ pub struct ServerConfig {
     /// Tool calls at once on the agent surfaces (WC717). `None`: no cap.
     #[serde(default)]
     pub max_concurrent: Option<usize>,
+    /// Connections one peer address may hold open at once (review round 2, J1;
+    /// a standalone tool server sets 8). Past it a new one is closed at once.
+    /// `None`: no per-peer cap.
+    #[serde(default)]
+    pub max_connections_per_peer: Option<usize>,
     /// Seconds every tool slot may be held by bodies past their timeout before
     /// the server reports unhealthy and exits with status 7 (decision D3; a
     /// standalone tool server sets 60). `None`: never.
@@ -1146,6 +1151,7 @@ impl Default for ServerConfig {
             max_output_bytes: None,
             max_concurrent: None,
             stuck_grace_secs: None,
+            max_connections_per_peer: None,
         }
     }
 }

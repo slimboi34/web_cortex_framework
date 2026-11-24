@@ -77,6 +77,7 @@ pub struct App {
     tracer: Arc<crate::trace::Tracer>,
     /// One permit per open connection or WebSocket; `None` when uncapped.
     connections: Option<Arc<tokio::sync::Semaphore>>,
+    peers: Option<Arc<PeerCount>>,
     /// Flipped once at shutdown. Every WebSocket holds a receiver, so "no
     /// receivers left" is "every socket has said goodbye".
     shutdown: tokio::sync::watch::Sender<bool>,
@@ -149,6 +150,39 @@ pub(crate) const MAX_APPROVALS_PER_PRINCIPAL: usize = 100;
 
 /// A connection's place under `max_connections`, released on drop.
 pub struct ConnectionSlot(#[allow(dead_code)] Option<tokio::sync::OwnedSemaphorePermit>);
+
+/// Connections open per peer address, against `server.max_connections_per_peer`
+/// (review round 2, J1: one client's idle connections held every slot).
+#[derive(Debug)]
+pub struct PeerCount {
+    cap: usize,
+    open: Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
+}
+
+/// One connection's place in its peer's count; given back when dropped.
+pub struct PeerSlot(Option<(Arc<PeerCount>, std::net::IpAddr)>);
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        if let Some((count, ip)) = self.0.take() {
+            let mut open = count.open.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(n) = open.get_mut(&ip) {
+                *n -= 1;
+                if *n == 0 {
+                    open.remove(&ip);
+                }
+            }
+        }
+    }
+}
+
+/// An IPv4 peer is one peer however it arrived (`::ffff:a.b.c.d` on a dual-stack bind).
+fn peer_key(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    }
+}
 
 /// Where the trace id of the run an HTTP request started is written, so the
 /// server can still name it when the request times out and the run's own
@@ -329,6 +363,7 @@ impl App {
         ));
         let manifest_start_halted = manifest.server.start_halted;
         let manifest_max_connections = manifest.server.max_connections;
+        let manifest_per_peer = manifest.server.max_connections_per_peer;
         let devices = crate::devices::DeviceHub::new(&manifest.devices, client.clone());
         let recorder = crate::status::Recorder::new(&manifest);
         let tracer = Arc::new(crate::trace::Tracer::new(&manifest.tracing));
@@ -385,6 +420,9 @@ impl App {
             }))),
             connections: (manifest_max_connections > 0)
                 .then(|| Arc::new(tokio::sync::Semaphore::new(manifest_max_connections))),
+            peers: manifest_per_peer
+                .filter(|n| *n > 0)
+                .map(|cap| Arc::new(PeerCount { cap, open: Default::default() })),
             shutdown: tokio::sync::watch::Sender::new(false),
             devices,
             recorder,
@@ -455,6 +493,20 @@ impl App {
 
     /// Claim a place for a new connection, or `None` when `max_connections`
     /// are already open.
+    /// A place for one more connection from `ip`, or `None` when that peer
+    /// already holds `max_connections_per_peer`. Always granted when uncapped.
+    pub fn admit_peer(&self, ip: std::net::IpAddr) -> Option<PeerSlot> {
+        let Some(count) = &self.peers else { return Some(PeerSlot(None)) };
+        let ip = peer_key(ip);
+        let mut open = count.open.lock().unwrap_or_else(|p| p.into_inner());
+        let n = open.entry(ip).or_insert(0);
+        if *n >= count.cap {
+            return None;
+        }
+        *n += 1;
+        Some(PeerSlot(Some((count.clone(), ip))))
+    }
+
     pub fn admit_connection(&self) -> Option<ConnectionSlot> {
         match &self.connections {
             None => Some(ConnectionSlot(None)),
@@ -2074,6 +2126,15 @@ fn is_traversal(value: &str) -> bool {
     if [value, decoded.as_str()].iter().any(|s| s.chars().any(|c| c.is_control())) {
         return true;
     }
+    // A value of only dots and spaces once invisible characters are gone (". ", "...", ".\u{ad}",
+    // "%2e%20") is a dot segment to a server that trims them (review round 2, G4).
+    let dotlike = |s: &str| {
+        let visible = crate::hygiene::strip_invisible(s);
+        !visible.is_empty() && visible.contains('.') && visible.chars().all(|c| c == '.' || c == ' ')
+    };
+    if [value, decoded.as_str()].iter().any(|s| dotlike(s)) {
+        return true;
+    }
     let (value_folded, decoded_folded) = (folded(value), folded(&decoded));
     for candidate in [value, decoded.as_str(), value_folded.as_str(), decoded_folded.as_str()] {
         // "." too: a URL resolver collapses it (raw or as %2E) like "..", so
@@ -2205,6 +2266,30 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_peer_holds_at_most_its_cap_and_gets_places_back() {
+        // Review round 2 (J1): one peer's connections can't take another's.
+        let count = Arc::new(PeerCount { cap: 2, open: Default::default() });
+        let app_peers = Some(count.clone());
+        let admit = |ip: &str| -> Option<PeerSlot> {
+            let count = app_peers.as_ref().unwrap();
+            let ip = peer_key(ip.parse().unwrap());
+            let mut open = count.open.lock().unwrap();
+            let n = open.entry(ip).or_insert(0);
+            if *n >= count.cap {
+                return None;
+            }
+            *n += 1;
+            Some(PeerSlot(Some((count.clone(), ip))))
+        };
+        let a = admit("127.0.0.1").unwrap();
+        let _b = admit("::ffff:127.0.0.1").expect("the same peer, written as IPv6");
+        assert!(admit("127.0.0.1").is_none(), "the third from one peer is refused");
+        assert!(admit("::1").is_some(), "another peer is not");
+        drop(a);
+        assert!(admit("127.0.0.1").is_some(), "a place comes back when a connection ends");
+    }
+
+    #[test]
     fn the_shared_path_vars_vectors_hold() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/agent_security_vectors.json");
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
@@ -2228,6 +2313,10 @@ mod tests {
         // Review round 1: "." (raw or %2E) reached the upstream as a dot segment.
         for v in [".", "%2e", "%2E", "%252e", "..", "%2e%2e", "a/b"] {
             assert!(is_traversal(v), "{v}");
+        }
+        // Review round 2 (G4): dots and spaces only, once invisible characters are gone.
+        for v in [". ", ". .", ".%20", "%2e%20", ".\u{ad}", "\u{200b}.", ".\u{fe0f}", ".. ", "...", "..%20"] {
+            assert!(is_traversal(v), "{v:?}");
         }
         for v in ["7", ".x", "x.", "a.b", "..."] {
             assert_eq!(is_traversal(v), v.contains(".."), "{v}");

@@ -911,11 +911,41 @@ async fn call_unaudited(
     // the client's model sees the frame; the text and the structured copy keep
     // a placeholder and the size, not megabytes of base64.
     let (shown, images) = crate::agent::vision::extract(&value, crate::agent::vision::MAX_IMAGES);
-    let mut text = serde_json::to_string_pretty(&shown).unwrap_or_else(|_| shown.to_string());
-    let value = crate::agent::vision::redact(&value);
     let untrusted = route.untrusted(false);
-    if untrusted == Untrusted::Wrap {
-        text = wrap_untrusted(name, &text);
+    let render = |shown: &Value| {
+        let text = serde_json::to_string_pretty(shown).unwrap_or_else(|_| shown.to_string());
+        if untrusted == Untrusted::Wrap { wrap_untrusted(name, &text) } else { text }
+    };
+    let mut text = render(&shown);
+    let mut value = crate::agent::vision::redact(&value);
+    // The cap again, on what is sent (review round 2, J3): the text block, JSON-escaped, and the
+    // structured copy, as one MCP result encodes them. The body check above stops a huge body
+    // before it is parsed; this one stops the 2-6x a result grows by on the way out.
+    if let Some(cap) = cap {
+        let mut sent = wire_len(&text, &value, &images);
+        if sent > cap && route.truncates() {
+            let mut target = cap.saturating_sub(WIRE_OVERHEAD) / 2;
+            while sent > cap && target > 0 {
+                let Some(cut) = truncate_to(value.clone(), target) else { break };
+                let shown_cut = crate::agent::vision::redact(&cut);
+                text = render(&shown_cut);
+                value = shown_cut;
+                truncated = true;
+                sent = wire_len(&text, &value, &images);
+                target = target.saturating_mul(3) / 4;
+            }
+        }
+        if sent > cap {
+            let mut e = SurfaceError::new(
+                "WC716",
+                format!("tool {name:?} returned a result of {sent} bytes as sent, over its max_output of {cap}"),
+            )
+            .with_hint("Page it or narrow the query; raise max_output on the tool, or set on_overflow=\"truncate\", if a large answer is intended.");
+            e.status = Some(502);
+            e.trace_id = trace_id;
+            record(app, &ctx, caller, name, Some(&e));
+            return fail(e);
+        }
     }
     Outcome {
         tool: name.to_string(),
@@ -928,6 +958,22 @@ async fn call_unaudited(
         audit_id: None,
         still_running: false,
     }
+}
+
+/// What a result's JSON-RPC envelope (`jsonrpc`, `id`), `_meta` and the sibling marker add
+/// around the result object, at most.
+const WIRE_OVERHEAD: usize = 160;
+
+/// The bytes one MCP result takes as sent: the result object as encoded (the text block as a
+/// JSON string, the structured copy, the image items), plus [`WIRE_OVERHEAD`].
+fn wire_len(text: &str, value: &Value, images: &[Value]) -> usize {
+    let len = |v: &Value| serde_json::to_vec(v).map(|b| b.len()).unwrap_or(usize::MAX);
+    let shell = json!({"content": [{"type": "text", "text": ""}], "structuredContent": null, "isError": false});
+    len(&Value::String(text.to_string()))
+        .saturating_add(len(value))
+        .saturating_add(images.iter().map(|i| len(i) + 1).sum::<usize>())
+        .saturating_add(len(&shell))
+        .saturating_add(WIRE_OVERHEAD)
 }
 
 /// What the audit log records about one call (contract 10.6).
@@ -1241,7 +1287,13 @@ pub async fn read_resource(app: &App, uri: &str, caller: &Principal) -> Result<R
         Err(Some(limit)) => return Err(ReadError::Failed(timed_out_error(app, route, "reading the resource", limit))),
     };
     if res.status >= 400 {
-        return Err(ReadError::Failed(clean_error(app, error_from_response(&res))));
+        let mut e = clean_error(app, error_from_response(&res));
+        // An untrusted resource's own failure can carry the outside content in its message: the
+        // JSON-RPC error's data says so (review round 2, J4).
+        if route.untrusted(true) != Untrusted::No {
+            e.extra.insert("untrusted".into(), Value::Bool(true));
+        }
+        return Err(ReadError::Failed(e));
     }
     let content_type = res
         .headers
@@ -1273,6 +1325,19 @@ pub async fn read_resource(app: &App, uri: &str, caller: &Principal) -> Result<R
         _ => Err(base64(&app.hygiene().scrub_bytes(&res.body))),
     };
     let untrusted = route.untrusted(true) != Untrusted::No;
+    // The cap on what is sent (review round 2, J3): the text JSON-escaped, or the base64.
+    if let Some(cap) = route.max_output(&app.manifest.server) {
+        let sent = match &body {
+            Ok(text) => serde_json::to_vec(&Value::String(text.clone())).map(|b| b.len()).unwrap_or(usize::MAX),
+            Err(blob) => blob.len() + 2,
+        }
+        .saturating_add(uri.len() + mime_type.len() + WIRE_OVERHEAD);
+        if sent > cap {
+            let mut e = SurfaceError::new("WC716", format!("the resource is {sent} bytes as sent, over its max_output of {cap}"));
+            e.status = Some(502);
+            return Err(ReadError::Failed(e));
+        }
+    }
     Ok(ResourceContents { uri: uri.to_string(), mime_type, body, untrusted })
 }
 
@@ -1370,6 +1435,15 @@ pub async fn get_prompt(
         }
     };
     let description = (!def.description.is_empty()).then(|| clean(&def.description));
+    // The cap on what is sent (review round 2, J3): the messages as encoded.
+    if let Some(cap) = route.max_output(&app.manifest.server) {
+        let sent = serde_json::to_vec(&messages).map(|b| b.len()).unwrap_or(usize::MAX).saturating_add(WIRE_OVERHEAD);
+        if sent > cap {
+            let mut e = SurfaceError::new("WC716", format!("the prompt is {sent} bytes as sent, over its max_output of {cap}"));
+            e.status = Some(502);
+            return Err(Some(e));
+        }
+    }
     Ok((description, messages))
 }
 

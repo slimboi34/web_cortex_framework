@@ -285,6 +285,11 @@ def redact_stdio() -> None:
     if isinstance(sys.stderr, _RedactingStream):
         return
     sys.stderr = _RedactingStream(sys.stderr)
+    # Code that reaches for the original streams gets the wrapper too (review round 2, J2): over
+    # stdio Python's stdout is the protocol's descriptor and in the CLI it is the envelope's, so
+    # what tool code writes to sys.__stdout__ goes to stderr, redacted, like a print().
+    sys.__stderr__ = sys.stderr
+    sys.__stdout__ = sys.stderr
     from .guard import REDACTOR
 
     previous = logging.getLogRecordFactory()
@@ -329,6 +334,9 @@ def serve(app: Any, opts: dict, *, prog: str) -> int:
         _install_tripwire()
     if opts.get("http"):
         host, port = prepare_http(app, opts, offered)
+        # Over HTTP nothing reads stdout but a log: a tool's print() goes to stderr, redacted
+        # (review round 2, J2: it went to stdout raw).
+        sys.stdout = sys.stderr
         if opts.get("no-token"):
             print(f"{prog} mcp: WARNING serving {host}:{port} with no token: any local process can call the tools; "
                   "the Host and Origin checks stop browsers only.", file=sys.stderr, flush=True)

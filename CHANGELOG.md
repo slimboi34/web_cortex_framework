@@ -209,6 +209,17 @@ Changed comes first: items 18 to 22 change what an existing app's tools return o
 
 ### Security
 
+- **Review round 2.**
+  - A tool server caps connections per peer (8, loopback included) and cuts a connection that has
+    not sent its headers after 5 s.
+  - Standalone, a tool's `print()` and writes to `sys.__stdout__`/`sys.__stderr__` are redacted
+    over HTTP as well as over stdio and the CLI.
+  - Output caps are measured on the bytes sent: the text block JSON-escaped plus the structured
+    copy, for tools, resources and prompts.
+  - An untrusted resource's error is marked in `error.data`.
+  - The Rust proxy refuses path values that are only dots and spaces once invisible characters
+    are gone.
+  - The tool-server starter's actions are pinned to the same verified commits as Jongo's.
 - **Review round 1, D4/D8 on WebCortex.**
   - `mcp serve --http --scopes a,b` now caps every principal (it was ignored over HTTP).
   - A tool running in the CLI's process can no longer forge the stdout envelope: descriptor 1

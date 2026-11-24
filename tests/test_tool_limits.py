@@ -61,17 +61,17 @@ def test_a_50_mb_result_is_wc716_and_the_server_keeps_answering(tmp_path):
 def test_truncate_cuts_strings_and_lists_and_marks_them(capsys):
     app = WebCortex("t")
 
-    @app.tool(read_only=True, max_output=200, on_overflow="truncate")
+    @app.tool(read_only=True, max_output=1000, on_overflow="truncate")
     def text() -> str:
         """Long text."""
         return "é" * 1000
 
-    @app.tool(read_only=True, max_output=200, on_overflow="truncate")
+    @app.tool(read_only=True, max_output=1000, on_overflow="truncate")
     def rows() -> list[int]:
         """Many rows."""
         return list(range(1000))
 
-    @app.tool(read_only=True, max_output=200, on_overflow="truncate")
+    @app.tool(read_only=True, max_output=1000, on_overflow="truncate")
     def obj() -> dict:
         """An object cannot be cut."""
         return {"k": "v" * 1000}
@@ -80,7 +80,8 @@ def test_truncate_cuts_strings_and_lists_and_marks_them(capsys):
         t = mcp.call("text")
         r = mcp.call("rows")
         o = mcp.call("obj")
-    assert t.raw["_meta"]["webcortex/truncated"] is True and len(json.dumps(t.data, ensure_ascii=False).encode()) <= 200
+    # The cap holds for what is sent (review round 2, J3): the whole result, text and structured copy.
+    assert t.raw["_meta"]["webcortex/truncated"] is True and len(json.dumps(t.raw, ensure_ascii=False).encode()) <= 1000
     assert set(t.data) == {"é"}
     assert r.raw["_meta"]["webcortex/truncated"] is True and r.data == list(range(len(r.data))) and len(r.data) > 10
     assert o.error_code == "WC716"
@@ -151,9 +152,9 @@ def test_the_cap_follows_the_app_default_and_the_tool_override():
 
     @app.tool(read_only=True, max_output=1000)
     def bigger() -> str:
-        """Own cap."""
-        return "x" * 500
+        """Own cap (the result is sent twice, as text and structured: 300 fits 1000)."""
+        return "x" * 300
 
     with MCPTestClient(app) as mcp:
         assert mcp.call("default").error_code == "WC716"
-        assert mcp.call("bigger").data == "x" * 500
+        assert mcp.call("bigger").data == "x" * 300

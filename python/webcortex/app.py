@@ -2561,6 +2561,7 @@ class WebCortex:
                 "max_output_bytes": self._tool_max_output,
                 "max_concurrent": self._tool_max_concurrent,
                 "stuck_grace_secs": getattr(self, "_stuck_grace", None),
+                "max_connections_per_peer": getattr(self, "_max_connections_per_peer", None),
             },
             "auth": self._auth,
             "cors": self._cors or {"enabled": False},

@@ -116,6 +116,9 @@ pub async fn read(app: &App, params: &Value, caller: &Principal, era: Era) -> Re
             let mut nf = not_found(uri, era);
             nf.data["code"] = json!(e.code);
             nf.data["hint"] = json!(e.hint);
+            if let Some(u) = e.extra.get("untrusted") {
+                nf.data["untrusted"] = u.clone();
+            }
             Err(nf)
         }
         Err(ReadError::Failed(e)) => {

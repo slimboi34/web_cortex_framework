@@ -102,6 +102,7 @@ class ToolServer(WebCortex):
         audit: str | None = None,
         allowed_hosts: Sequence[str] | None = None,
         max_connections: int = 64,
+        max_connections_per_peer: int | None = 8,
         stuck_grace: int | None = 60,
         **kw: Any,
     ) -> None:
@@ -117,6 +118,8 @@ class ToolServer(WebCortex):
         # past their timeout for this long reports unhealthy and exits with status 7, so the
         # harness restarts it (decision D3). None: never.
         self._stuck_grace_config = int(stuck_grace) if stuck_grace else None
+        # One peer address holds at most this many connections (review round 2, J1); loopback too.
+        self._max_connections_per_peer = int(max_connections_per_peer) if max_connections_per_peer else None
         self._module = caller
         self._policy.enforce = "strict"
         self._package = {"name": dist, "version": version or found} if dist else None

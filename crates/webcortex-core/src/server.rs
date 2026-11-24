@@ -108,11 +108,11 @@ fn header_read_timeout(request_timeout_secs: u64) -> std::time::Duration {
 }
 
 /// A tool server's header timeout: at most [`TOOL_SERVER_HEADER_READ_SECS`].
-/// With its connection cap (64 by default), connections that never finish
-/// their headers hold at most that many descriptors for at most that long
-/// (review round 1: 246 such sockets exhausted a 256-descriptor limit for 30 s
-/// at a time, refusing authenticated clients).
-const TOOL_SERVER_HEADER_READ_SECS: u64 = 10;
+/// With its connection caps (64 in all, 8 per peer by default), connections
+/// that never finish their headers hold few descriptors for at most that long
+/// (review round 1: 246 such sockets exhausted a 256-descriptor limit for 30 s;
+/// round 2: one peer held all 64 slots, and the window was 10 s).
+const TOOL_SERVER_HEADER_READ_SECS: u64 = 5;
 
 /// The most concurrent streams one HTTP/2 connection may open. Each can hold
 /// a response being sent; hyper's default allowed 200.
@@ -219,6 +219,13 @@ where
                 // Past max_connections a connection is answered and closed
                 // here, without a task, so a flood costs the server nothing
                 // more than the accept. 2.6.0 had no ceiling at all.
+                // One peer holds at most max_connections_per_peer (8 on a tool server), so its
+                // idle connections cannot take every slot from another peer (review round 2, J1).
+                let Some(peer_slot) = app.admit_peer(peer.ip()) else {
+                    tracing::debug!(%peer, "connection refused: this peer holds max_connections_per_peer");
+                    refuse(stream, !app.manifest.server.tools_only);
+                    continue;
+                };
                 let Some(slot) = app.admit_connection() else {
                     tracing::debug!(%peer, max = cfg.max_connections, "connection refused: max_connections open");
                     refuse(stream, !app.manifest.server.tools_only);
@@ -232,6 +239,7 @@ where
                 let mut stop = stop_rx.clone();
                 tokio::spawn(async move {
                     let _slot = slot;
+                    let _peer_slot = peer_slot;
                     // hyper's header timeout starts once it reads; the auto
                     // builder's protocol sniff before that waits forever, so
                     // a client that connects and sends nothing is dropped here.

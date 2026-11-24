@@ -143,7 +143,7 @@ hooks; it is vetted by its own resolver.
 | Limit | Default | Set with | Over it |
 |---|---|---|---|
 | A tool call's time | `request_timeout` (60 s on a ToolServer) | `timeout=` per tool | WC203, "it may still be running": the guard's upstream calls and programs stop at the same deadline, but Python code cannot be stopped, so the body keeps its slot until it returns; `retryable` only for a read-only or idempotent tool; the audit log records `timeout_still_running`, then `finished_after_timeout` |
-| A result's (or prompt's, or resource's) encoded size | 1 MiB | `tool_max_output=`, `max_output=` per tool | WC716 ("page it or narrow the query"), or cut with `on_overflow="truncate"` (a string or a list) and marked `truncated` |
+| A result's (or prompt's, or resource's) size as sent | 1 MiB | `tool_max_output=`, `max_output=` per tool | WC716 ("page it or narrow the query"), or cut with `on_overflow="truncate"` (a string or a list) and marked `truncated`. Measured on the bytes that go out: the text block JSON-escaped plus the structured copy (a result is sent twice), so a result of more than about half the cap does not fit |
 | Tool calls, resource reads and prompts at once | 8 | `tool_max_concurrent=` | WC717, `retryable`, `retry_after: 1`; bodies past their timeout count until they return |
 | Every slot held by bodies past their timeout | 60 s (served standalone) | `ToolServer(stuck_grace=)`, `None` for never | health answers 503, then the server exits with status 7 and one stderr line, so the client restarts it |
 | A file read | 1 MiB | `max_bytes=` on `app.files` | WC709 |
@@ -198,9 +198,17 @@ refused, and so is a cross-origin browser request, with or without the token. `-
 `127.0.0.1`, `::1`, `[::1]` or `localhost` for a loopback bind. The same rule holds however the
 server is started (`mcp serve --http`, `webcortex run`, `app.run()`, `WEBCORTEX_HOST`): a tool
 server bound beyond this machine without a token or the app's own keys refuses to start (WC730).
-A tool server accepts at most 64 connections at once (`ToolServer(max_connections=...)`), closes a
-refused one at once, and gives a connection 10 seconds to send its headers; its unauthenticated
-`/_webcortex/health` answers `{"ok": true}` and nothing else. All flags:
+A tool server accepts at most 64 connections at once (`ToolServer(max_connections=...)`) and at
+most 8 from one peer address, loopback included (`max_connections_per_peer=`), closes a refused
+one at once, and gives a connection 5 seconds to send its headers; its unauthenticated
+`/_webcortex/health` answers `{"ok": true}` and nothing else.
+
+What the built-in server withstands: idle and slow connections (each peer can hold 8 at most, for
+5 seconds before it authenticates), header and body floods (bounded, and read only after
+authentication), request smuggling, and a refused request's log line (budgeted, never blocking). What
+it does not: many peers at once (a botnet's 64 addresses take every slot), or volumetric traffic.
+For anything beyond this machine, put a reverse proxy in front (Caddy, nginx) that terminates TLS
+and limits connections and rates per client. Bind the tool server to loopback behind it. All flags:
 [Agent CLI](agent-cli.md#mcp-serve-config-install-pin-verify).
 
 Log output never holds up a request. Lines go to a writer thread through a bounded queue; when
