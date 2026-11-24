@@ -189,4 +189,9 @@ def lint_app(app: Any, prog: str | None = None) -> dict:
                     "message": f"the tool server declares an actuator ({route['method']} {route['path']}): a tool "
                                "server has no emergency stop anyone could reach, so it is always refused",
                     "hint": "Serve actuators from a full app (webcortex run), where the emergency stop lives."})
+    if files:
+        # Review round 3 (H4): the lint reads source; it is a best-effort aid, not a proof.
+        from .guard._lint import NOTICE
+
+        report["note"] = NOTICE
     return report

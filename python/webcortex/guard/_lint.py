@@ -18,11 +18,13 @@ decides which are problems and which are warnings. The rules:
                       connection methods (loop.create_connection, loop.getaddrinfo)
     path_taint        a tool parameter (or a name built from one, comprehensions included) reaching open(),
                       io.FileIO, Path(), "/", .joinpath(), os.path.join, os.open, os.remove..., linecache,
-                      shutil.*, directly or through a module-level helper that passes it on (one level)
+                      shutil.*, directly or through module-level helpers (functions or name = lambda) that
+                      pass it on, however many levels
     sql_string        .execute/.executemany/.executescript with SQL built from an f-string, %, .format(), +,
                       str.join or SQLAlchemy text() over any of those (q % x with q a template too), or a
                       tool parameter passed straight in as the query on a connection not opened read-only
-                      (sqlite_readonly)
+                      (sqlite_readonly); the query positional or by keyword (sql=, operation=, ...), and
+                      through an alias (run = db.execute; run(q))
     unsafe_eval       eval, exec, compile, pickle/marshal loads, yaml.load without a safe loader,
                       __import__ / import_module with a non-literal, runpy, code.Interactive*, timeit with
                       a non-literal stmt
@@ -51,6 +53,9 @@ decides which are problems and which are warnings. The rules:
                       model can pass an option (sort -o<file>)
     unparsed          a file the lint could not walk (nested too deeply for the parser); Python can't import
                       it either, but nothing in it was checked
+
+The lint is a best-effort aid, not a proof (:data:`NOTICE`): it reads source without running it and
+follows calls only so far, so a clean report means none of the patterns it knows were found.
 
 A finding on a line that carries (or follows a line that is only) ``# guard: allow <id-or-code>
 <reason>`` is reported with ``allowed: True`` and the reason: the allowance is visible, not
@@ -168,6 +173,13 @@ _SHELL_FLAGS = re.compile(r"^(?:-[A-Za-z]{0,8}[ceE]|/[cC]|-(?:encodedcommand|com
                           r"|--(?:eval|print|command))$", re.I)
 _SAFE_YAML = {"SafeLoader", "CSafeLoader", "BaseLoader", "CBaseLoader"}
 _SQL_METHODS = {"execute", "executemany", "executescript"}
+#: The keyword names DB-API drivers give the query argument (sqlite3: sql, sql_script; PEP 249: operation).
+_SQL_KEYWORDS = {"sql", "sql_script", "operation", "query", "statement", "stmt"}
+
+#: What the lint is, said in its output (Jongo's report carries it as "note").
+NOTICE = ("The security lint is a best-effort aid, not a proof: it reads the source without running it, follows "
+          "calls only so far, and code can always reach a dangerous call in a way it doesn't recognise. A clean "
+          "report means none of the patterns it knows were found.")
 _WRITE_UPSTREAM = {"post", "put", "patch", "delete"}
 _WRITE_ROOT = {"write_text", "write_bytes"}
 _SAFE_PARAM_TYPES = {"int", "float", "bool", "complex", "Literal", "Decimal", "datetime", "date", "UUID"}
@@ -653,6 +665,8 @@ class _Module:
         self._bindings: dict = {}
         self.star_modules: list = []   # from os import *
         self._summaries: dict = {}     # helper name -> {param: [(rule, sink)]}
+        self.lambdas: dict = {}        # module-level name = lambda ...: helpers too
+        self._aliases_sql: dict | None = None
 
     def add(self, rule, node, message):
         if rule in self.wanted:
@@ -779,6 +793,10 @@ class _Module:
                 resolved = self.resolve(value)
                 if resolved and resolved != target.id and resolved.split(".")[0] in imported:
                     self.aliases[target.id] = resolved
+        for node in self.tree.body:
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Lambda) and len(node.targets) == 1 \
+                    and isinstance(node.targets[0], ast.Name):
+                self.lambdas.setdefault(node.targets[0].id, node.value)
         for node in ast.walk(self.tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 self.functions.setdefault(node.name, node)
@@ -896,9 +914,10 @@ class _Module:
                                          "declare the API with the framework's upstream helper and call it "
                                          "through that")
         # SQL
-        if isinstance(node.func, ast.Attribute) and node.func.attr in _SQL_METHODS and node.args:
-            if self._built_string(node.args[0], self._enclosing_assignments(node)):
-                self.add("sql_string", node, f".{node.func.attr}() runs SQL built from strings: an argument can "
+        sql = self._sql_call(node)
+        if sql is not None:
+            if self._built_string(sql[2], self._enclosing_assignments(node)):
+                self.add("sql_string", node, f".{sql[0]}() runs SQL built from strings: an argument can "
                                              "change the query; use placeholders (?) and pass the values separately")
         # unsafe evaluation
         name = resolved
@@ -1109,17 +1128,52 @@ class _Module:
             self.add(rule, node, message)
 
     def _helper_summary(self, name: str) -> dict:
-        """For a module-level helper: parameter -> [(rule, what it reaches)], one level deep."""
+        """For a module-level helper (a function, or name = lambda): parameter -> [(rule, what it
+        reaches)], through the helpers it calls in turn (a helper being summarised counts as clean
+        while it is, so recursion ends)."""
         if name in self._summaries:
             return self._summaries[name]
         self._summaries[name] = {}
-        helper = self.functions[name]
+        helper = self.functions.get(name) or self.lambdas[name]
         summary: dict = {}
         for param in sorted(self._params(helper)):
-            for rule, _node, message, sink in self._taint_hits(helper, {param}, follow=False, labels=True):
+            for rule, _node, message, sink in self._taint_hits(helper, {param}, follow=True, labels=True):
                 summary.setdefault(param, []).append((rule, sink))
         self._summaries[name] = summary
         return summary
+
+    def _sql_aliases(self) -> dict:
+        """Names bound to a connection's or cursor's execute method (run_sql = db.execute)."""
+        if self._aliases_sql is None:
+            found: dict = {}
+            for node in ast.walk(self.tree):
+                value = getattr(node, "value", None)
+                targets = node.targets if isinstance(node, ast.Assign) else (
+                    [node.target] if isinstance(node, ast.AnnAssign) and value is not None else [])
+                if isinstance(value, ast.Attribute) and value.attr in _SQL_METHODS:
+                    for target in targets:
+                        if isinstance(target, ast.Name):
+                            found[target.id] = value
+            self._aliases_sql = found
+        return self._aliases_sql
+
+    def _sql_call(self, node):
+        """``(method, receiver, query)`` when ``node`` runs SQL: x.execute(q), x.execute(sql=q), or
+        run(q) after run = x.execute; else None."""
+        func = node.func
+        if isinstance(func, ast.Attribute) and func.attr in _SQL_METHODS:
+            method, receiver = func.attr, func.value
+        elif isinstance(func, ast.Name) and func.id in self._sql_aliases():
+            target = self._sql_aliases()[func.id]
+            method, receiver = target.attr, target.value
+        else:
+            return None
+        if node.args:
+            return method, receiver, node.args[0]
+        for keyword in node.keywords:
+            if keyword.arg in _SQL_KEYWORDS:
+                return method, receiver, keyword.value
+        return None
 
     def _readonly_connection(self, receiver, fn) -> bool:
         """Whether ``receiver`` (con in con.execute) was opened with sqlite_readonly(): model SQL
@@ -1194,15 +1248,15 @@ class _Module:
                         hit("path_taint", node, f"the tool argument {found[0]} reaches .{node.func.attr}(): it can "
                                                 "name any file (.., absolute paths, links); read it through a "
                                                 "declared file root instead", f".{node.func.attr}()")
-                if isinstance(node.func, ast.Attribute) and node.func.attr in _SQL_METHODS and node.args and \
-                        _names_in(node.args[0]) & tainted and \
-                        not self._built_string(node.args[0], self._enclosing_assignments(node)) and \
-                        not self._readonly_connection(node.func.value, fn):
-                    name = sorted(_names_in(node.args[0]) & tainted)[0]
-                    hit("sql_string", node, f"the tool argument {name} is run as SQL by .{node.func.attr}(): the "
+                sql = self._sql_call(node)
+                if sql is not None and _names_in(sql[2]) & tainted and \
+                        not self._built_string(sql[2], self._enclosing_assignments(node)) and \
+                        not self._readonly_connection(sql[1], fn):
+                    name = sorted(_names_in(sql[2]) & tainted)[0]
+                    hit("sql_string", node, f"the tool argument {name} is run as SQL by .{sql[0]}(): the "
                                             "model writes the query, on a connection that can write; use "
                                             "placeholders for values, or a read-only connection (sqlite_readonly) "
-                                            "for model-written queries", f".{node.func.attr}()")
+                                            "for model-written queries", f".{sql[0]}()")
                 if isinstance(node.func, ast.Attribute) and node.func.attr == "run" and \
                         isinstance(node.func.value, ast.Name) and node.func.value.id in self.helpers.get("program", ()):
                     for arg in node.args:
@@ -1216,10 +1270,12 @@ class _Module:
                                                       "writes a file); put \"--\" before the arguments a model "
                                                       "chooses, or check them", f"{node.func.value.id}.run()")
                             break
-                if follow and isinstance(node.func, ast.Name) and node.func.id in self.functions and \
-                        node.func.id != fn.name and node.func.id not in self._scope_bindings(fn):
-                    helper = self.functions[node.func.id]
-                    if id(helper) in surfaces or helper not in self.tree.body:
+                if follow and isinstance(node.func, ast.Name) and \
+                        (node.func.id in self.functions or node.func.id in self.lambdas) and \
+                        node.func.id != getattr(fn, "name", None) and node.func.id not in self._scope_bindings(fn):
+                    helper = self.functions.get(node.func.id) or self.lambdas[node.func.id]
+                    if id(helper) in surfaces or (helper not in self.tree.body and
+                                                  node.func.id not in self.lambdas):
                         continue
                     summary = self._helper_summary(node.func.id)
                     if not summary:

@@ -1038,10 +1038,15 @@ mod tests {
         for case in v["redaction_time"]["cases"].as_array().unwrap() {
             let unit = format!("{}{}", case["unit"].as_str().unwrap(),
                                " ".repeat(case.get("pad").and_then(|p| p.as_u64()).unwrap_or(0) as usize));
-            let text = unit.repeat(case["times"].as_u64().unwrap() as usize);
+            let mut text = unit.repeat(case["times"].as_u64().unwrap() as usize);
+            text.push_str(case.get("suffix").and_then(|s| s.as_str()).unwrap_or(""));
+            // A case may carry a tighter bound (review round 3, H3: wrapped base64 must be linear).
+            let limit = case.get("max_seconds").and_then(|m| m.as_f64())
+                .map(|m| m * if cfg!(debug_assertions) { 10.0 } else { 1.0 })
+                .unwrap_or(budget);
             let started = std::time::Instant::now();
             let _ = h.clean(&text);
-            assert!(started.elapsed().as_secs_f64() < budget, "{:?} x{}: {:?}", case["unit"], case["times"], started.elapsed());
+            assert!(started.elapsed().as_secs_f64() < limit, "{:?} x{}: {:?}", case["unit"], case["times"], started.elapsed());
         }
         // redaction_long: a long secret is masked whole.
         for case in v["redaction_long"]["cases"].as_array().unwrap() {

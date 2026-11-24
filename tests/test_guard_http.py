@@ -647,10 +647,29 @@ def test_redirect_cross_origin_safelist(servers):
     first.handler.routes["/v1/a"] = _redirect(f"http://127.0.0.1:{second.server_port}/landing", status=307)
     acme = local_upstream(first, policy, redirects=1)
     sent = {"X-Session": "eyJhbGciOiJIUzI1NiJ9.e30.runtime-jwt", "X-Api-Key": "unregistered-key-123", "Accept": "text/plain",
-            "Accept-Language": "en", "User-Agent": "acme/1", "X-Trace": "abc"}
-    acme.post("/a", json={"k": 1}, headers=sent)
+            "Accept-Language": "en", "User-Agent": "acme/1", "X-Trace": "abc", "Content-Type": "application/json"}
+    acme.get("/a", headers=sent)   # round 3: a 307 carrying a body to another origin is refused outright
     (landed,) = second.handler.log
     got = {k.lower() for k in landed["headers"]}
     assert not got & {"x-session", "x-api-key", "x-trace", "authorization", "cookie"}
     assert landed["headers"]["Accept"] == "text/plain" and landed["headers"]["User-Agent"] == "acme/1"
     assert landed["headers"]["Accept-Language"] == "en" and landed["headers"]["Content-Type"] == "application/json"
+
+
+
+@pytest.mark.parametrize("status", [307, 308])
+def test_a_cross_origin_307_with_a_body_is_refused(servers, status):
+    """r3_b (round 3 H2): a 307 to another origin re-sent the body ({"client_secret": ...})."""
+    first, second = servers(), servers()
+    policy = core.Policy()
+    policy.add_origin(core.Origin.parse(f"http://127.0.0.1:{second.server_port}", allow_private=True))
+    second.handler.routes["*"] = lambda h: h.send(200, b"{}")
+    first.handler.routes["/v1/token"] = _redirect(f"http://127.0.0.1:{second.server_port}/token", status=status)
+    first.handler.routes["/v1/page"] = _redirect(f"http://127.0.0.1:{second.server_port}/page", status=status)
+    acme = local_upstream(first, policy, redirects=1)
+    with pytest.raises(core.GuardError) as caught:
+        acme.post("/token", json={"client_id": "acme", "client_secret": "s3cr3t-value"})
+    assert caught.value.reason == "redirect_refused" and caught.value.detail["to"] == "cross_origin_body"
+    assert second.handler.log == []
+    acme.get("/page")   # no body: followed
+    assert [entry["path"] for entry in second.handler.log] == ["/page"]

@@ -739,6 +739,18 @@ The Rust side follows the same vectors:
   `quote(safe="")` does;
 - the new metadata addresses.
 
+**Review round 3 (2.11): the shared guard, re-synced.** `_core.py`, `_lint.py` and the vectors are
+Jongo's round-3 re-freeze (78dc776), byte-identical.
+- **H1:** a strict ATTACH or VACUUM INTO (and a strict `sqlite3.connect`) allows only `""`,
+  `:memory:` or a plain path inside a write root. Every URI form is refused.
+- **H2:** a cross-origin 307/308 with a body is refused, never re-sent. This doesn't apply to the
+  Rust proxy, which follows no redirect.
+- **H3:** the wrapped-base64 scan is linear. That holds in Rust too: the round-3 timing vector
+  ("QUFB" x 250,000 + "\n") passes.
+- **H4:** the lint catches keyword SQL and execute aliases, follows helpers to any depth, and
+  says in its output that it is a best-effort aid, not a proof (`webcortex check` prints the
+  note).
+
 **Review round 3 (2.11), WebCortex items.** Repros are in `test_review_round3.py` and in
 `app.rs` (`ipv6_peers_are_counted_by_their_64`).
 - **K1 (reproduced, fixed):** the per-peer cap counted each IPv6 address separately. It now keys

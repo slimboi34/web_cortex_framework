@@ -1223,6 +1223,8 @@ def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         for item in lints["allowed"]:
             print(f"allowed: [{item['code']}] {item.get('file')}:{item.get('line')}: {item.get('reason') or ''}",
                   file=sys.stderr)
+        if lints.get("note"):
+            print(f"note: {lints['note']}", file=sys.stderr)
         # An error in what MCP and the agent CLI would show fails the check; so does a lint problem.
         return 1 if any(p["level"] == "error" for p in problems) or lints["problems"] else 0
 

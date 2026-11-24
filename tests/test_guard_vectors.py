@@ -179,12 +179,12 @@ def test_every_runtime_vector_has_a_test():
 def test_redaction_is_linear_on_adversarial_input(case):
     import time
 
-    text = (case["unit"] + " " * case.get("pad", 0)) * case["times"]
+    text = (case["unit"] + " " * case.get("pad", 0)) * case["times"] + case.get("suffix", "")
     redactor = core.Redactor()
     redactor.add("X", "registered-secret-0123456789")
     started = time.perf_counter()
     redactor.scrub(text)
-    assert time.perf_counter() - started < VECTORS["redaction_time"]["max_seconds"]
+    assert time.perf_counter() - started < case.get("max_seconds", VECTORS["redaction_time"]["max_seconds"])
 
 
 @pytest.mark.parametrize("case", VECTORS["redaction_long"]["cases"], ids=lambda c: c["prefix"][:24])
@@ -291,3 +291,27 @@ def test_sqlite_allowed(sqlite_root, sql):
     connection = core.sqlite_readonly(sqlite_root, "app.db")
     connection.execute(sql).fetchall()
     connection.close()
+
+
+@pytest.mark.parametrize("form", VECTORS["sqlite_attach"]["refused"])
+def test_sqlite_attach_refused(form, tmp_path, monkeypatch):
+    """round 3 H1: a URI form (file:...?#&mode=ro read as read-only by the old parser, opened
+    read-write by SQLite) or anything outside the write roots is refused, never parsed."""
+    temp = tmp_path / "process-temp"
+    temp.mkdir()
+    monkeypatch.setitem(core._INSTALLED, "tempdir", str(temp.resolve()))   # tmp_path is "outside"
+    root, out = tmp_path / "root", tmp_path / "out"
+    root.mkdir()
+    out.mkdir()
+    policy = core.Policy()
+    policy.roots["w"] = core.Root("w", root, write=True)
+    assert core._sqlite_allowed(policy, form.format(root=root, out=out)) is False
+
+
+@pytest.mark.parametrize("form", VECTORS["sqlite_attach"]["allowed"])
+def test_sqlite_attach_allowed(form, tmp_path):
+    root = tmp_path / "root"
+    (root / "sub").mkdir(parents=True)
+    policy = core.Policy()
+    policy.roots["w"] = core.Root("w", root, write=True)
+    assert core._sqlite_allowed(policy, form.format(root=root, out=tmp_path / "out")) is True

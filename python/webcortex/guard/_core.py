@@ -136,7 +136,30 @@ _QUOTED_PASSWORD = re.compile(r"(?i)(\"(?:" + _KEYS + r"|(?:proxy-)?authorizatio
 _PERCENT = re.compile(r"%[0-9A-F]{2}")
 _B64_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/-_")
 _B64_URLSAFE = str.maketrans("+/", "-_")
-_B64_BLOCK = re.compile(r"(?:[A-Za-z0-9+/=]{8,128}[ \t]{0,2}\r?\n){1,100000}[A-Za-z0-9+/=]{1,128}")
+_B64_LINE = re.compile(r"[A-Za-z0-9+/=]{1,128}")
+
+
+def _wrapped_blocks(text: str) -> list:
+    """``(start, end)`` of each run of two or more lines that are all base64 (1-128 characters
+    each, at least one of 16 or more): MIME and PEM wrap at 64 or 76. One pass over the lines, so
+    linear in the text (a regex here cost 128 steps per character on one long line)."""
+    blocks, run, start, pos, longest = [], 0, 0, 0, 0
+    for line in text.split("\n"):
+        body = line.rstrip("\r \t")
+        if len(body) <= 128 and _B64_LINE.fullmatch(body):
+            if run == 0:
+                start, longest = pos, 0
+            run += 1
+            longest = max(longest, len(body))
+            end = pos + len(body)
+        else:
+            if run >= 2 and longest >= 16:
+                blocks.append((start, end))
+            run = 0
+        pos += len(line) + 1
+    if run >= 2 and longest >= 16:
+        blocks.append((start, end))
+    return blocks
 _WRAP = re.compile(r"\s+")
 _JSON_SHORT = {"\"": "\\\"", "\\": "\\\\", "/": "\\/", "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
 
@@ -296,7 +319,7 @@ class Redactor:
         spans = []
         escaped = "%" in text or "\\" in text or "+" in text or "&" in text
         size = len(text)
-        blocks = list(_B64_BLOCK.finditer(text)) if "\n" in text else []
+        blocks = _wrapped_blocks(text) if "\n" in text else []
         for _value, name, literals, fragments, flex in entries:
             for form in literals:
                 at = text.find(form)
@@ -317,10 +340,10 @@ class Redactor:
                     at = text.find(fragment, end)
             if flex is not None and escaped:
                 spans.extend((m.start(), m.end(), name) for m in flex.finditer(text) if m.end() > m.start())
-            for block in blocks:  # MIME/PEM base64, wrapped at 64 or 76 columns: joined, then searched
-                joined = _WRAP.sub("", block.group(0))
+            for start, end in blocks:  # MIME/PEM base64, wrapped at 64 or 76 columns: joined, then searched
+                joined = _WRAP.sub("", text[start:end])
                 if any(fragment in joined for fragment in fragments):
-                    spans.append((block.start(), block.end(), name))
+                    spans.append((start, end, name))
         if not spans:
             return text
         spans.sort(key=lambda span: (span[0], -span[1]))
@@ -1200,6 +1223,10 @@ class HttpClient:
             if origin.scheme == "https" and next_origin.scheme == "http":
                 raise GuardError("net", "redirect_refused", "a redirect from https to http is refused",
                                  {"to": "http_downgrade"})
+            if response.status in (307, 308) and body is not None and (next_origin.scheme, next_host, next_port) \
+                    != (origin.scheme, host, port):
+                raise GuardError("net", "redirect_refused", f"a {response.status} redirect to another origin would send "
+                                 "the request body there; refused", {"to": "cross_origin_body"})
             if response.status == 303 or (response.status in (301, 302) and method not in ("GET", "HEAD")):
                 method, body = ("GET" if method != "HEAD" else "HEAD"), None
                 user_headers = {k: v for k, v in user_headers.items() if k.lower() not in ("content-type",
@@ -2677,36 +2704,39 @@ def _under_write_root(policy: Policy, path, dir_fd=None) -> bool:
     return any(real == base or real.startswith(base.rstrip(os.sep) + os.sep) for base in allowed)
 
 
-def _sqlite_database(database) -> str | None:
-    """The file a ``sqlite3.connect`` may write, or None (``:memory:``, a temporary database, a
-    read-only or in-memory URI)."""
+def _sqlite_target(database):
+    """What a strict call may open or attach: ``"memory"`` for ``""`` and ``":memory:"``, the path
+    of a plain path literal, or ``None`` (refused). Any URI form (``file:...``, any case) and any
+    name holding ``#``, ``?`` or NUL is refused outright, not parsed: two parsing-based checks
+    were fooled by forms SQLite reads differently (``?#&mode=ro``, ``#/../``). To read a database
+    elsewhere, use :func:`sqlite_readonly` on a declared root."""
     try:
         text = os.fsdecode(database)
     except (TypeError, ValueError):
-        return "?"
-    if text in ("", ":memory:"):
         return None
-    if text.startswith("file:"):
-        path, _, query = text[5:].partition("?")
-        mode = urllib.parse.parse_qs(query).get("mode", [""])[-1]
-        if mode in ("ro", "memory") or path in ("", ":memory:"):
-            return None
-        return urllib.parse.unquote(path)
+    if text in ("", ":memory:"):
+        return "memory"
+    if text[:5].lower() == "file:" or any(c in text for c in "#?\0"):
+        return None
     return text
+
+
+def _sqlite_allowed(policy: Policy, database) -> bool:
+    target = _sqlite_target(database)
+    return target == "memory" or (target is not None and _under_write_root(policy, target))
 
 
 def _sqlite_attach_guard(policy: Policy):
     def authorizer(action, arg1, _arg2, _database, _trigger):
-        if action == 24 and arg1 is None:
-            return 1   # ATTACH (or VACUUM INTO) of an expression: sqlite can't say which file, so refused
-        if action == 24 and _sqlite_database(arg1) is not None:   # SQLITE_ATTACH (VACUUM INTO too)
-            token = _TRUSTED.set(True)
-            try:
-                if not _under_write_root(policy, _sqlite_database(arg1)):
-                    return 1   # SQLITE_DENY
-            finally:
-                _TRUSTED.reset(token)
-        return 0               # SQLITE_OK
+        if action != 24:       # SQLITE_ATTACH (VACUUM INTO attaches its target too)
+            return 0           # SQLITE_OK
+        if arg1 is None:
+            return 1           # an expression: sqlite can't say which file (SQLITE_DENY)
+        token = _TRUSTED.set(True)
+        try:
+            return 0 if _sqlite_allowed(policy, arg1) else 1
+        finally:
+            _TRUSTED.reset(token)
     return authorizer
 
 
@@ -2837,10 +2867,10 @@ def _judge(state: _Scope, policy: Policy, event: str, args) -> None:
                 _trip(state, event, "a file change outside the declared write roots", {"path": _short(path)})
         return
     if event == "sqlite3.connect":
-        target = _sqlite_database(args[0] if args else "")
-        if target is not None and not _under_write_root(policy, target):
-            _trip(state, event, "a database outside the declared write roots (use sqlite_readonly, or a write root)",
-                  {"path": _short(target)})
+        target = args[0] if args else ""
+        if not _sqlite_allowed(policy, target):
+            _trip(state, event, "a database that isn't a plain path inside the declared write roots (a URI form is "
+                  "refused; use sqlite_readonly to read one elsewhere)", {"path": _short(target)})
         return
     if event == "ctypes.dlopen":
         _trip(state, event, "loading a native library inside a tool call", {})

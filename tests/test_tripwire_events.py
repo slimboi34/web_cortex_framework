@@ -534,3 +534,36 @@ def test_raw_modules_and_raw_threads_are_refused(tmp_path, outside):
         thread = threading.Thread(target=lambda: None)
         refused_by_tripwire(policy, lambda: _thread.start_new_thread(thread._bootstrap, ()))
     assert sorted(p.name for p in outside.iterdir()) == []
+
+
+
+# -- review round 3 (H1) ----------------------------------------------------------------------------
+
+def test_attach_through_a_uri_is_refused(tmp_path, outside):
+    """r3_a / r3_a2: on a uri=True connection, ATTACH 'file:/outside/app.sqlite3?#&mode=ro' was
+    judged read-only (SQLite ignores what follows '#' and opened it read-write), and
+    'file:/outside/app.db#/../../<root>/x.db' was judged inside the root."""
+    import sqlite3
+
+    target = outside / "app.sqlite3"
+    seed = sqlite3.connect(target)
+    seed.execute("CREATE TABLE users(name, is_admin)")
+    seed.execute("INSERT INTO users VALUES ('mallory', 0)")
+    seed.commit()
+    seed.close()
+    root = tmp_path / "root"
+    policy = strict(write_root=root)
+    with core.scope(policy):
+        db = sqlite3.connect(str(root / "notes.db"))   # a plain path inside the root: allowed
+        for form in (f"file:{target}?#&mode=ro", f"file:{outside}/new.db?#&mode=ro",
+                     f"file:{target}#/../../../../../../../../../..{root}/innocent.db", f"FILE:{root}/x.db"):
+            with pytest.raises(sqlite3.DatabaseError):
+                db.execute(f"ATTACH DATABASE '{form}' AS a")
+        db.execute(f"ATTACH DATABASE '{root / 'two.db'}' AS two")
+        db.close()
+        refused_by_tripwire(policy, lambda: sqlite3.connect(f"file:{root}/notes.db", uri=True))
+        refused_by_tripwire(policy, lambda: sqlite3.connect(f"file:{target}?#&mode=ro", uri=True))
+    check = sqlite3.connect(target)
+    assert check.execute("SELECT is_admin FROM users").fetchall() == [(0,)]
+    check.close()
+    assert sorted(p.name for p in outside.iterdir()) == ["app.sqlite3"]

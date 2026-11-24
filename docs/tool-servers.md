@@ -267,7 +267,9 @@ entry, so a new version whose definitions changed refuses to start until it is i
 [CLI](cli.md#webcortex-check)): a shell, SQL built from strings, `eval`/`pickle`, stdout in a tool
 module or the caller's token read in a tool fail the check; network or file use around the
 helpers, a secret from `os.environ`, instruction-like descriptions, a read-only tool that writes,
-`open_world` that does not match, an unpinned framework dependency and a stale lock warn.
+`open_world` that does not match, an unpinned framework dependency and a stale lock warn. The lint
+is a best-effort aid, not a proof: it reads source, follows helpers and aliases it can see, and says
+so in its output; code it can't follow (dynamic imports, `getattr` with computed names) passes it.
 `acme doctor` checks the running conditions: each secret (never its value), root, program,
 upstream, strict mode, the audit log's permissions, the lock and the pin.
 

@@ -209,6 +209,12 @@ Changed comes first: items 18 to 22 change what an existing app's tools return o
 
 ### Security
 
+- **Review round 3, shared guard (Jongo 78dc776, re-synced byte for byte).**
+  - Strict ATTACH, VACUUM INTO and `sqlite3.connect` refuse every URI form.
+  - A cross-origin 307/308 with a body is refused.
+  - The wrapped-base64 scan is linear, in Python and in Rust.
+  - The lint catches keyword SQL and execute aliases, and `webcortex check` notes that it is a
+    best-effort aid, not a proof.
 - **Review round 3, WebCortex items.**
   - The per-peer connection cap keys IPv6 peers by /64.
   - The standalone redacting stream holds a partial line until its newline, 8 KiB or exit, even
