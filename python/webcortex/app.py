@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Sequence
 
 from . import _core
+from . import guard as _guard
 from . import schema as _schema
 from ._bridge import Dispatcher, HTTPError, Request, Response, default_worker_count, jsonable
 from ._bridge import acollect as _bridge_acollect
@@ -222,6 +223,10 @@ class WebCortex:
         start_halted: bool = False,
         max_connections: int = 10_000,
         api_key_header: str = "x-api-key",
+        allowed_hosts: Sequence[str] | None = None,
+        tool_max_output: int = 1_048_576,
+        tool_max_concurrent: int = 8,
+        audit: str | None = None,
     ) -> None:
         """Describe an application.
 
@@ -230,6 +235,16 @@ class WebCortex:
         matched case-insensitively; ``authorization``, ``cookie`` and other
         headers that clients, browsers or proxies already use for something
         else are refused with ``ValueError``.
+
+        ``allowed_hosts`` turns on the Host check for a loopback bind: a
+        request whose ``Host`` is not ``localhost``, ``127.0.0.1``, ``[::1]``
+        or one of these names is refused (WC731), which is what stops a page
+        that rebinds its own name to 127.0.0.1. A ``ToolServer`` always checks.
+
+        ``tool_max_output`` (bytes of a tool's encoded result, 1 MiB) and
+        ``tool_max_concurrent`` (tool calls at once, 8) bound every tool on the
+        agent surfaces (MCP and the agent CLI); a tool may set its own
+        ``max_output``. ``audit`` is a JSONL audit-log path (``"-"`` for stderr).
         """
         self.name = name
         self.description = description
@@ -282,6 +297,22 @@ class WebCortex:
         self._schema_sql: list[str] = []
         self._next_id = 0
 
+        # Tool servers (2.11): what tool code may reach, through the guard
+        # helpers, and the limits on every tool call. A plain app enforces
+        # through the helpers only; a ToolServer is strict.
+        self._policy = _guard.Policy(enforce="helpers")
+        self._capabilities_called = False
+        self._tools_only = False
+        self._package: dict | None = None
+        self._upstream_handles: dict[str, Any] = {}
+        self._guard_notes: list[dict] = []
+        self._allowed_hosts = _allowed_hosts(allowed_hosts)
+        self._tool_max_output = _positive_int("WebCortex", "tool_max_output", tool_max_output)
+        self._tool_max_concurrent = _positive_int("WebCortex", "tool_max_concurrent", tool_max_concurrent)
+        if audit is not None and (not isinstance(audit, str) or not audit):
+            raise ValueError("WebCortex: audit= is a file path, or '-' for stderr")
+        self._audit_path = audit
+
         # A default root route is added at manifest time *only* if the app did
         # not define its own. Registering it here instead would make `/` the one
         # path a user could never claim.
@@ -317,6 +348,11 @@ class WebCortex:
         open_world: bool | None = None,
         examples: Sequence[dict] | None = None,
         resource: str | None = None,
+        timeout: float | None = None,
+        max_output: int | None = None,
+        on_overflow: str = "error",
+        untrusted: bool | str | None = None,
+        audit_args: str = "digest",
     ) -> int:
         method = method.upper()
         if method not in _HTTP_METHODS:
@@ -351,6 +387,7 @@ class WebCortex:
                 "scopes": list(scopes),
                 "approval": approval,
                 "actuator": bool(actuator),
+                **_call_limits(f"{method} {path}", timeout, max_output, on_overflow, untrusted, audit_args),
             }
         )
         if resource is not None:
@@ -385,6 +422,11 @@ class WebCortex:
         open_world: bool | None = None,
         examples: Sequence[dict] | None = None,
         resource: str | None = None,
+        timeout: float | None = None,
+        max_output: int | None = None,
+        on_overflow: str = "error",
+        untrusted: bool | str | None = None,
+        audit_args: str = "digest",
     ) -> Callable:
         """Register a Python handler.
 
@@ -411,6 +453,15 @@ class WebCortex:
         and AGENTS.md). `resource="notes://{id}"` also offers a GET route as
         an MCP resource at that URI or level-1 template, whose variables are
         the route's path parameters. `description` replaces the docstring.
+
+        Limits on a tool call (MCP and the agent CLI): `timeout` (seconds;
+        default the app's `request_timeout`), `max_output` (bytes of the
+        encoded result; default `tool_max_output`, 1 MiB) and `on_overflow`
+        (`"error"`, WC716, or `"truncate"`, which cuts a string or a list and
+        marks the result truncated). `untrusted` marks results as content
+        from outside the server's control (`True`, or `"wrap"` to fence the
+        text block; default: `open_world`). `audit_args="redacted"` writes the
+        argument values, redacted, to the audit log (default: their digest).
         """
 
         def decorator(fn: Callable) -> Callable:
@@ -443,6 +494,11 @@ class WebCortex:
                 open_world=open_world,
                 examples=examples,
                 resource=resource,
+                timeout=timeout,
+                max_output=max_output,
+                on_overflow=on_overflow,
+                untrusted=untrusted,
+                audit_args=audit_args,
             )
             return fn
 
@@ -482,6 +538,11 @@ class WebCortex:
         actuator: bool = False,
         examples: Sequence[dict] | None = None,
         expose_at: str | None = None,
+        timeout: float | None = None,
+        max_output: int | None = None,
+        on_overflow: str = "error",
+        untrusted: bool | str | None = None,
+        audit_args: str = "digest",
     ) -> Callable:
         """Declare a function as a tool: an MCP tool, an agent CLI command and
         an HTTP endpoint (``POST /tools/<name>``, or ``expose_at``).
@@ -504,7 +565,8 @@ class WebCortex:
             return self.route(
                 "POST", path, tool=True, tool_name=tool_name, description=description, title=title,
                 read_only=read_only, idempotent=idempotent, destructive=destructive, open_world=open_world,
-                scopes=scopes, approval=approval, actuator=actuator, examples=examples,
+                scopes=scopes, approval=approval, actuator=actuator, examples=examples, timeout=timeout,
+                max_output=max_output, on_overflow=on_overflow, untrusted=untrusted, audit_args=audit_args,
             )(fn)
 
         if callable(name):
@@ -521,6 +583,9 @@ class WebCortex:
         mime_type: str = "application/json",
         scopes: Sequence[str] = (),
         expose_at: str | None = None,
+        untrusted: bool | str = True,
+        max_output: int | None = None,
+        timeout: float | None = None,
     ) -> Callable:
         """Offer a function's result as an MCP resource.
 
@@ -530,6 +595,7 @@ class WebCortex:
         ``/resources/<name>[/{param}...]`` (or ``expose_at``), held to
         ``scopes`` like any route. Returning ``str`` gives text, ``bytes`` a
         blob, anything else JSON. The ``webcortex://`` scheme is reserved.
+        A resource's contents are marked untrusted unless ``untrusted=False``.
 
         Example::
 
@@ -554,7 +620,8 @@ class WebCortex:
             path = expose_at or (f"/resources/{res_name.replace('_', '-')}"
                                  + "".join(f"/{{{v}}}" for v in variables))
             self.route("GET", path, scopes=scopes, description=description, title=title or None,
-                       read_only=True)(_resource_handler(fn, mime_type))
+                       read_only=True, untrusted=untrusted, max_output=max_output,
+                       timeout=timeout)(_resource_handler(fn, mime_type))
             route = self._routes[-1]
             self._mcp_resources.append({
                 "uri": checked_uri,
@@ -756,32 +823,181 @@ class WebCortex:
             schema["required"] = required
         return schema
 
+    # ------------------------------------------------------------------
+    # Tool servers: capabilities, through the guard helpers
+    # ------------------------------------------------------------------
+
+    def _declaring(self, who: str) -> None:
+        """Capabilities are declared at module level, never from inside a tool call."""
+        if _guard._core._SCOPE.get() is not None:
+            raise _guard.GuardError("policy", "declared_in_call", f"{who} was called inside a tool call; declare "
+                                                                  "capabilities at module level, next to the app")
+
+    def capabilities(self, *, strict: bool | None = None) -> None:
+        """How declared capabilities are enforced.
+
+        ``strict=True`` adds the strict-mode tripwire (a Python audit hook) to
+        the guard helpers: during a tool call, a connection, a program or a
+        file write the app does not declare is refused (WC719) even when the
+        code bypasses the helpers. It is a tripwire, not a sandbox: ctypes, a C
+        extension or a child process can step around it. ``False`` leaves
+        enforcement to the helpers. The default is strict on a ``ToolServer``
+        and helpers-only on a plain app. Environment variables cannot loosen
+        it. Called at most once.
+        """
+        self._declaring("app.capabilities()")
+        if self._capabilities_called:
+            raise ValueError("app.capabilities() is called once, at module level")
+        self._capabilities_called = True
+        if strict is not None:
+            if not isinstance(strict, bool):
+                raise ValueError("app.capabilities(strict=...) takes True or False")
+            self._policy.enforce = "strict" if strict else "helpers"
+
+    def secret(self, name: str, *, required: bool = True, min_length: int = 8) -> _guard.Secret:
+        """A secret the server needs, by name: read from the environment
+        variable ``name`` (or the file named by ``name_FILE``) and never
+        printed. Its value is scrubbed from every result, error and log line,
+        and the name (never the value) is listed in the manifest, in install
+        entries and by ``doctor``. Pass it to ``app.upstream(..., bearer=)``.
+        A required secret that is missing fails the call that needs it with
+        WC106 (exit 8 from the CLI).
+        """
+        self._declaring("app.secret()")
+        existing = self._policy.secrets.get(name)
+        if existing is not None:
+            if (existing.required, existing.min_length) != (bool(required), int(min_length)):
+                raise ValueError(f"app.secret({name!r}) is already declared with other options")
+            return existing
+        try:
+            secret = _guard.Secret(name, required=required, min_length=min_length)
+        except _guard.GuardError as e:
+            raise ValueError(f"app.secret: {e.message}") from None
+        self._policy.secrets[name] = secret
+        return secret
+
+    def files(self, name: str, path: Any, *, write: bool = False, max_bytes: int = 1_048_576,
+              symlinks: bool = False, create: bool = False) -> _guard.Root:
+        """A directory tools may use, by name: ``data = app.files("data",
+        "~/acme-data")``, then ``data.read_text("notes/today.md")``.
+
+        Names are relative (no ``..``, no absolute paths) and opened one
+        component at a time without following links, regular files only, up to
+        ``max_bytes``. Read-only unless ``write=True``. ``symlinks=True``
+        follows links whose every hop stays inside. ``create=True`` makes the
+        directory (0700) if it is missing.
+        """
+        self._declaring("app.files()")
+        if name in self._policy.roots:
+            raise ValueError(f"app.files({name!r}) is declared twice")
+        try:
+            root = _guard.Root(name, path, write=write, max_bytes=_positive_int("files", "max_bytes", max_bytes),
+                               symlinks=symlinks, create=create)
+        except _guard.GuardError as e:
+            raise ValueError(f"app.files: {e.message}") from None
+        self._policy.roots[name] = root
+        return root
+
+    def program(self, name: str, path: str | None = None) -> _guard.Program:
+        """A program tools may run: ``git = app.program("git")``, then
+        ``git.run("log", "--oneline", "-n", "5")``. The executable is found
+        once (on PATH, or at the absolute ``path``) and pinned; it runs from a
+        list of arguments, never a shell, with a rebuilt environment, a
+        timeout that kills its process group, and capped output.
+        """
+        self._declaring("app.program()")
+        if name in self._policy.programs:
+            raise ValueError(f"app.program({name!r}) is declared twice")
+        try:
+            return _guard.Program(self._policy, name, path)
+        except _guard.GuardError as e:
+            raise ValueError(f"app.program: {e.message}") from None
+
     def upstream(
         self,
         name: str,
         base_url: str,
         *,
-        headers: dict[str, str] | None = None,
+        headers: dict[str, Any] | None = None,
         bearer_env: str | None = None,
         timeout_ms: int = 30_000,
         max_response_bytes: int = 64 * 1024 * 1024,
-    ) -> None:
-        """Declare an external API this app may call or proxy to.
+        bearer: _guard.Secret | None = None,
+        redirects: int = 0,
+        allow_private: bool = False,
+        allow_http: bool = False,
+        ca_file: str | None = None,
+    ) -> _guard.Upstream:
+        """Declare an external API this app may call or proxy to, and return
+        a handle tool code calls it through.
 
         A proxy route buffers the upstream's answer; one larger than
         `max_response_bytes` is refused with a 502 (`WC217`).
 
-        Credentials are named, not embedded: `bearer_env` is resolved from the
-        process environment at boot, so the manifest stays safe to log, diff,
-        and hand to an agent.
+        Credentials are named, not embedded: `bearer=app.secret("NAME")` (or
+        the older `bearer_env="NAME"`) is resolved from the environment, so the
+        manifest stays safe to log, diff, and hand to an agent. A header value
+        may be a Secret too.
+
+        The handle (`acme.get("/issues/{id}", id=7).json()`) reaches this
+        origin only, connects to the address it vetted (no private, loopback
+        or metadata address unless `allow_private=True`), follows no redirect
+        unless `redirects=N`, never sends a credential to another origin, and
+        reads at most the smaller of `max_response_bytes` and the calling
+        tool's `max_output`. Plain `http://` needs `allow_http=True`. On a
+        plain app an upstream that needs those flags still proxies as before
+        and `webcortex check` lists it; its handle refuses every call. A
+        ToolServer refuses it at declaration.
         """
+        self._declaring("app.upstream()")
+        if bearer is not None:
+            if not isinstance(bearer, _guard.Secret):
+                raise ValueError(f"app.upstream({name!r}): bearer= takes app.secret(\"NAME\")")
+            if bearer_env and bearer_env != bearer.name:
+                raise ValueError(f"app.upstream({name!r}): give bearer= or bearer_env=, not both")
+            self._policy.secrets.setdefault(bearer.name, bearer)
+            bearer_env = bearer.name
+        elif bearer_env and re.fullmatch(r"[A-Z][A-Z0-9_]*", bearer_env):
+            # The older spelling: the same variable, registered so its value is
+            # scrubbed, but not required (a gateway app boots without it).
+            bearer = self._policy.secrets.get(bearer_env) or _guard.Secret(bearer_env, required=False)
+            self._policy.secrets.setdefault(bearer_env, bearer)
+        plain: dict[str, str] = {}
+        secret_headers: dict[str, str] = {}
+        for key, value in (headers or {}).items():
+            if isinstance(value, _guard.Secret):
+                self._policy.secrets.setdefault(value.name, value)
+                secret_headers[str(key)] = value.name
+            elif isinstance(value, str):
+                plain[str(key)] = value
+            else:
+                raise ValueError(f"app.upstream({name!r}): header values are str or app.secret(...)")
         self._upstreams[name] = {
             "base_url": base_url,
-            "headers": headers or {},
+            "headers": plain,
             "bearer_env": bearer_env,
             "timeout_ms": timeout_ms,
             "max_response_bytes": _positive_int("upstream", "max_response_bytes", max_response_bytes),
+            **({"secret_headers": secret_headers} if secret_headers else {}),
+            **({"allow_private": True} if allow_private else {}),
+            **({"allow_http": True} if allow_http else {}),
         }
+        options = dict(bearer=bearer, headers={**plain, **{k: self._policy.secrets[v]
+                                                          for k, v in secret_headers.items()}},
+                       timeout=timeout_ms / 1000, max_response_bytes=max_response_bytes,
+                       redirects=int(redirects), allow_private=bool(allow_private), allow_http=bool(allow_http),
+                       ca_file=ca_file)
+        try:
+            handle = _guard.AppUpstream(self._policy, name, base_url, **options)
+        except _guard.GuardError as e:
+            if self._tools_only:
+                raise ValueError(f"app.upstream: {e.message}") from None
+            # A plain app keeps booting (its proxy routes predate the guard);
+            # `check` lists the upstream and the handle refuses every call.
+            self._guard_notes.append({"upstream": name, "code": _guard.code_for(e), "message": e.message})
+            handle = _guard.RefusingUpstream(name, e)
+        self._upstream_handles[name] = handle
+        return handle
 
     def proxy(self, method: str, path: str, *, upstream: str, rewrite: str | None = None, **kw: Any) -> int:
         """Forward a route to a declared upstream. The gateway primitive."""
@@ -2304,6 +2520,10 @@ class WebCortex:
                 "shutdown_timeout_secs": self.shutdown_timeout,
                 "start_halted": self.start_halted,
                 "max_connections": self.max_connections,
+                "tools_only": self._tools_only,
+                "allowed_hosts": list(self._allowed_hosts),
+                "max_output_bytes": self._tool_max_output,
+                "max_concurrent": self._tool_max_concurrent,
             },
             "auth": self._auth,
             "cors": self._cors or {"enabled": False},
@@ -2338,6 +2558,12 @@ class WebCortex:
             "mcp": self._mcp_settings(),
             "mcp_resources": self._mcp_resources,
             "mcp_prompts": self._mcp_prompts,
+            # Tool servers (2.11): names only, never a secret value.
+            "capabilities": self._policy.describe(),
+            "secrets": [{"name": sec.name, "required": sec.required, "min_length": sec.min_length}
+                        for sec in self._policy.secrets.values()],
+            "audit": {"path": self._audit_path},
+            **({"package": dict(self._package)} if self._package else {}),
         }
 
     def manifest_json(self) -> str:
@@ -2798,6 +3024,47 @@ def _tool_extras(who: str, title: Any, destructive: Any, open_world: Any, exampl
             items.append(jsonable(ex))
         if items:
             out["examples"] = items
+    return out
+
+
+def _allowed_hosts(hosts: Any) -> list[str]:
+    """``allowed_hosts=`` checked: host names (no scheme, port or path), lower-cased."""
+    if hosts is None:
+        return []
+    if isinstance(hosts, (str, bytes)) or not isinstance(hosts, Iterable):
+        raise ValueError("WebCortex: allowed_hosts= is a list of host names, e.g. ['tools.internal']")
+    out = []
+    for h in hosts:
+        if not isinstance(h, str) or not re.fullmatch(r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*"
+                                                       r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?|\[[0-9A-Fa-f:.]+\]", h):
+            raise ValueError(f"WebCortex: allowed_hosts entry {h!r} is not a host name (no scheme, port or path)")
+        out.append(h.lower())
+    return out
+
+
+def _call_limits(who: str, timeout: Any, max_output: Any, on_overflow: Any, untrusted: Any,
+                 audit_args: Any) -> dict:
+    """A route's per-call limits as manifest keys; only what was declared."""
+    out: dict = {}
+    if timeout is not None:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= 86_400 \
+                or timeout != timeout:
+            raise ValueError(f"{who}: timeout is a number of seconds above 0")
+        out["timeout_secs"] = timeout
+    if max_output is not None:
+        out["max_output_bytes"] = _positive_int(who, "max_output", max_output)
+    if on_overflow not in ("error", "truncate"):
+        raise ValueError(f"{who}: on_overflow is 'error' or 'truncate'")
+    if on_overflow != "error":
+        out["on_overflow"] = on_overflow
+    if untrusted is not None:
+        if untrusted not in (True, False, "wrap") or isinstance(untrusted, int) and not isinstance(untrusted, bool):
+            raise ValueError(f"{who}: untrusted is True, False or 'wrap'")
+        out["untrusted"] = untrusted
+    if audit_args not in ("digest", "redacted"):
+        raise ValueError(f"{who}: audit_args is 'digest' or 'redacted'")
+    if audit_args != "digest":
+        out["audit_args"] = audit_args
     return out
 
 

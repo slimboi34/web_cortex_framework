@@ -62,7 +62,11 @@ EXIT_CODES = {
 #: Codes whose exit status is not the one their HTTP status would give.
 _CODE_EXITS = {"WC322": 5, "WC309": 9, "WC502": 10, "WC507": 10, "WC401": 6, "WC108": 7, "WC203": 7,
                "WC216": 7, "WC215": 7, "WC110": 2, "WC205": 2, "WC206": 2, "WC208": 2, "WC209": 2,
-               "WC314": 2, "WC603": 4, "WC601": 4, "WC602": 4, "WC604": 4, "WC201": 3, "WC207": 3}
+               "WC314": 2, "WC603": 4, "WC601": 4, "WC602": 4, "WC604": 4, "WC201": 3, "WC207": 3,
+               # Tool servers (2.11, shared contract 10.4): too large is a failure (1), not a usage
+               # error; too many calls at once is a rate limit; serving and install refusals are 8.
+               "WC709": 1, "WC716": 1, "WC217": 1, "WC717": 6, "WC714": 8, "WC730": 8, "WC732": 8,
+               "WC734": 8, "WC719": 4, "WC731": 4}
 
 _STATUS_EXITS = {400: 2, 422: 2, 404: 3, 401: 4, 403: 4, 429: 6, 408: 7, 503: 7, 504: 7, 423: 10}
 

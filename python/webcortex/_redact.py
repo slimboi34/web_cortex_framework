@@ -8,15 +8,20 @@
 * the value of ``api_key=``, ``token=``, ``secret=``, ``password=``,
   ``signature=`` and similar parameters, in a query string or a message.
 
-It is a pattern match, so it catches credentials in the shapes libraries put
-them in, not every secret: a value with none of those shapes around it is not
-recognised. Every quantifier is bounded, so a long hostile message costs
-linear time.
+First, every value registered with the guard's process redactor (each
+``app.secret(...)`` and the upstream credentials built from one, with their
+base64 and URL-encoded forms) becomes ``[secret:NAME]``. Then the patterns: a
+pattern match catches credentials in the shapes libraries put them in, not
+every secret. Every quantifier is bounded, so a long hostile message costs
+linear time (the shared core's own patterns are not yet: see
+SHARED_CHANGE_REQUESTS, so they are not run here).
 """
 
 from __future__ import annotations
 
 import re
+
+from .guard._core import REDACTOR
 
 MASK = "[redacted]"
 
@@ -34,10 +39,23 @@ _SECRET_PARAM = re.compile(
     r"(?!\[redacted\])[^&\s#\"',;}]{1,4096}")
 
 
-def scrub(text: str) -> str:
-    """``text`` with the credential shapes above masked as ``[redacted]``."""
+def registered(text: str) -> str:
+    """``text`` with every value registered with the process redactor as ``[secret:NAME]``."""
     if not isinstance(text, str) or not text:
         return text
+    with REDACTOR._lock:  # a snapshot: adds from other threads land in a new list
+        forms = list(REDACTOR._forms)
+    for form, name in forms:
+        if form in text:
+            text = text.replace(form, f"[secret:{name}]")
+    return text
+
+
+def scrub(text: str) -> str:
+    """``text`` with registered secret values and the credential shapes above masked."""
+    if not isinstance(text, str) or not text:
+        return text
+    text = registered(text)
     text = _CREDENTIALS.sub(r"\1" + MASK + "@", text)
     text = _AUTH_HEADER.sub(lambda m: m.group(1) + (m.group(2) + " " if m.group(2) else "") + MASK, text)
     text = _BEARER.sub(lambda m: m.group(1) + " " + MASK, text)

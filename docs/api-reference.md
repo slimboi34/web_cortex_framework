@@ -1,7 +1,7 @@
 # API reference
 
 ```python
-from webcortex import WebCortex, Request, Response, HTTPError, free_threaded
+from webcortex import WebCortex, ToolServer, Request, Response, HTTPError, free_threaded, guard
 ```
 
 ## `WebCortex(name, **options)`
@@ -23,6 +23,10 @@ app = WebCortex(
     start_halted=False,      # boot with the emergency stop engaged
     max_connections=10_000,  # open connections incl. WebSockets; past it 503 WC218; 0 = no cap
     api_key_header="x-api-key",  # 2.9: the header API keys are read from
+    allowed_hosts=None,      # 2.11: Host names accepted on a loopback bind (DNS rebinding check)
+    tool_max_output=1_048_576,  # 2.11: bytes of a tool result on MCP and the CLI (WC716)
+    tool_max_concurrent=8,   # 2.11: tool calls at once on MCP and the CLI (WC717)
+    audit=None,              # 2.11: a JSONL audit-log path, or "-" for stderr
 )
 ```
 
@@ -30,6 +34,19 @@ app = WebCortex(
 `webcortex release`: see [Vision and robotics](vision-and-robotics.md#actuators-and-the-emergency-stop).
 `api_key_header` must be a valid HTTP header name; it is lower-cased, and `authorization`,
 `cookie` and other reserved names are refused (`ValueError`).
+
+`allowed_hosts` turns on the `Host` check for a loopback bind: a request whose `Host` is not
+`localhost`, `127.0.0.1`, `[::1]` or one of these names is refused with 403 `WC731` (a page that
+rebinds its own name to 127.0.0.1 sends that name). A `ToolServer` always checks.
+
+## `ToolServer(name, *, version=None, description="", instructions=None, package=None, request_timeout=60, tool_max_output=1_048_576, tool_max_concurrent=8, audit=None, allowed_hosts=None, **options)`
+
+A `WebCortex` app that is a standalone tool server for another system: its own MCP server and
+agent CLI, in its own package. `version` defaults to the owning distribution's (`package`, else
+the one that ships the calling module; `"0+local"` when there is none); the built-in
+`webcortex_*` tools are off; strict mode is on; over HTTP it serves only MCP and always checks
+`Host`; an upstream that needs `allow_http` or `allow_private` and lacks it is a declaration error.
+`app.main(argv=None)` is the console-script entry (`[project.scripts] acme = "acme_tools.server:main"`).
 
 ---
 
@@ -62,6 +79,11 @@ Shared options on every route-declaring call:
 | `open_world` | proxies and actuators | MCP `openWorldHint` |
 | `examples` | `None` | Argument dicts shown in CLI help, `describe` and AGENTS.md; never sent in an MCP description |
 | `resource` | `None` | Also offer this GET route as an MCP resource at this URI or level-1 template (`"notes://{id}"`) |
+| `timeout` | `request_timeout` | Seconds a tool call may take (`WC203`); guard helpers stop at the same deadline |
+| `max_output` | `tool_max_output` | Bytes of the encoded result on MCP and the CLI (`WC716`) |
+| `on_overflow` | `"error"` | `"truncate"` cuts a string or a list at `max_output` and marks the result `truncated` |
+| `untrusted` | `open_world` | Results are content from outside the server's control: marked in `_meta` and the CLI envelope; `"wrap"` also fences the text block |
+| `audit_args` | `"digest"` | `"redacted"` writes argument values (redacted, 500 characters each) to the audit log |
 
 `app.agent`, `app.behaviour` and `app.flow` take `title`, `destructive`, `open_world` and
 `examples` too.
@@ -118,10 +140,49 @@ Decorator. The function returns a dict used as template context.
 
 ### `app.static_files(path, directory, *, index=None, cache_secs=3600)`
 
-### `app.upstream(name, base_url, *, headers=None, bearer_env=None, timeout_ms=30000, max_response_bytes=67108864)`
+### `app.upstream(name, base_url, *, headers=None, bearer_env=None, timeout_ms=30000, max_response_bytes=67108864, bearer=None, redirects=0, allow_private=False, allow_http=False, ca_file=None) -> guard.Upstream`
 
 A proxy route buffers the upstream's answer; one over `max_response_bytes` (64 MiB) is a 502 `WC217`.
 Repeated query keys are forwarded as sent.
+
+2.11: it returns a handle tool code calls the API through: `acme.get("/issues/{id}", id=7).json()`
+(also `head`, `post`, `put`, `patch`, `delete`, `request`; `params=`, `json=`, `data=`, `headers=`,
+`check=False`). Each path variable is encoded as one segment. The handle reaches this origin only,
+connects to the address it vetted (loopback, private and link-local only with `allow_private=True`,
+cloud metadata never), follows no redirect unless `redirects=N` (each hop vetted, credentials
+dropped on an origin change), needs `allow_http=True` for plain `http://`, verifies TLS (a private CA
+through `ca_file`), and reads at most the smaller of `max_response_bytes` and the calling tool's
+`max_output`. `bearer=app.secret("NAME")` is `bearer_env="NAME"` plus redaction; a header value may
+be a Secret. A non-2xx answer raises `WC706` with the upstream's status mapped to the CLI's exit
+code (401/403 → 4, 404 → 3, 429 → 6); unreachable or slow is `WC210` (exit 7).
+
+### `app.secret(name, *, required=True, min_length=8) -> guard.Secret`
+
+A secret by name (`UPPER_CASE`): the environment variable, else the file named by `NAME_FILE`.
+It never prints; its value (and its base64 and URL-encoded forms) is scrubbed from results, errors
+and logs; the manifest, install entries and `doctor` name it, never its value. Missing, shorter
+than `min_length` or a placeholder: the call that needs it fails with `WC106` (exit 8).
+
+### `app.files(name, path, *, write=False, max_bytes=1_048_576, symlinks=False, create=False) -> guard.Root`
+
+A directory tools may use by name: `read_text`, `read_bytes`, `write_text`, `write_bytes`, `list`,
+`exists`, `open`, `resolve`. Names are relative: `..`, absolute paths, drives, streams, `~` and
+reserved device names are `WC707`. Opened one component at a time without following links
+(`WC708`; `symlinks=True` follows links that stay inside), regular files only, up to `max_bytes`
+(`WC709`), read-only unless `write=True` (`WC710`). `create=True` makes the directory (0700).
+
+### `app.program(name, path=None) -> guard.Program`
+
+A program tools may run: `app.program("git").run("log", "-n", "5")`. Found once (on `PATH`, or the
+absolute `path`) and pinned; run from a list of arguments, never a shell (`WC711`), with a rebuilt
+environment, its process group killed at the timeout, and capped output (`WC712`).
+
+### `app.capabilities(*, strict=None)`
+
+`strict=True` adds the strict-mode tripwire (a Python audit hook): during a tool call a connection,
+program or file write the app does not declare is refused with `WC719`, even when the code bypasses
+the helpers. It is a tripwire, not a sandbox (ctypes, a C extension or a child process can step
+around it). Default: strict on a `ToolServer`, helpers-only on a plain app. Called once.
 
 ### `app.proxy(method, path, *, upstream, rewrite=None, **opts)`
 
@@ -135,12 +196,12 @@ upstream is relayed with its `Location`, never followed.
 The same declarations are an MCP server and an agent CLI. See [MCP server](mcp.md) and
 [Agent CLI](agent-cli.md).
 
-### `@app.tool(name=None, *, description="", title=None, read_only=None, idempotent=None, destructive=None, open_world=None, scopes=(), approval="never", actuator=False, examples=None, expose_at=None)`
+### `@app.tool(name=None, *, description="", title=None, read_only=None, idempotent=None, destructive=None, open_world=None, scopes=(), approval="never", actuator=False, examples=None, expose_at=None, timeout=None, max_output=None, on_overflow="error", untrusted=None, audit_args="digest")`
 
 Function-first sugar: exactly `@app.post(expose_at or "/tools/<name>", tool=True, tool_name=name, ...)`.
 The name defaults to the function's.
 
-### `@app.mcp_resource(uri, *, name=None, title="", description="", mime_type="application/json", scopes=(), expose_at=None)`
+### `@app.mcp_resource(uri, *, name=None, title="", description="", mime_type="application/json", scopes=(), expose_at=None, untrusted=True, max_output=None, timeout=None)`
 
 `uri` is fixed (`notes://recent`) or an RFC 6570 level-1 template (`notes://{id}`) whose
 variables are exactly the function's parameters. Served by `GET /resources/<name>[/{param}...]`

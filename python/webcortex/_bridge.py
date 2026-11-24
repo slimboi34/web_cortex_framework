@@ -846,6 +846,14 @@ def _refused(exc: Exception, completer: Any) -> None:
 
 def _deliver_exception(exc: BaseException, completer: Any) -> None:
     """Turn a handler exception into a response without leaking internals."""
+    from .guard import GuardError
+
+    if isinstance(exc, GuardError):
+        # A guard helper's refusal: the framework's own words, with its code,
+        # capability and the declaration that would allow it.
+        from .guard import to_error
+
+        exc = to_error(exc)
     if isinstance(exc, HTTPError):
         # Deliberately raised by the application: the message is intended for
         # the caller, so it is safe to pass through.
@@ -859,8 +867,16 @@ def _deliver_exception(exc: BaseException, completer: Any) -> None:
             status = 500
         message = exc.message if isinstance(exc.message, str) else str(exc.message)
         body = error_body(status, message, exc.code, exc.hint)
-        _deliver(Response(body, status, headers={"x-webcortex-error": body["error"]["code"]}),
-                 completer)
+        headers = {"x-webcortex-error": body["error"]["code"]}
+        extra = getattr(exc, "extra", None)
+        if isinstance(extra, dict):
+            # The shared contract's optional error keys (capability, retryable).
+            body["error"].update({k: v for k, v in extra.items() if k in ("capability", "retryable")
+                                  and isinstance(v, (str, bool))})
+        retry_after = getattr(exc, "retry_after", None)
+        if isinstance(retry_after, int) and not isinstance(retry_after, bool) and retry_after >= 0:
+            headers["retry-after"] = str(retry_after)
+        _deliver(Response(body, status, headers=headers), completer)
         return
 
     # Logged in full, less credentials (Authorization values, key=/token=

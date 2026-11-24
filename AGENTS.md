@@ -959,6 +959,31 @@ Rules:
 - The agent CLI's contract (one JSON line off a terminal, exit codes 0-10 and 130, `--yes`,
   `--dry-run`, `--arg-NAME`) is shared with Jongo; change it only together.
 
+### 9b. Tool servers (2.11): the guard
+
+`ToolServer(name, instructions=...)` (python/webcortex/toolserver.py) is a WebCortex app that is
+its own MCP server and agent CLI for another system. Tool code reaches that system through the
+guard helpers, never directly:
+
+| declaration | what it gives a tool |
+| --- | --- |
+| `app.secret("NAME", required=True, min_length=8)` | a `guard.Secret`: env `NAME` or the file in `NAME_FILE`; never prints; its value is scrubbed from every output |
+| `app.upstream(name, base_url, bearer=secret, redirects=0, allow_private=False, allow_http=False, ca_file=None, ...)` | a handle: `acme.get("/issues/{id}", id=7).json()`; one origin, vetted address, no redirects, credentials never leave the origin, size and time caps |
+| `app.files(name, path, write=False, max_bytes=1 MiB, symlinks=False, create=False)` | a `guard.Root`: relative names only, opened without following links, regular files only |
+| `app.program(name, path=None)` | a `guard.Program`: `.run(*args)`; argument list, never a shell; group killed at the timeout |
+| `app.capabilities(strict=None)` | strict mode: the audit-hook tripwire (not a sandbox) |
+| tool kwargs `timeout`, `max_output`, `on_overflow`, `untrusted`, `audit_args` | per-call limits and result marking |
+
+Rules:
+
+- **`python/webcortex/guard/_core.py` is shared with Jongo byte for byte** (and
+  `tests/agent_security_vectors.json` with it); `tests/test_guard_sync.py` pins its sha256.
+  Never edit it here: change both projects or neither (the oss-dev skill says how).
+- A `GuardError` reaches every surface through `guard.to_error` (`_bridge._deliver_exception`):
+  code by `guard.CODES[(kind, reason)]`, `capability` and `retryable` in the error. New reasons
+  need a row there (a test fails otherwise) and every new WC code a catalogue entry and a docs row.
+- The manifest holds secret NAMES only. Do not add a code path that writes a value to it.
+
 `check()`, `openapi()`, `typescript_client()` and `security_report()` all
 `from . import _core`. They are the first things to fail when the extension is
 missing — which is exactly the failure described in §11.

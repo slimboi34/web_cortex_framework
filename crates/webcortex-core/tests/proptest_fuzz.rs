@@ -811,7 +811,7 @@ fn template_content_type_and_escaping_agree() {
 #[test]
 fn every_catalogued_code_is_complete() {
     let mut seen = std::collections::HashSet::new();
-    let categories = ["internal", "config", "http", "agent", "limits", "devices", "auth"];
+    let categories = ["internal", "config", "http", "agent", "limits", "devices", "auth", "guard"];
     for e in errors::CATALOGUE {
         assert!(seen.insert(e.code), "{} twice", e.code);
         assert!(e.code.len() == 5 && e.code.starts_with("WC") && e.code[2..].bytes().all(|b| b.is_ascii_digit()), "{}", e.code);

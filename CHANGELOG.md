@@ -67,6 +67,18 @@ Built on 2.10.0, whose bridge and hot path are unchanged.
   declared); declared programs run from an argument list with a rebuilt environment and a
   process-group kill; secrets by name that never print; the shared conformance vectors
   (`tests/agent_security_vectors.json`).
+- **`ToolServer` and capability declarations**: `ToolServer(name, instructions=...)` is a
+  package that is its own MCP server and agent CLI for another system (`main = app.main` as the
+  console script; version from the owning distribution; built-in tools off; strict mode on).
+  Every app gains `app.secret(NAME)`, `app.upstream(...)` returning a guarded handle (`bearer=`,
+  `redirects=`, `allow_private=`, `allow_http=`, `ca_file=`), `app.files(name, path, write=,
+  max_bytes=, symlinks=, create=)`, `app.program(name, path=None)` and `app.capabilities(strict=)`;
+  per-tool `timeout`, `max_output`, `on_overflow`, `untrusted` and `audit_args`; and
+  `WebCortex(allowed_hosts=, tool_max_output=, tool_max_concurrent=, audit=)`. The manifest gains
+  `capabilities`, `secrets` (names only), `audit`, `package` and the per-route and server limits.
+  Guard refusals are WC700–WC722 (plus WC106, WC203, WC204, WC210 and WC217 where they already
+  meant the same thing), with `capability` and `retryable` in the error and the shared contract's
+  exit statuses.
 - **Boot refusals**: a resource or prompt over an approval-gated route, a bad or overlapping
   resource URI, the reserved `webcortex://` scheme, a prompt argument that is not `str`, a mount
   that collides with a route.

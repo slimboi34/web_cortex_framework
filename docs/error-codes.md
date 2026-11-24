@@ -557,3 +557,238 @@ The app's own code answered 401 (for example a wrong password at login); its mes
 *auth · HTTP 403*
 
 The app's own code refused this caller with 403; its message says why. A missing WebCortex scope answers WC602 and a cross-origin refusal WC605 instead.
+
+## Tool servers: the guard, serving, installing and lints (WC7xx)
+
+Refusals of the guard helpers (`app.upstream`, `app.files`, `app.program`, `app.secret`), the
+strict-mode tripwire, the limits on tool results, `mcp serve --http`, `mcp install` and `mcp pin`, and
+the security lints `webcortex check` runs over tool modules (WC740 to WC753: WC740, WC743, WC744,
+WC746 and WC752 are problems, the rest warnings).
+
+### WC700 — Capability not declared {#wc700}
+
+*guard · HTTP 403*
+
+A tool used something its server does not declare. Declare it (app.upstream, app.files, app.program or app.secret) and use that handle; `<prog> manifest` lists what is declared.
+
+### WC701 — Origin not allowed {#wc701}
+
+*guard · HTTP 403*
+
+The URL's scheme, host or port is not a declared upstream, or the URL is malformed (user info, a backslash, an IPv4 shorthand such as 0x7f.1). Declare the API with app.upstream(name, "https://host") and call it through that handle.
+
+### WC702 — Address refused {#wc702}
+
+*guard · HTTP 403*
+
+The host is, or resolves to, a loopback, private, link-local or cloud-metadata address. For a local service pass allow_private=True to app.upstream(...); metadata addresses are never reachable.
+
+### WC703 — Redirect refused {#wc703}
+
+*guard · HTTP 403*
+
+The upstream answered with a redirect, which is not followed (or it left the declared origins, or went from https to http). Point the upstream at the final URL, or pass redirects=N to app.upstream(...).
+
+### WC706 — Upstream answered an error {#wc706}
+
+*guard · HTTP 502*
+
+The upstream API answered with an error status; the message names it. 401/403: check the secret it is called with; 404: the record does not exist; 429: retry after retry_after seconds; 5xx: the upstream failed.
+
+### WC707 — Path refused {#wc707}
+
+*guard · HTTP 403*
+
+Give a file name relative to the root: no '..', no absolute path, no drive letter, stream, '~' or reserved device name (CON, NUL).
+
+### WC708 — Link or special file refused {#wc708}
+
+*guard · HTTP 403*
+
+Symbolic links, FIFOs, devices and other mounts are refused under a root. Declare the root with symlinks=True to follow links that stay inside it.
+
+### WC709 — File too large {#wc709}
+
+*guard · HTTP 413*
+
+The file is over the root's max_bytes (1 MiB by default). Read a smaller file, or raise max_bytes on app.files(...).
+
+### WC710 — Root is read-only {#wc710}
+
+*guard · HTTP 403*
+
+The root was declared without write=True, so nothing under it can be written. Declare it with app.files(name, path, write=True) if the tool should write.
+
+### WC711 — Program not declared {#wc711}
+
+*guard · HTTP 403*
+
+Run programs through a declared handle, app.program("name"), with a list of arguments. A command string (a shell) is never run; a value that starts with '-' goes after '--'.
+
+### WC712 — Program timed out or wrote too much {#wc712}
+
+*guard · HTTP 504*
+
+The program ran past its timeout or wrote more than max_output bytes, and its process group was killed. Raise timeout= or max_output= on .run(...), or narrow what it does.
+
+### WC714 — Secret file permissions {#wc714}
+
+*guard*
+
+The --env-file (or a secret file) is readable by group or others. Make it private: chmod 600 <file>.
+
+### WC716 — Tool output too large {#wc716}
+
+*guard · HTTP 502*
+
+The tool's result is larger than its max_output (1 MiB by default). Page it or narrow the query; raise max_output on the tool, or set on_overflow="truncate", if a large answer is intended.
+
+### WC717 — Too many concurrent tool calls {#wc717}
+
+*guard · HTTP 429*
+
+The server is already running tool_max_concurrent calls (8 by default). Retry shortly; the error's retry_after says when.
+
+### WC719 — Strict mode refused an action {#wc719}
+
+*guard · HTTP 403*
+
+A tool opened a connection, ran a program or wrote a file its server does not declare, and strict mode stopped it. Use the guard helper (app.upstream, app.files, app.program) or declare the capability. The tripwire is not a sandbox.
+
+### WC720 — File not found {#wc720}
+
+*guard · HTTP 404*
+
+No file or directory by that name exists under the root. List the directory to see what is there.
+
+### WC721 — Declared program not found {#wc721}
+
+*guard · HTTP 503*
+
+The declared program is not installed or not executable on this machine. Install it, or give its absolute path: app.program(name, path=...).
+
+### WC722 — Invalid value for a guard helper {#wc722}
+
+*guard · HTTP 400*
+
+A path variable, header or argument handed to a guard helper was empty, held a control character or NUL, or was not a str. Check the value the tool passes.
+
+### WC730 — HTTP on a non-loopback address needs a token {#wc730}
+
+*guard*
+
+`mcp serve --http` was asked to listen beyond this machine without a bearer token. Pass --token-env VAR (a variable holding the token clients must send), or bind 127.0.0.1.
+
+### WC731 — Host not allowed {#wc731}
+
+*guard · HTTP 403*
+
+The Host header does not name this machine (localhost, 127.0.0.1, [::1]) or a name in allowed_hosts=. A page that rebinds its own name to 127.0.0.1 sends its own Host, and is refused.
+
+### WC732 — Tool definitions changed {#wc732}
+
+*guard*
+
+The server's tool definitions no longer match the pinned digest. Review what changed (`<prog> mcp verify`), then re-pin with `<prog> mcp pin --write` and install again.
+
+### WC733 — Install entry cannot be pinned {#wc733}
+
+*guard*
+
+The command comes from a local or editable install, so the entry runs it by absolute path. Publish the package (or install a released version) for a pinned uvx or pipx entry.
+
+### WC734 — Install target refused {#wc734}
+
+*guard*
+
+Refusing to write an MCP client config inside site-packages (or another installed location). Run the command from your project directory.
+
+### WC740 — Lint: a shell in a tool module {#wc740}
+
+*guard*
+
+subprocess with shell=True, os.system or os.popen runs a command string through a shell. Declare the program (app.program) and pass a list of arguments.
+
+### WC741 — Lint: network call outside the guard {#wc741}
+
+*guard*
+
+urllib, http.client, socket, requests, httpx, aiohttp or urllib3 used directly in a tool reaches any host. Declare the API with app.upstream(...) and call it through the handle, or mark the line `# guard: allow WC741 <reason>`.
+
+### WC742 — Lint: a parameter reaches a file path {#wc742}
+
+*guard*
+
+A tool parameter flows into open(), Path(), os.path.join or shutil without a root, so '..' or an absolute path reads anywhere. Use app.files(...) and its read/write methods.
+
+### WC743 — Lint: SQL built from strings {#wc743}
+
+*guard*
+
+An f-string, %-format, .format() or concatenation builds the SQL a tool runs. Pass values as parameters (`execute(sql, params)`).
+
+### WC744 — Lint: code or object loading {#wc744}
+
+*guard*
+
+eval, exec, compile, pickle.loads, marshal.loads or yaml.load without SafeLoader run or rebuild whatever the input says. Parse data with json, or yaml.safe_load.
+
+### WC745 — Lint: secret from os.environ, or a literal secret {#wc745}
+
+*guard*
+
+Read secrets with app.secret("NAME"), which registers the value for redaction and lists the name in the manifest; never write a credential in the source.
+
+### WC746 — Lint: stdout in a tool module {#wc746}
+
+*guard*
+
+print() without file=, sys.stdout.write or os.write(1, ...) in a tool module. Over stdio, stdout is the protocol; log to stderr (logging) or return the data.
+
+### WC747 — Lint: instruction-like or invisible text {#wc747}
+
+*guard*
+
+A description, title, schema text or instructions holds text a model may read as an instruction ("ignore previous", <system>) or characters a reader cannot see. Rewrite it as a plain description.
+
+### WC748 — Lint: a read-only tool that writes {#wc748}
+
+*guard*
+
+A tool declared read_only=True calls a non-GET upstream method, a write root or a program. Drop read_only, or move the write into another tool.
+
+### WC749 — Lint: open_world does not match {#wc749}
+
+*guard*
+
+A tool that calls an upstream should say open_world=True (its results come from outside), and one that says open_world=True should reach something outside.
+
+### WC750 — Lint: definitions lock missing or stale {#wc750}
+
+*guard*
+
+tools.lock does not match the server's definitions. Review the change and run `<prog> mcp pin --write`.
+
+### WC751 — Lint: framework dependency not pinned {#wc751}
+
+*guard*
+
+pyproject.toml depends on web-cortex-framework without an upper bound. Pin it, e.g. "web-cortex-framework>=2.11,<2.12", so a new release cannot change the server under its users.
+
+### WC752 — Lint: the caller's Authorization read in a tool {#wc752}
+
+*guard*
+
+A tool reads the request's Authorization header, which is the MCP client's token for this server, not a credential for anything else (token passthrough). Call upstreams with their own secret: app.upstream(..., bearer=app.secret("NAME")).
+
+### WC753 — Lint: tool server with nothing declared {#wc753}
+
+*guard*
+
+A ToolServer with strict mode off and no capabilities declared: nothing limits what its tools reach. Declare what it uses (app.upstream, app.files, app.program) and keep strict mode on.
+
+### WC754 — Tool server exposure or file permissions {#wc754}
+
+*guard*
+
+doctor found the audit log or env file readable by others, or an HTTP endpoint with tools and no token. Make the files 0600, and serve HTTP with --token-env (or bind 127.0.0.1).
