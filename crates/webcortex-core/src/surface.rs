@@ -45,19 +45,62 @@ pub struct Progress {
     pub message: String,
 }
 
-/// Where a call's progress goes, when its caller asked for it.
-#[derive(Debug, Clone)]
-pub struct ProgressSink(tokio::sync::mpsc::UnboundedSender<Progress>);
+/// Where a call's progress goes, when its caller asked for it: a stdio line,
+/// an SSE frame, or a list in the test client. `progress` strictly increases,
+/// as the spec asks; an update that would not is dropped here, once.
+#[derive(Clone)]
+pub struct ProgressSink(std::sync::Arc<SinkInner>);
+
+struct SinkInner {
+    emit: Box<dyn Fn(Progress) + Send + Sync>,
+    last: std::sync::Mutex<Option<f64>>,
+}
+
+impl std::fmt::Debug for ProgressSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProgressSink")
+    }
+}
 
 impl ProgressSink {
+    pub fn new(emit: impl Fn(Progress) + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(SinkInner { emit: Box::new(emit), last: std::sync::Mutex::new(None) }))
+    }
+
+    /// A sink whose updates arrive on a channel (tests).
     pub fn channel() -> (Self, tokio::sync::mpsc::UnboundedReceiver<Progress>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        (Self(tx), rx)
+        (Self::new(move |p| {
+            let _ = tx.send(p);
+        }), rx)
     }
 
     pub fn send(&self, progress: f64, total: Option<f64>, message: impl Into<String>) {
-        let _ = self.0.send(Progress { progress, total, message: message.into() });
+        if !progress.is_finite() {
+            return;
+        }
+        {
+            let mut last = self.0.last.lock().unwrap_or_else(|p| p.into_inner());
+            if last.is_some_and(|l| progress <= l) {
+                return;
+            }
+            *last = Some(progress);
+        }
+        let total = total.filter(|t| t.is_finite());
+        (self.0.emit)(Progress { progress, total, message: clean(&message.into()) });
     }
+}
+
+/// A progress update as an MCP `notifications/progress` message.
+pub fn progress_notification(token: &Value, p: &Progress) -> Value {
+    let mut params = json!({"progressToken": token, "progress": p.progress});
+    if let Some(t) = p.total {
+        params["total"] = json!(t);
+    }
+    if !p.message.is_empty() {
+        params["message"] = json!(p.message);
+    }
+    json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": params})
 }
 
 tokio::task_local! {
@@ -298,11 +341,6 @@ pub fn preflight(app: &App, name: &str, args: &Value, caller: &Principal) -> Pre
 
 /// The refusal every surface gives before dispatch, or `None`.
 fn refusal(app: &App, route: &Route, name: &str, caller: &Principal) -> Option<SurfaceError> {
-    let missing = caller.missing_scopes(&App::scopes_of(route));
-    if !missing.is_empty() {
-        let res = crate::app::scope_refusal_for(caller, &missing);
-        return Some(error_from_response(&res));
-    }
     if let Some(gated) = app.gated_tool_behind(name) {
         let message = if gated == name {
             format!("tool {name:?} requires human approval and cannot be invoked directly")
@@ -313,6 +351,11 @@ fn refusal(app: &App, route: &Route, name: &str, caller: &Principal) -> Option<S
             "An approval-gated tool runs only when an agent calls it and a human approves the suspended run \
              (POST /_webcortex/approvals/{id} on the served app). No MCP call or CLI flag approves it.",
         ));
+    }
+    let missing = caller.missing_scopes(&App::scopes_of(route));
+    if !missing.is_empty() {
+        let res = crate::app::scope_refusal_for(caller, &missing);
+        return Some(error_from_response(&res));
     }
     if route.actuator && app.is_in_process() {
         return Some(SurfaceError::new(

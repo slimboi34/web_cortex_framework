@@ -11,6 +11,7 @@ mod coerce;
 mod dispatch;
 mod encode;
 mod jsonparse;
+mod local;
 mod pool;
 mod pyjson;
 mod request;
@@ -711,6 +712,7 @@ fn _core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ValueCompleter>()?;
     m.add_class::<BehaviourContext>()?;
     m.add_class::<pool::Pool>()?;
+    m.add_class::<local::LocalApp>()?;
     m.add_class::<request::Request>()?;
     m.add_function(wrap_pyfunction!(request::_native_request, m)?)?;
     m.add_class::<bind::Binder>()?;
