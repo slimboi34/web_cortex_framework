@@ -63,8 +63,8 @@ Everything else in this document is downstream of those five ideas.
 
 ## 2. What exists and has been measured
 
-Working today, with **382 Rust tests and 1,191 Python tests** passing and clippy
-clean (as of 2.10.0):
+Working today, with **401 Rust tests and 1,391 Python tests** passing and clippy
+clean (as of 2.11.0):
 
 **Runtime**
 - Manifest IR, boot-time validation, method-partitioned radix router
@@ -115,8 +115,10 @@ clean (as of 2.10.0):
   cassettes that go stale when the agent they were recorded for changes (2.8)
 
 **Developer surface**
-- OpenAPI 3.1, MCP (`initialize`, `tools/list`, `tools/call`, batching,
-  notifications), TypeScript client generation
+- OpenAPI 3.1, MCP (2026-07-28 and the `initialize` handshake of 2025-11-25 and
+  older; Streamable HTTP with SSE progress, and stdio; tools, resources, templates,
+  prompts, pagination, progress, cancellation), an agent CLI per app
+  (`app.cli()`), TypeScript client generation
 - `webcortex` CLI: `new`, `dev`, `run`, `check`, `security`, `openapi`, `tools`,
   `typegen`, `sql`, `keygen`, `context`, `evolve`, `doctor`, `status`,
   `explain`, `trace`, `eval`
@@ -299,6 +301,12 @@ than none. `app.pricing` is the operator's statement, and the ledger reports
 table, on purpose. Semantic retrieval belongs in a Python handler over the
 embedding store the operator already runs.
 
+**Do not build an OAuth authorization server, or MCP sampling.** MCP clients
+authenticate with the app's own API keys or bearer JWTs; an authorization server
+is someone else's product. Sampling would be a second model path beside the
+agent runtime, and elicitation would move the human check to the client the
+approval gate exists to constrain.
+
 **Do not build a third provider abstraction.** Two wire formats cover
 Anthropic and everything OpenAI-compatible, which is everything that matters
 locally. A universal layer would hide exactly the differences (tool-choice
@@ -432,7 +440,19 @@ Ordered by what unblocks the most.
    polynomial with a step budget, off the async workers; see `SECURITY.md`
    ("Review — 2.9.1").
 
+**v2.11 — shipped: agent surfaces**
+✅ One definition, three surfaces: a route, agent, behaviour or flow with
+   `tool=True` is an HTTP endpoint, an MCP tool and an agent CLI command, all
+   through one choke point (`surface.rs`): the approval gate, scopes, the
+   in-process actuator rule, per-op timeouts, output validation and the audit
+   record live there once. MCP 2026-07-28 and the older handshake on one
+   endpoint, over HTTP and stdio; `webcortex:mcp` reaches it without admin;
+   `webcortex mcp install` for four clients; `app.cli()` with a contract shared
+   with Jongo; `mcp` and `cli` starters.
+
 **Later, if warranted**
+11. An OAuth resource-server mode for hosted, multi-user MCP connectors
+    (RFC 9728 metadata, audience binding), as its own release.
 12. Durable agent runs — only with a real design for exactly-once tool
     execution. Sessions and approvals stay in memory until then, and say so.
 

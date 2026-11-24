@@ -355,7 +355,13 @@ read another's.
 ## Every route is a tool
 
 Mark a route `tool=True` and it appears in MCP `tools/list`, with an input
-schema derived from the handler's own type hints. Agents declared in the same
+schema derived from the handler's own type hints, and becomes a command of the
+app's own agent CLI (`app.cli()`: one JSON line per call, stable exit codes,
+`--yes` for destructive tools, `--dry-run`). The MCP server speaks 2026-07-28
+and the older `initialize` handshake, over HTTP or stdio
+(`webcortex mcp serve api.py --stdio`), with resources, prompts, progress and
+cancellation; `webcortex mcp install` wires it into Claude Code, Claude
+Desktop, Cursor or Codex without writing a key. Agents declared in the same
 app call those tools **in-process** — a function call through the same
 dispatcher the HTTP server uses, not a loopback request. A typo in `tools`,
 `handoffs` or `context` fails at boot with a "did you mean" suggestion.
@@ -529,7 +535,12 @@ webcortex check           validate; the route table, tools, agents, flows and pu
 webcortex security        what is reachable without a credential
 webcortex tools           the agent tool manifest
 webcortex context         the context pack, for an AI coding tool
-webcortex mcp-config      the MCP client config and `claude mcp add` command for this app
+webcortex mcp serve       the app as an MCP server: --stdio, or --http (= webcortex run)
+webcortex mcp install     write an MCP client's config (claude-code, claude-desktop, cursor, codex)
+webcortex mcp config      print it instead; list | call | read | prompt speak JSON-RPC to the app
+webcortex cli <tool> …    every tool as a command for agents: one JSON line, stable exit codes
+webcortex agents-md       the AGENTS.md block for the app's MCP server and CLI (--write)
+webcortex mcp-config      the HTTP MCP client config and `claude mcp add` command for this app
 webcortex evolve "…"      ask a model to propose an extension
 webcortex typegen         generate a typed TypeScript client
 webcortex openapi         the OpenAPI 3.1 document
@@ -566,7 +577,7 @@ tested, the known limits, and what v2 added to the surface.
 
 ## Status
 
-v2.10.0. Working and tested: the manifest IR, router, native ops (static /
+v2.11.0. Working and tested: the manifest IR, router, native ops (static /
 query / proxy / page / files / flow), the free-threaded Python bridge,
 authentication and scopes, rate limiting, CORS, security headers, graceful
 shutdown, Behaviours with concurrent leaves, the agent runtime with handoffs,

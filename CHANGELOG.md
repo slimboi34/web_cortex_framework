@@ -3,6 +3,129 @@
 Notable changes per release. Versions follow [semantic versioning](https://semver.org); before 2.0, minor
 bumps could contain breaking changes.
 
+## [2.11.0] — 2026-11-24
+
+**Agent surfaces.** One declaration is now three surfaces: a route, agent, behaviour or flow
+with `tool=True` is an HTTP endpoint, an MCP tool and an agent CLI command, and every new door
+goes through one choke point in the runtime (`surface.rs`), where the approval gate, scopes, the
+actuator rule, per-op timeouts, output validation and the audit record are written once. The
+MCP server speaks the current revision (2026-07-28) and the older `initialize` handshake, over
+HTTP and now stdio, with resources, prompts, pagination, progress and cancellation; an MCP
+client no longer needs an admin key; and every app gets a command line an AI agent can drive.
+Built on 2.10.0, whose bridge and hot path are unchanged.
+
+### Added
+
+- **MCP 2026-07-28**, served beside the handshake revisions (2025-11-25, 2025-06-18,
+  2025-03-26, 2024-11-05) on one endpoint, decided per message: `server/discover`, the version
+  and client capabilities in `_meta`, `resultType`, serverInfo and cache hints (`ttlMs`,
+  `cacheScope`) on results, `MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name` header checks
+  (`-32020`, WC221), `-32022` with the supported list (WC220), 404 for an unknown method.
+- **MCP over stdio**: `webcortex mcp serve api.py --stdio` (and `<script> mcp serve --stdio`).
+  Handlers' `print()` cannot reach the protocol stream; identity from `WEBCORTEX_API_KEY` /
+  `WEBCORTEX_TOKEN` (a refused credential stops the server, WC603), else `--scopes`, else
+  anonymous; concurrent requests; `notifications/cancelled`; `--cwd`.
+- **Resources, templates and prompts**: `@app.mcp_resource(uri, ...)` (fixed URIs and RFC 6570
+  level-1 templates), `resource="notes://{id}"` on a GET route, `@app.mcp_prompt(...)`;
+  `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`, `prompts/get`.
+- **`@app.tool(...)`**, sugar for `@app.post("/tools/<name>", tool=True, ...)`, and route keywords
+  `title`, `destructive`, `open_world`, `examples` (also on agents, behaviours and flows).
+- **`app.mcp(instructions=, page_size=200, builtins=True, output_schemas=True, mount=None)`**.
+- **Pagination** of every list method (cursors bound to what the caller can see).
+- **Progress and cancellation**: `params._meta.progressToken` gets `notifications/progress` from
+  agent steps, `ctx.progress(done, total=None, message="")` in behaviours, and flow steps; over
+  HTTP as Server-Sent Events (when the client accepts them), over stdio as lines. Closing the
+  stream, stdio `notifications/cancelled`, or a legacy HTTP `notifications/cancelled` from the
+  same authenticated caller stops the run.
+- **`webcortex:mcp`**: the scope that reaches the MCP endpoint and nothing else on the control
+  plane. `app.mcp(mount="/mcp")` serves the endpoint at a second path.
+- **Output validation**: a tool with a declared output schema has its result checked before it
+  is sent; a mismatch is **WC321** and the value is not sent.
+- **`webcortex mcp config | install | list | call | read | prompt`**: client configuration for
+  Claude Code, Claude Desktop, Cursor and Codex (a reference to `WEBCORTEX_API_KEY`, never the
+  key; merges, backs up, refuses to clobber without `--force`, writes off a terminal only with
+  `--yes`), and JSON-RPC from the command line, in-process or `--url`.
+- **The agent CLI**: `app.cli()` and `webcortex cli [target] ...`: every tool a command, flags
+  from its schema, `--input '{...}' | @file | -`, one JSON line off a terminal, stable exit codes
+  0–10 and 130, `--yes` for destructive tools, `--dry-run`, `describe`, `schema`, `manifest`,
+  `agents-md --write`, and `--url` with the same output and exit codes. The conventions are shared
+  with Jongo's generated CLIs. [docs/agent-cli.md](docs/agent-cli.md).
+- **`webcortex.testing.MCPTestClient`**, in-process MCP for tests, on `_core.LocalApp`.
+- **`webcortex new -t mcp`** and **`-t cli`** starters.
+- **`webcortex check`** reports `agent_surface` problems (undescribed or undeclared-destructive
+  tools, destructive tools callable with no credential, schemas that are not objects or whose
+  `$ref` does not resolve, CLI flag collisions, an MCP endpoint no key can reach); **`doctor`**
+  adds `mcp.surface` and `cli.surface`, and with `--online` asks the running app which revisions
+  it speaks; the **context pack** gains an "Agent surfaces" section.
+- **Boot refusals**: a resource or prompt over an approval-gated route, a bad or overlapping
+  resource URI, the reserved `webcortex://` scheme, a prompt argument that is not `str`, a mount
+  that collides with a route.
+- Error codes **WC109** (client config not written), **WC110** (CLI usage), **WC220**, **WC221**,
+  **WC321**, **WC322** (confirmation required), **WC507** (actuators run only in the served app).
+- The `interop` extra (`mcp>=2.0`), test-only: `tests/test_mcp_interop.py` drives the server
+  with the official Python SDK over stdio and Streamable HTTP in both eras.
+
+### Changed
+
+1. The newest MCP revision is 2026-07-28; an `initialize` asking for an unknown revision is
+   answered with 2025-11-25 (was 2025-06-18).
+2. `destructiveHint` follows one rule (declared; read-only no; actuator or DELETE yes; an agent,
+   behaviour or flow by what it can reach) and is omitted when undeclared, so clients assume
+   `true`. Through 2.10 it was `true` only for actuators, so every DELETE route said `false`.
+3. Tool descriptors gain `title`, `outputSchema` (wrapped like `structuredContent` before
+   2026-07-28) and `_meta` (`webcortex/approval`, `actuator`, `op`, `destructive`, `examples`);
+   `requiresApproval` and `actuator` inside `annotations` are deprecated.
+4. A tool result that does not match its declared output schema is a WC321 error over MCP and
+   the CLI; `app.mcp(output_schemas=False)` restores the old behaviour.
+5. `tools/list` is paginated above `page_size` (default 200).
+6. `/mcp` accepts `webcortex:mcp` as well as `webcortex:admin`.
+7. `GET` and `DELETE` on `/mcp` answer 405 with `Allow: POST` (GET was a 200 info document).
+8. Agent, behaviour and flow tools called over MCP get `agent_timeout`; every MCP tool call now
+   has a time limit (`request_timeout` for the rest).
+9. A legacy JSON-RPC batch costs one rate-limit token per `tools/call` in it.
+10. `webcortex mcp-config` prints a reference to `WEBCORTEX_API_KEY`, not the key
+    (`--show-secrets` prints the old output).
+11. A failing MCP tool's `structuredContent.error` carries the route's own `message` (no longer
+    the whole response body) and gains `status`, and `retry_after` / `trace_id` when they apply.
+12. MCP tool calls are recorded in the audit trail (`tool_called` / `tool_refused`, with the
+    `surface` they came through).
+13. `webcortex check` exits 1 when an agent-surface problem is an error (a destructive tool
+    callable with no credential while auth is on, an input schema that is not an object, an
+    unresolved `$ref`).
+14. CRUD tools from `app.resource(..., tools=True)` declare `destructive` (create no; update and
+    delete yes).
+
+### Known limits
+
+- No OAuth resource-server mode: clients authenticate with an API key or a bearer JWT.
+- No progress from plain Python tools; only agents, behaviours and flows report it.
+- Cancellation stops a run at its next model or tool call; a synchronous Python handler already
+  running finishes, and its result is discarded.
+- A legacy (handshake-era) client's `notifications/cancelled` over HTTP is honoured only from an
+  authenticated caller; an anonymous one is stopped by closing the connection.
+- No dynamic resource lists (no runtime data in names or titles).
+- In-process surfaces (stdio, the CLI without `--url`, the test client) cannot run actuators or
+  grant approvals, and rate limits and sessions last one process; `--timeout` applies to `--url`
+  only (in-process calls keep the app's own limits).
+- Claude Desktop does not expand `${VAR}` in its config: add the key to the entry's `env`
+  yourself, or use `--scopes`.
+- An app with no authentication answers a request that carries an API key with 401 (WC603), as
+  every route does; the official SDK reports that as a generic HTTP error.
+- Typed parameters are still converted, not validated (`strict_params` deferred).
+- The Windows code paths (stdio OS handles, closed pipes) are covered by a new CI job and were
+  not run locally.
+
+### Tests
+
+New: `test_agent_surfaces_api.py`, `test_mcp_protocol.py`, `test_mcp_reach.py`,
+`test_mcp_testclient.py`, `test_mcp_stdio.py`, `test_mcp_progress.py`, `test_mcp_cli.py`,
+`test_agent_cli.py`, `test_agent_surfaces_check.py`, `test_mcp_interop.py`; Rust unit tests in
+`surface.rs`, `mcp/era.rs`, `mcp/page.rs`, `mcp/stdio.rs` and `manifest.rs`, and an MCP property
+in `proptest_fuzz.rs`. Python: 1,391 passed on 3.13 (1,191 at 2.10.0), and the 196 agent-surface tests on 3.14t.
+Rust: 388 in webcortex-core (327 unit, 61 integration and doc) and 13 in webcortex-py. clippy
+`-D warnings`, `cargo audit` and `mkdocs build --strict` are clean. The 2.10.0 bridge files are
+untouched, and its differential tests pass.
+
 ## [2.10.0] — 2026-11-22
 
 The per-request bridge between the Rust runtime and Python handlers is native. In 2.9.1 a

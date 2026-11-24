@@ -166,6 +166,12 @@ Every parameter must be annotated `str`. Return a `str` (one user message) or a 
 
 The app's own agent CLI, for a console script: `raise SystemExit(app.cli())`.
 
+### `webcortex.testing.MCPTestClient(app, *, scopes=None, key=None, token=None, protocol="2026-07-28", mode="live", cassette=None, actuators=False)`
+
+In-process MCP for tests: `list_tools()`, `call(name, **args) -> ToolResult` (`is_error`, `data`,
+`error_code`, `progress`), `read(uri)`, `list_resources()`, `list_resource_templates()`,
+`list_prompts()`, `get_prompt(name, **args)`, `rpc(method, params)`. See [MCP server](mcp.md#testing).
+
 ## Security
 
 ### `app.api_key(env_var, *, id, scopes=())`
@@ -327,6 +333,7 @@ def triage(ctx, input): ...
 | `ctx.run` | `(name, **kwargs) -> Any` |
 | `ctx.log` | `(message) -> None` |
 | `ctx.halt` | `(reason) -> NoReturn` |
+| `ctx.progress` | `(done, total=None, message="") -> None` — progress for an MCP caller that asked (2.11); a no-op otherwise; `done` must increase |
 | `ctx.tools` | `list[str]` |
 | `ctx.contexts` | `list[str]` |
 | `ctx.user` | `dict` — `{id, root_id, authenticated, scopes}` |

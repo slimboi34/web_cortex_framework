@@ -593,6 +593,39 @@ ends.
 tested differentially and by property instead), Linux and Windows (the 1,000-deep encode on a
 pool thread is the case most likely to differ there), and mutation testing of the Rust code.
 
+## Review — 2.11.0 (agent surfaces)
+
+2.11 adds three doors to the same tools: MCP over stdio, a per-app agent CLI and an in-process
+MCP test client, beside MCP over HTTP. Each new door is held to the controls the old ones were,
+through one choke point, `crates/webcortex-core/src/surface.rs`.
+
+| Control | How it holds | Tests |
+|---|---|---|
+| One path from a tool name to a handler | MCP over HTTP and stdio, the CLI (in-process and `--url`) and `MCPTestClient` all call `surface::call` / `surface::preflight`; mcp.rs no longer calls `gated_tool_behind` itself | `surface.rs` unit tests |
+| The approval gate, first | A gated tool, or a flow that runs one, is WC309 whoever asks, before scopes; resources and prompts over gated routes are refused at boot and again on read; `--yes` approves nothing; an agent still suspends (`awaiting_approval`), and an in-process run says it cannot be resumed there | `test_mcp_testclient.py`, `test_agent_cli.py` (exit 9 with and without `--yes`, handler count 0), `test_agent_surfaces_api.py` |
+| `webcortex:mcp` reaches `/mcp` and nothing else | `control_refusal` admits it only for `/mcp` and `app.mcp(mount=...)`; built-ins still need admin | `test_mcp_reach.py` (the scope matrix, six other control endpoints refused) |
+| Lists show only what the caller may use | tools, resources, templates and prompts filtered by scopes; a resource or prompt the caller may not read is "not found" | `test_mcp_reach.py`, `test_mcp_protocol.py` |
+| No actuators without an e-stop | in-process apps are built permanently halted (`App::into_in_process`): actuators are not listed and refuse with WC507, nested calls with WC502; a release does nothing | `surface.rs::in_process_apps_refuse_and_hide_actuators`, `test_mcp_testclient.py` |
+| Destructive is never claimed falsely | `destructiveHint` follows `Manifest::destructive_of` and is omitted when undeclared (through 2.10 every DELETE route said `false`); the CLI asks for `--yes` unless a tool is known safe | `manifest.rs::destructive_follows_the_rules_in_order`, `test_agent_cli.py` |
+| Results match their declared schema | checked off the async worker before sending; a mismatch is WC321 and the value is not sent | `surface.rs::output_that_breaks_its_schema_is_not_sent`, `test_mcp_testclient.py`, the SDK's own validation in `test_mcp_interop.py` |
+| stdio carries only JSON-RPC | fd 1 points at stderr before the app is imported; handlers read an empty stdin; logs go to stderr; one message per line, oversized lines refused | `test_mcp_stdio.py` |
+| stdio identity is explicit | an environment key or token goes through the app's authenticator, and a refused one stops the server (WC603), never falling back to anonymous; `--scopes` is a grant by whoever launched it; admin is never implied | `test_mcp_stdio.py` |
+| Rate limits per call | a legacy batch costs one token per `tools/call`; stdio charges each call | `test_mcp_reach.py` |
+| Cancellation is the caller's own | a legacy `notifications/cancelled` over HTTP is honoured only for the same authenticated principal; closing an SSE stream aborts that call | `test_mcp_progress.py` |
+| No secrets in configs or output | `mcp config` / `install` and AGENTS.md reference `WEBCORTEX_API_KEY`; `mcp-config` stopped printing the key (`--show-secrets` for that); the stdio banner names the principal, not the credential | `test_mcp_cli.py`, `test_mcp_stdio.py`, `test_agent_cli.py` |
+| Untrusted data never reaches descriptions | names, titles, descriptions, `instructions` and schemas come from source code; control characters are stripped; no dynamic resource lists; progress carries step numbers and tool names only | `test_mcp_progress.py` |
+| Header and era confusion | 2026-07-28 requests must mirror method and name in headers (WC221); unknown revisions are WC220; every malformed message gets a coded JSON-RPC error | `test_mcp_protocol.py`, `proptest_fuzz.rs::mcp_any_message_gets_a_coded_answer` |
+
+**Trust statement for in-process surfaces.** The stdio server and the agent CLI without `--url`
+run with the operating-system user's authority: they hold the app's secrets and database already,
+and whoever can run them can import the module and call the function. Scopes, `--yes` and the
+approval gate are guard rails there, not a boundary. The boundary is the served app; `--url`
+mode and MCP over HTTP are held to it.
+
+**Not changed, on purpose:** no OAuth resource-server mode yet (clients send an API key or a
+bearer JWT); no sampling or elicitation (a second model path, and a way to move the human check
+to the client).
+
 ## Reporting
 
 Report a vulnerability privately through

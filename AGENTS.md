@@ -353,8 +353,9 @@ Already sensible without calling this. Call it to tune, not to enable.
   caller's scopes. `tests/test_pentest.py` proves this; do not regress it.
 - `expose_scopes` defaults to `scopes`, so an agent, behaviour or flow with
   neither is a public route.
-- The control plane, `/mcp` included, needs `webcortex:admin` once auth is
-  configured: a key handed to an MCP client is a full admin credential.
+- The control plane needs `webcortex:admin` once auth is configured, except
+  `/mcp`, which `webcortex:mcp` also reaches (and nothing else). Give an MCP
+  client a `webcortex:mcp` key, not an admin key (§9a).
 
 ---
 
@@ -885,7 +886,40 @@ Control plane (admin scope once auth is configured): `/health`,
 `/openapi.json`, `/tools`, `/routes`, `/agents`, `/behaviours`, `/flows`,
 `/contexts`, `/models`, `/usage`, `/audit`, `/approvals`,
 `POST /approvals/{id}`, `/security`, `/status`, `/errors`, `/devices`,
-`/traces`, `/traces/{id}`, `/halt`, `POST /halt|release`, `POST /mcp`. Only `/health` is open.
+`/traces`, `/traces/{id}`, `/halt`, `POST /halt|release`, `POST /mcp`. Only `/health` is open,
+and `POST /mcp` (plus `app.mcp(mount=...)`) also admits `webcortex:mcp`, which reaches nothing
+else (2.11). `GET`/`DELETE /mcp` are 405.
+
+### 9a. Agent surfaces (2.11): MCP and the agent CLI
+
+| declaration | what it adds |
+| --- | --- |
+| route kwargs `title`, `destructive`, `open_world`, `examples`, `resource` | MCP `title` / annotations, the CLI's `--yes` rule, help examples, a resource URI for a GET route |
+| `@app.tool(name=None, ...)` | exactly `@app.post("/tools/<name>", tool=True, tool_name=name, ...)` |
+| `@app.mcp_resource(uri, ...)` | a GET route at `/resources/<name>[/{param}]` served as an MCP resource (fixed URI or level-1 template) |
+| `@app.mcp_prompt(name=None, ...)` | a POST route at `/prompts/<name>`; `str` parameters only; returns a `str` or `[{"role", "content"}]` |
+| `app.mcp(instructions=, page_size=200, builtins=True, output_schemas=True, mount=None)` | server settings; `output_schemas` holds results to the declared schema (WC321) |
+| `app.cli(argv=None, prog=None)` | the agent CLI (`python/webcortex/agentcli.py`) |
+| `ctx.progress(done, total=None, message="")` | behaviour progress to an MCP caller that asked |
+| `webcortex.testing.MCPTestClient` | in-process MCP for tests (`_core.LocalApp`) |
+
+Rules:
+
+- **`crates/webcortex-core/src/surface.rs` is the one choke point** from "tool name + arguments +
+  principal" to a call, for MCP over HTTP and stdio, the CLI and the test client: the gate
+  (checked first), scopes, the in-process actuator rule, the per-op timeout, output validation,
+  the audit record. Do not add a second path from a tool name to a handler.
+- `Manifest::destructive_of` is the one rule for "may this destroy something". Undeclared is
+  treated as destructive everywhere.
+- In-process surfaces build the app with `App::into_in_process()`: permanently halted.
+- **Nothing but JSON-RPC on the stdio protocol stream.** `mcpserve.claim_stdio()` points fd 1
+  at stderr before the app is imported; never `print` in the serve path.
+- Names, titles, descriptions, `instructions` and schemas come from source code only; no
+  runtime data (rows, model output, device names learnt later) may reach them.
+- Never write a key into a client config, AGENTS.md, a manifest or an error;
+  `webcortex mcp config/install` reference `WEBCORTEX_API_KEY`.
+- The agent CLI's contract (one JSON line off a terminal, exit codes 0-10 and 130, `--yes`,
+  `--dry-run`, `--arg-NAME`) is shared with Jongo; change it only together.
 
 `check()`, `openapi()`, `typescript_client()` and `security_report()` all
 `from . import _core`. They are the first things to fail when the extension is

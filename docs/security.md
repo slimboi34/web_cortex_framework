@@ -117,14 +117,21 @@ app.resource("invoices", fields={...},
 Agents and Behaviours run with **intersected** scopes — never more than the
 caller. See [Agents](agents.md#2-authority-is-delegated-never-granted).
 
-### Admin keys and MCP clients
+### MCP clients: `webcortex:mcp`
 
 The control plane (`/_webcortex/...`) needs `webcortex:admin` once any
-authentication is configured, and that includes the MCP endpoint. A key you
-give an MCP client (Claude Code, Cursor, a coding agent) is therefore a full
-admin credential: with it the client can also decide approvals, halt and
-release actuators, and read the audit log and traces. Give it only to tools you
-would trust with that, and prefer a key of its own so it can be revoked alone.
+authentication is configured, except the MCP endpoint, which **`webcortex:mcp`**
+also reaches (since 2.11). That scope reaches `/mcp` and nothing else: tools,
+resources and prompts are still held to their own scopes, and the built-in
+`webcortex_status` / `webcortex_trace` tools to admin. Give an MCP client a key
+of its own with `webcortex:mcp` and the tools' scopes, never an admin key.
+
+Over stdio, and in the agent CLI without `--url`, the app runs in the caller's
+own process: whoever can run it already holds its secrets and database, so
+scopes, `--yes` and the approval gate are guard rails there, not a boundary.
+That process has no control plane, so it is built permanently halted:
+actuators are refused (WC507) and approvals cannot be granted. The boundary is
+the served app.
 
 ### WebSockets
 

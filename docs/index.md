@@ -187,7 +187,7 @@ $ webcortex eval --replay       # …and replay them in CI: no key, no tokens, r
 ## Status
 
 !!! warning "Young"
-    v2.10.0, on PyPI as `web-cortex-framework`. Working and tested, but young.
+    v2.11.0, on PyPI as `web-cortex-framework`. Working and tested, but young.
     Read [Deployment](deployment.md#is-it-production-ready) for an honest
     assessment of what it is and is not ready for.
 

@@ -81,6 +81,8 @@ nav:
       - Frontend: frontend.md
   - Agents:
       - Tools and MCP: agents-tools.md
+      - MCP server: mcp.md
+      - Agent CLI: agent-cli.md
       - Agents: agents.md
       - Structured output: structured-output.md
       - Behaviours: behaviours.md

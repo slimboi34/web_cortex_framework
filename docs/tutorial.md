@@ -351,6 +351,24 @@ It is empty here because the dashboard replaced the discovery route. `webcortex
 dev` warns about it on every boot, because an unintentionally public route is
 the failure that actually happens.
 
+## 10. Hand it to an agent
+
+The same tools are an MCP server over stdio and a command line an agent can drive:
+
+```console
+$ webcortex mcp install api.py --client claude-code --stdio --yes
+$ webcortex cli api.py list_tickets --limit 5
+{"ok":true,"tool":"list_tickets","result":[...]}
+$ webcortex cli api.py create_tickets_purge --confirm --yes
+{"ok":false,"error":{"code":"WC309","message":"tool \"create_tickets_purge\" requires human approval ..."}}
+$ echo $?
+9
+```
+
+Off a terminal every command prints one JSON line and exits with a stable code; the gated purge
+is refused (exit 9) whatever flags are passed. See [MCP server](mcp.md) and
+[Agent CLI](agent-cli.md).
+
 ## What you built
 
 - A REST API where 7 of 9 routes never touch Python
