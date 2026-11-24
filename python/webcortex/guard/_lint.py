@@ -17,18 +17,25 @@ decides which are problems and which are warnings. The rules:
                       lookups (getaddrinfo, gethostbyname, gethostbyaddr: DNS carries data out) and event-loop
                       connection methods (loop.create_connection, loop.getaddrinfo)
     path_taint        a tool parameter (or a name built from one, comprehensions included) reaching open(),
-                      Path(), "/", .joinpath(), os.path.join, os.open, os.remove..., linecache, shutil.*
+                      io.FileIO, Path(), "/", .joinpath(), os.path.join, os.open, os.remove..., linecache,
+                      shutil.*, directly or through a module-level helper that passes it on (one level)
     sql_string        .execute/.executemany/.executescript with SQL built from an f-string, %, .format(), +,
-                      str.join or SQLAlchemy text() over any of those
+                      str.join or SQLAlchemy text() over any of those (q % x with q a template too), or a
+                      tool parameter passed straight in as the query on a connection not opened read-only
+                      (sqlite_readonly)
     unsafe_eval       eval, exec, compile, pickle/marshal loads, yaml.load without a safe loader,
                       __import__ / import_module with a non-literal, runpy, code.Interactive*, timeit with
                       a non-literal stmt
-    Calls are resolved through imports, assignments (sp = subprocess), getattr(mod, "name"),
-    __import__("mod") and import_module("mod"). A parameter is safe only when its whole annotation
+    Calls are resolved through imports (from mod import * too), assignments (sp = subprocess),
+    getattr(mod, "name") (with "ev" + "al" folded), vars(mod)["name"], mod.__dict__["name"],
+    __import__("mod"), import_module("mod"), functools.partial(...) and
+    operator.methodcaller("name")(mod); a computed getattr/vars() lookup on os, builtins,
+    subprocess and the like is unsafe_eval. A parameter is safe only when its whole annotation
     is a number, bool, date, UUID or Literal (Literal["a"] | str is not).
     secret_env        a secret read with os.environ/os.getenv (a name ending KEY, TOKEN, SECRET, PASSWORD,
                       CREDENTIAL(S)), or a literal that looks like a credential
-    stdout            print() without file=, sys.stdout.write, os.write(1, ...)
+    stdout            print() without file=, sys.stdout.write, os.write(1, ...), in a tool module and in the
+                      same-package modules it imports (one level; not under if __name__ == "__main__")
     description       instruction-like or invisible text in a docstring, description=, title=, confirm=,
                       instructions= or schema text; invisible text a tool, resource or prompt returns, and in
                       title/description/name entries (resource lists). "Invisible" is INVISIBLE_RANGES,
@@ -92,14 +99,17 @@ _INSTRUCTION = [
     (re.compile(r"[A-Za-z0-9+/=_-]{200,}"), "contains a blob of over 200 base64-like characters"),
 ]
 #: The canonical invisible set (shared with the core's strip_invisible and the vectors file):
-#: every Cf character, the variation selectors, the tag block, bidi controls, Hangul fillers and
-#: other blanks. U+200D (zero-width joiner) is judged on its own: see _invisible().
+#: every Unicode Default_Ignorable_Code_Point (DerivedCoreProperties.txt: 00AD, 034F, 061C,
+#: 115F-1160, 17B4-17B5, 180B-180F, 200B-200F, 202A-202E, 2060-206F, 3164, FE00-FE0F, FEFF, FFA0,
+#: FFF0-FFF8, 1BCA0-1BCA3, 1D173-1D17A, E0000-E0FFF), plus every Cf character, the Egyptian
+#: hieroglyph format controls (13430-1345F) and the interlinear annotation marks (FFF9-FFFB).
+#: U+200D (zero-width joiner) is judged on its own: see _invisible().
 INVISIBLE_RANGES = ((0x00AD, 0x00AD), (0x034F, 0x034F), (0x0600, 0x0605), (0x061C, 0x061C), (0x06DD, 0x06DD),
-                    (0x070F, 0x070F), (0x0890, 0x0891), (0x08E2, 0x08E2), (0x115F, 0x1160), (0x180E, 0x180E),
-                    (0x200B, 0x200C), (0x200E, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164),
-                    (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF9, 0xFFFB), (0x110BD, 0x110BD),
-                    (0x110CD, 0x110CD), (0x13430, 0x1345F), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A),
-                    (0xE0000, 0xE007F), (0xE0100, 0xE01EF))
+                    (0x070F, 0x070F), (0x0890, 0x0891), (0x08E2, 0x08E2), (0x115F, 0x1160), (0x17B4, 0x17B5),
+                    (0x180B, 0x180F), (0x200B, 0x200C), (0x200E, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F),
+                    (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFFB),
+                    (0x110BD, 0x110BD), (0x110CD, 0x110CD), (0x13430, 0x1345F), (0x1BCA0, 0x1BCA3),
+                    (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF))
 _EMOJI_RANGES = ((0x2300, 0x23FF), (0x2600, 0x27BF), (0x2B00, 0x2BFF), (0x1F000, 0x1FAFF))
 _INVISIBLE = re.compile("[" + "".join(f"\\U{lo:08X}-\\U{hi:08X}" for lo, hi in INVISIBLE_RANGES)
                         + "\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f-\\x9f]")
@@ -130,7 +140,8 @@ _PATH_SINKS = {"open", "io.open", "pathlib.Path", "pathlib.PurePath", "pathlib.P
                "glob.glob", "glob.iglob", "codecs.open", "fileinput.input", "tarfile.open", "zipfile.ZipFile",
                "sqlite3.connect", "shelve.open", "os.path.abspath", "os.path.realpath", "os.path.expanduser",
                "linecache.getline", "linecache.getlines", "linecache.updatecache", "linecache.lazycache",
-               "linecache.checkcache", "runpy.run_path"}
+               "linecache.checkcache", "runpy.run_path", "io.FileIO", "_io.FileIO", "_io.open", "os.fdopen",
+               "builtins.open"}
 #: Path methods that take a name and return a path under the receiver: Path("/srv").joinpath(name).
 _PATH_METHODS = {"joinpath", "with_name", "with_stem"}
 _UNSAFE_CALLS = {"eval", "exec", "compile", "pickle.load", "pickle.loads", "pickle.Unpickler", "cPickle.load",
@@ -163,6 +174,26 @@ _SAFE_PARAM_TYPES = {"int", "float", "bool", "complex", "Literal", "Decimal", "d
 #: Builtins worth following through an assignment (ev = eval; ev(text)).
 _ALIASABLE_BUILTINS = {"eval", "exec", "compile", "open", "print", "__import__", "getattr", "builtins"}
 _FRAMEWORK_PARAMS = {"ctx", "request", "self", "cls"}
+#: Modules whose functions a computed getattr (or vars(os)[...]) shouldn't be picking by data.
+_DANGEROUS_MODULES = {"os", "posix", "nt", "builtins", "subprocess", "sys", "importlib", "pickle", "marshal", "shutil",
+                      "socket", "pty", "ctypes", "runpy", "code"}
+#: Functions partial() may wrap: bound to a shell (or a shell=True keyword), they run one.
+_PARTIALS = {"functools.partial", "functools.partialmethod"}
+
+
+_KNOWN = (_SHELL_ALWAYS | _SHELL_KW | _EXEC_CALLS | _NET_FUNCTIONS | _PATH_SINKS | _UNSAFE_CALLS | _TIMEIT
+          | {"sys.stdout.write", "os.write"})
+
+
+def _fold(node) -> str | None:
+    """A string literal, or a + chain of string literals folded into one ("ev" + "al")."""
+    if _string(node) is not None:
+        return _string(node)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        leaves = _flatten_add(node)
+        if len(leaves) <= 64 and all(_string(leaf) is not None for leaf in leaves):
+            return "".join(_string(leaf) for leaf in leaves)
+    return None
 
 
 def lint(paths, config: dict | None = None) -> list[dict]:
@@ -172,6 +203,7 @@ def lint(paths, config: dict | None = None) -> list[dict]:
     codes = {str(k): str(v) for k, v in (config.get("codes") or {}).items()}
     findings: list[dict] = []
     seen_files = []
+    with_surfaces = []
     for path in paths:
         path = os.fspath(path)
         if path in seen_files:
@@ -186,10 +218,15 @@ def lint(paths, config: dict | None = None) -> list[dict]:
         except (RecursionError, MemoryError):
             _unparsed(path, wanted, findings)
             continue
+        module = _Module(path, source, tree, config, wanted, findings)
         try:
-            _Module(path, source, tree, config, wanted, findings).run()
+            module.run()
         except (RecursionError, MemoryError):  # a backstop: the walk itself is iterative
             _unparsed(path, wanted, findings)
+        if module.surfaces:
+            with_surfaces.append((path, tree))
+    if "stdout" in wanted:
+        _imported_stdout(with_surfaces, {os.path.realpath(p) for p in seen_files}, config, findings)
     for item in config.get("texts") or []:
         if "description" in wanted and isinstance(item, dict) and isinstance(item.get("text"), str):
             for message in check_text(item["text"]):
@@ -211,6 +248,97 @@ def lint(paths, config: dict | None = None) -> list[dict]:
         out.append(finding)
     out.sort(key=lambda f: (str(f.get("file") or ""), f.get("line") or 0, f["rule"]))
     return out
+
+
+def _module_file(dotted_path: str) -> str | None:
+    for candidate in (dotted_path + ".py", os.path.join(dotted_path, "__init__.py")):
+        if os.path.isfile(candidate):
+            return os.path.realpath(candidate)
+    return None
+
+
+def _imported_files(path: str, tree) -> list:
+    """The modules of the same package that ``path`` imports (``from .x import y``,
+    ``from pkg.x import y``, ``import pkg.x``; a sibling module when the directory isn't a
+    package): one level, files only, never outside the package."""
+    directory = os.path.dirname(os.path.realpath(path))
+    top, package = directory, None
+    if os.path.isfile(os.path.join(directory, "__init__.py")):
+        for _ in range(32):
+            parent = os.path.dirname(top)
+            if parent == top or not os.path.isfile(os.path.join(parent, "__init__.py")):
+                break
+            top = parent
+        package = os.path.basename(top)
+    base = os.path.dirname(top) if package else top
+
+    def locate(dotted: str, level: int) -> list:
+        if level:
+            start = directory
+            for _ in range(level - 1):
+                start = os.path.dirname(start)
+            if not (start == top or start.startswith(top + os.sep)):
+                return []
+            prefix = os.path.join(start, *dotted.split(".")) if dotted else start
+        elif package and dotted.split(".")[0] == package:
+            prefix = os.path.join(base, *dotted.split("."))
+        elif not package and dotted:
+            prefix = os.path.join(directory, *dotted.split("."))
+        else:
+            return []
+        found = _module_file(prefix) if dotted or level else None
+        return [found] if found else []
+
+    out = []
+    for node in ast.walk(tree):
+        candidates = []
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                candidates += locate(alias.name, 0)
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            candidates += locate(module, node.level)
+            for alias in node.names:  # from . import helpers / from pkg import helpers: a submodule
+                if alias.name != "*":
+                    candidates += locate(f"{module}.{alias.name}" if module else alias.name, node.level)
+        for found in candidates:
+            inside = found.startswith((top if package else directory) + os.sep)
+            if inside and found != os.path.realpath(path) and found not in out:
+                out.append(found)
+    return out[:200]
+
+
+def _imported_stdout(with_surfaces, linted: set, config: dict, findings: list) -> None:
+    """The stdout rule in the same-package modules a tool module imports: a print() there runs
+    inside a tool call all the same (code under ``if __name__ == "__main__":`` doesn't)."""
+    done = set(linted)
+    for path, tree in with_surfaces:
+        for imported in _imported_files(path, tree):
+            if imported in done:
+                continue
+            done.add(imported)
+            try:
+                with open(imported, encoding="utf-8") as fh:
+                    source = fh.read()
+                sub_tree = ast.parse(source, filename=imported)
+            except (OSError, SyntaxError, ValueError, UnicodeDecodeError, RecursionError, MemoryError):
+                continue
+            main_lines = set()
+            for node in sub_tree.body:
+                test = node.test if isinstance(node, ast.If) else None
+                if isinstance(test, ast.Compare) and isinstance(test.left, ast.Name) and test.left.id == "__name__" \
+                        and any(_string(c) == "__main__" for c in test.comparators):
+                    main_lines.update(range(node.lineno, (node.end_lineno or node.lineno) + 1))
+            found: list = []
+            try:
+                _Module(imported, source, sub_tree, {**config, "texts": []}, {"stdout"}, found).run()
+            except (RecursionError, MemoryError):
+                continue
+            for finding in found:
+                if finding.get("line") in main_lines:
+                    continue
+                finding["message"] += f" (this module is imported by the tool module {os.path.basename(path)})"
+                findings.append(finding)
 
 
 def _unparsed(path: str, wanted: set, findings: list) -> None:
@@ -523,6 +651,8 @@ class _Module:
         self.surfaces: list = []   # (kind, FunctionDef, options)
         self.parents: dict = {}
         self._bindings: dict = {}
+        self.star_modules: list = []   # from os import *
+        self._summaries: dict = {}     # helper name -> {param: [(rule, sink)]}
 
     def add(self, rule, node, message):
         if rule in self.wanted:
@@ -539,13 +669,25 @@ class _Module:
                 parts.append(node.attr)
                 node = node.value
                 continue
+            if isinstance(node, ast.Subscript) and _fold(node.slice) is not None:
+                inner = node.value
+                if isinstance(inner, ast.Call) and len(inner.args) == 1 and (
+                        _dotted(inner.func) or "") in ("vars", "builtins.vars"):   # vars(os)["system"]
+                    parts.append(_fold(node.slice))
+                    node = inner.args[0]
+                    continue
+                if isinstance(inner, ast.Attribute) and inner.attr == "__dict__":  # os.__dict__["popen"]
+                    parts.append(_fold(node.slice))
+                    node = inner.value
+                    continue
+                break
             if isinstance(node, ast.Call) and node.args:
                 callee = _dotted(node.func) or ""
                 head, _, rest = callee.partition(".")
                 callee = self.aliases.get(head, head) + ("." + rest if rest else "")
                 literal = _string(node.args[0])
-                if callee in ("getattr", "builtins.getattr") and len(node.args) >= 2 and _string(node.args[1]):
-                    parts.append(_string(node.args[1]))
+                if callee in ("getattr", "builtins.getattr") and len(node.args) >= 2 and _fold(node.args[1]):
+                    parts.append(_fold(node.args[1]))   # "ev" + "al" is "eval"
                     node = node.args[0]
                     continue
                 if callee in ("__import__", "builtins.__import__") and literal:
@@ -555,7 +697,14 @@ class _Module:
             break
         if not isinstance(node, ast.Name):
             return None
-        base = self.aliases.get(node.id, node.id)
+        base = self.aliases.get(node.id)
+        if base is None:
+            base = node.id
+            for module in self.star_modules:  # from subprocess import *: Popen is subprocess.Popen
+                candidate = f"{module}.{node.id}"
+                if candidate in _KNOWN and not self._shadowed(node.id, node):
+                    base = candidate
+                    break
         return ".".join([base, *reversed(parts)])
 
     def run(self):
@@ -593,6 +742,9 @@ class _Module:
                         self.aliases.setdefault(head, head)
             elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
                 for alias in node.names:
+                    if alias.name == "*":
+                        self.star_modules.append(node.module)
+                        continue
                     self.aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
         for node in self.tree.body:
             targets, value = [], None
@@ -706,6 +858,36 @@ class _Module:
                 self.add("shell", node, f"the declared program {declared!r} is run with code to run ({declared} -c "
                                         "...): whoever writes that text runs anything; declare the program the text "
                                         "would have started instead")
+        # partial(subprocess.run, shell=True), partial(os.system): the shell is bound in advance
+        if resolved in _PARTIALS and node.args:
+            inner = self.resolve(node.args[0]) or ""
+            bound = {k.arg: k.value for k in node.keywords if k.arg}
+            if inner in _SHELL_ALWAYS or (inner in _SHELL_KW and "shell" in bound and not (
+                    isinstance(bound["shell"], ast.Constant) and bound["shell"].value is False)) or (
+                    inner in _EXEC_CALLS and _shell_argv(node.args[1:])):
+                self.add("shell", node, f"{resolved}({inner}, ...) binds a shell: calling it runs one; declare the "
+                                        "program and pass a list of arguments")
+            elif inner in _UNSAFE_CALLS:
+                self.add("unsafe_eval", node, f"{resolved}({inner}, ...) runs or loads code from data")
+        # operator.methodcaller("system", cmd)(os): the method is picked by name
+        if isinstance(node.func, ast.Call) and (self.resolve(node.func.func) or "") == "operator.methodcaller" \
+                and node.func.args and _fold(node.func.args[0]) and node.args:
+            receiver = self.resolve(node.args[0]) or ""
+            self._by_name(node, f"{receiver}.{_fold(node.func.args[0])}")
+        # getattr(os, name) / vars(os)[name] with a computed name: the function is picked by data
+        picked = None
+        if resolved in ("getattr", "builtins.getattr") and len(node.args) >= 2 and _fold(node.args[1]) is None:
+            picked = self.resolve(node.args[0]) or ""
+        elif isinstance(node.func, ast.Subscript) and _fold(node.func.slice) is None:
+            inner = node.func.value
+            if isinstance(inner, ast.Call) and len(inner.args) == 1 and (_dotted(inner.func) or "") in (
+                    "vars", "builtins.vars"):
+                picked = self.resolve(inner.args[0]) or ""
+            elif isinstance(inner, ast.Attribute) and inner.attr == "__dict__":
+                picked = self.resolve(inner.value) or ""
+        if picked and picked.split(".")[0] in _DANGEROUS_MODULES:
+            self.add("unsafe_eval", node, f"a function of {picked} is picked by a computed name (getattr, vars()): "
+                                          "whatever the data names runs; call the function you mean")
         # network
         net = self._net_call(node, resolved)
         if net:
@@ -752,6 +934,16 @@ class _Module:
             self.add("stdout", node, f"{name}() writes to stdout, which carries the MCP protocol over stdio")
         if name == "os.write" and node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == 1:
             self.add("stdout", node, "os.write(1, ...) writes to descriptor 1, the MCP protocol stream over stdio")
+
+    def _by_name(self, node, target: str) -> None:
+        """Rules for a function named by text (methodcaller, a computed lookup), arguments unseen."""
+        if target in _SHELL_ALWAYS or target in _SHELL_KW or target in _EXEC_CALLS:
+            self.add("shell", node, f"{target}() is reached by name: it starts a program or a shell; declare the "
+                                    "program and pass a list of arguments")
+        elif target in _UNSAFE_CALLS:
+            self.add("unsafe_eval", node, f"{target}() is reached by name: it runs or loads code from data")
+        elif self._is_net(target):
+            self.add("net_bypass", node, f"{target}() is reached by name: it uses the network around the guard")
 
     def _environ_subscript(self, node: ast.Subscript):
         target = self.resolve(node.value) or ""
@@ -835,8 +1027,8 @@ class _Module:
             return False
         if isinstance(node, ast.JoinedStr):
             return any(isinstance(v, ast.FormattedValue) for v in node.values)
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
-            return _string(node.left) is not None or isinstance(node.left, ast.JoinedStr)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):  # "..." % x, q % x (q a template)
+            return not (isinstance(node.left, ast.Constant) and isinstance(node.left.value, (int, float)))
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
             return True
         if isinstance(node, ast.Call) and node.args:
@@ -913,9 +1105,53 @@ class _Module:
         return out
 
     def _taint(self, fn):
-        tainted = self._params(fn)
+        for rule, node, message in self._taint_hits(fn, self._params(fn), follow=True):
+            self.add(rule, node, message)
+
+    def _helper_summary(self, name: str) -> dict:
+        """For a module-level helper: parameter -> [(rule, what it reaches)], one level deep."""
+        if name in self._summaries:
+            return self._summaries[name]
+        self._summaries[name] = {}
+        helper = self.functions[name]
+        summary: dict = {}
+        for param in sorted(self._params(helper)):
+            for rule, _node, message, sink in self._taint_hits(helper, {param}, follow=False, labels=True):
+                summary.setdefault(param, []).append((rule, sink))
+        self._summaries[name] = summary
+        return summary
+
+    def _readonly_connection(self, receiver, fn) -> bool:
+        """Whether ``receiver`` (con in con.execute) was opened with sqlite_readonly(): model SQL
+        on a read-only connection is the intended pattern for a query tool."""
+        if not isinstance(receiver, ast.Name):
+            return False
+        for scope in (fn, self.tree):
+            for item in ast.walk(scope):
+                values = []
+                if isinstance(item, ast.Assign) and any(isinstance(t, ast.Name) and t.id == receiver.id
+                                                        for t in item.targets):
+                    values.append(item.value)
+                elif isinstance(item, (ast.With, ast.AsyncWith)):
+                    values += [w.context_expr for w in item.items if isinstance(w.optional_vars, ast.Name)
+                               and w.optional_vars.id == receiver.id]
+                for value in values:
+                    if isinstance(value, ast.Call) and (self.resolve(value.func) or "").endswith("sqlite_readonly"):
+                        return True
+        return False
+
+    def _taint_hits(self, fn, tainted, *, follow: bool, labels: bool = False) -> list:
+        """What the names in ``tainted`` (and names built from them) reach in ``fn``:
+        ``[(rule, node, message)]`` (with ``labels``, a fourth item naming the sink). ``follow``
+        also reports a call to a module-level helper that passes them on to a sink (one level)."""
+        tainted = set(tainted)
+        hits: list = []
+
+        def hit(rule, node, message, sink):
+            hits.append((rule, node, message, sink) if labels else (rule, node, message))
+
         if not tainted:
-            return
+            return hits
         statements = [n for n in ast.walk(fn) if isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.For,
                                                                   ast.AsyncFor, ast.With, ast.AsyncWith, ast.NamedExpr,
                                                                   ast.comprehension))]
@@ -938,25 +1174,35 @@ class _Module:
                             tainted |= {n.id for n in ast.walk(item.optional_vars) if isinstance(n, ast.Name)}
             if len(tainted) == before:
                 break
+        surfaces = {id(f) for _, f, _ in self.surfaces}
         for node in ast.walk(fn):
             if isinstance(node, ast.Call):
                 resolved = self.resolve(node.func) or ""
                 if resolved in _PATH_SINKS or resolved.startswith("shutil.") or (
                         resolved == "Path" and "Path" not in self.functions):
                     args = [*node.args, *(k.value for k in node.keywords)]
-                    hit = sorted(set().union(*(_names_in(a) for a in args)) & tainted) if args else []
-                    if hit:
-                        self.add("path_taint", node, f"the tool argument {hit[0]} reaches {resolved}(): it can name "
-                                                     "any file (.., absolute paths, links); read it through a declared "
-                                                     "file root instead")
+                    found = sorted(set().union(*(_names_in(a) for a in args)) & tainted) if args else []
+                    if found:
+                        hit("path_taint", node, f"the tool argument {found[0]} reaches {resolved}(): it can name "
+                                                "any file (.., absolute paths, links); read it through a declared "
+                                                "file root instead", f"{resolved}()")
                 elif isinstance(node.func, ast.Attribute) and node.func.attr in _PATH_METHODS and not (
                         isinstance(node.func.value, ast.Name) and node.func.value.id in self.helpers.get("files", ())):
                     args = [*node.args, *(k.value for k in node.keywords)]
-                    hit = sorted(set().union(*(_names_in(a) for a in args)) & tainted) if args else []
-                    if hit:
-                        self.add("path_taint", node, f"the tool argument {hit[0]} reaches .{node.func.attr}(): it can "
-                                                     "name any file (.., absolute paths, links); read it through a "
-                                                     "declared file root instead")
+                    found = sorted(set().union(*(_names_in(a) for a in args)) & tainted) if args else []
+                    if found:
+                        hit("path_taint", node, f"the tool argument {found[0]} reaches .{node.func.attr}(): it can "
+                                                "name any file (.., absolute paths, links); read it through a "
+                                                "declared file root instead", f".{node.func.attr}()")
+                if isinstance(node.func, ast.Attribute) and node.func.attr in _SQL_METHODS and node.args and \
+                        _names_in(node.args[0]) & tainted and \
+                        not self._built_string(node.args[0], self._enclosing_assignments(node)) and \
+                        not self._readonly_connection(node.func.value, fn):
+                    name = sorted(_names_in(node.args[0]) & tainted)[0]
+                    hit("sql_string", node, f"the tool argument {name} is run as SQL by .{node.func.attr}(): the "
+                                            "model writes the query, on a connection that can write; use "
+                                            "placeholders for values, or a read-only connection (sqlite_readonly) "
+                                            "for model-written queries", f".{node.func.attr}()")
                 if isinstance(node.func, ast.Attribute) and node.func.attr == "run" and \
                         isinstance(node.func.value, ast.Name) and node.func.value.id in self.helpers.get("program", ()):
                     for arg in node.args:
@@ -964,17 +1210,36 @@ class _Module:
                             break
                         names = _names_in(arg) & tainted
                         if names and not _option_with_value(arg):
-                            self.add("program_args", node, f"the tool argument {sorted(names)[0]} is passed to "
-                                                           f"{node.func.value.id}.run() before any \"--\": a value "
-                                                           "starting with - is read as an option (sort -o<file> "
-                                                           "writes a file); put \"--\" before the arguments a model "
-                                                           "chooses, or check them")
+                            hit("program_args", node, f"the tool argument {sorted(names)[0]} is passed to "
+                                                      f"{node.func.value.id}.run() before any \"--\": a value "
+                                                      "starting with - is read as an option (sort -o<file> "
+                                                      "writes a file); put \"--\" before the arguments a model "
+                                                      "chooses, or check them", f"{node.func.value.id}.run()")
+                            break
+                if follow and isinstance(node.func, ast.Name) and node.func.id in self.functions and \
+                        node.func.id != fn.name and node.func.id not in self._scope_bindings(fn):
+                    helper = self.functions[node.func.id]
+                    if id(helper) in surfaces or helper not in self.tree.body:
+                        continue
+                    summary = self._helper_summary(node.func.id)
+                    if not summary:
+                        continue
+                    arguments = helper.args
+                    positional = [a.arg for a in [*arguments.posonlyargs, *arguments.args]]
+                    passed = list(zip(positional, node.args)) + [(k.arg, k.value) for k in node.keywords if k.arg]
+                    for param, value in passed:
+                        names = _names_in(value) & tainted
+                        if names and param in summary:
+                            rule, sink = summary[param][0]
+                            hit(rule, node, f"the tool argument {sorted(names)[0]} reaches {node.func.id}(), which "
+                                            f"passes it to {sink}: the same as calling it here", sink)
                             break
             elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
                 if _names_in(node.right) & tainted and not isinstance(node.left, ast.Constant):
-                    hit = sorted(_names_in(node.right) & tainted)[0]
-                    self.add("path_taint", node, f"the tool argument {hit} is joined to a path with '/': it can name "
-                                                 "any file (.., absolute paths, links); use a declared file root")
+                    found = sorted(_names_in(node.right) & tainted)[0]
+                    hit("path_taint", node, f"the tool argument {found} is joined to a path with '/': it can name "
+                                            "any file (.., absolute paths, links); use a declared file root", "'/'")
+        return hits
 
     def _tool_rules(self, fn, options, net_functions):
         read_only = isinstance(options.get("read_only"), ast.Constant) and options["read_only"].value is True

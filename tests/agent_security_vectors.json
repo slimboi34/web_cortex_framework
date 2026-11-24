@@ -1,7 +1,7 @@
 {
  "vectors_version": 1,
- "core_sha256": "da2d676e4db420a2d6e051d387c6f551e16944190bde910884389d16a74e5096",
- "lint_sha256": "4b3269f771e64fb6e225e20b1fd212eddfdc7beddd2693e2163ef3e52fb344f0",
+ "core_sha256": "8b76274edeb29a81cb46f91a45485464beb8aa4d0c378fa88b452fd2741311d1",
+ "lint_sha256": "7e690d6a765db781e11ece41fb71bc74c8424fffb328664107752066cf5af0b1",
  "install_sha256": "11ed8f5eb8a7247c08d5787bbd28a6c34bb0d71b982900d5b01e64dfc8bec8d1",
  "about": "Shared conformance vectors for the guard core (PLAN-shared 8.1). Identical bytes in Jongo and WebCortex. Every refusal names the stable (kind, reason) the core raises; each framework maps them to its own codes.",
  "url": {
@@ -619,6 +619,26 @@
    "redirects": 1,
    "to": "http://169.254.169.254/latest/meta-data/",
    "expect": "redirect_refused"
+  },
+  {
+   "redirects": 1,
+   "to": "other_declared_origin",
+   "expect": "followed_without_credentials",
+   "case": "cross_origin_safelist",
+   "kept": [
+    "Accept",
+    "Accept-Language",
+    "Content-Type",
+    "User-Agent"
+   ],
+   "dropped": [
+    "X-Session",
+    "X-Api-Key",
+    "X-Keep",
+    "Authorization",
+    "Cookie"
+   ],
+   "note": "round 2 G3: a redirect to another origin keeps only the safelisted caller headers, whatever the others are called"
   }
  ],
  "path_refused": [
@@ -830,6 +850,21 @@
    "case": "open_read_grows",
    "reason": "too_large",
    "note": "Root.open('rb') on a file that grows past max_bytes after the open"
+  },
+  {
+   "case": "open_seek_write_capped",
+   "reason": "too_large",
+   "note": "seek far past max_bytes then write one byte"
+  },
+  {
+   "case": "open_truncate_capped",
+   "reason": "too_large",
+   "note": "truncate(100 GB) on a write stream"
+  },
+  {
+   "case": "exists_fifo",
+   "reason": "absent",
+   "note": "exists() is False for a FIFO, as reads refuse it"
   }
  ],
  "argv": {
@@ -947,12 +982,16 @@
   ],
   "runtime": [
    {
-    "case": "argv0_is_the_name",
-    "note": "a declared program runs from its pinned path with its declared name as argv[0] (xzcat -> xz runs as xzcat)"
+    "case": "argv0_is_the_found_path",
+    "note": "argv[0] is the path shutil.which (or path=) found, not the real path: the basename stays the declared name"
    },
    {
     "case": "cwd_string_refused",
     "reason": "argument_invalid"
+   },
+   {
+    "case": "group_killed_after_exit",
+    "note": "a background child left in the group dies when the program exits"
    }
   ]
  },
@@ -1245,6 +1284,87 @@
     "p4ssw0rd"
    ],
    "json_valid": true
+  },
+  {
+   "secrets": {
+    "SVC_KEY": "Zx9/kQ+v8wT2mN4pL6rB"
+   },
+   "text": "k=Z\u180bx\u180b9\u180b/\u180bk\u180bQ\u180b+\u180bv\u180b8\u180bw\u180bT\u180b2\u180bm\u180bN\u180b4\u180bp\u180bL\u180b6\u180br\u180bB",
+   "absent": [
+    "Zx9/kQ+v8wT2mN4pL6rB",
+    "Zx9"
+   ],
+   "present": [
+    "[secret:SVC_KEY]"
+   ]
+  },
+  {
+   "secrets": {
+    "SVC_KEY": "Zx9/kQ+v8wT2mN4pL6rB"
+   },
+   "text": "k=Z\udb40\uddf0x\udb40\uddf09\udb40\uddf0/\udb40\uddf0k\udb40\uddf0Q\udb40\uddf0+\udb40\uddf0v\udb40\uddf08\udb40\uddf0w\udb40\uddf0T\udb40\uddf02\udb40\uddf0m\udb40\uddf0N\udb40\uddf04\udb40\uddf0p\udb40\uddf0L\udb40\uddf06\udb40\uddf0r\udb40\uddf0B",
+   "absent": [
+    "Zx9/kQ+v8wT2mN4pL6rB"
+   ],
+   "present": [
+    "[secret:SVC_KEY]"
+   ]
+  },
+  {
+   "secrets": {
+    "SVC_KEY": "Zx9/kQ+v8wT2mN4pL6rB"
+   },
+   "text": "k=Z\u17b4x\u17b49\u17b4/\u17b4k\u17b4Q\u17b4+\u17b4v\u17b48\u17b4w\u17b4T\u17b42\u17b4m\u17b4N\u17b44\u17b4p\u17b4L\u17b46\u17b4r\u17b4B and Z\ufff0x\ufff09\ufff0/\ufff0k\ufff0Q\ufff0+\ufff0v\ufff08\ufff0w\ufff0T\ufff02\ufff0m\ufff0N\ufff04\ufff0p\ufff0L\ufff06\ufff0r\ufff0B",
+   "absent": [
+    "Zx9/kQ+v8wT2mN4pL6rB"
+   ]
+  },
+  {
+   "secrets": {
+    "SVC_KEY": "Zx9/kQ+v8wT2mN4pL6rB"
+   },
+   "text": "-----BEGIN-----\nQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQVp4OS9rUSt2OHdUMm1ONHBM\nNnJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQg==\n-----END-----",
+   "absent": [
+    "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQVp4OS9rUSt2OHdUMm1ONHBM",
+    "NnJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQg=="
+   ],
+   "present": [
+    "-----END-----"
+   ]
+  },
+  {
+   "secrets": {
+    "SVC_KEY": "Zx9/kQ+v8wT2mN4pL6rB"
+   },
+   "text": "-----BEGIN KEY-----\nQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDWng5L2tRK3Y4d1QybU40cEw2\nckJERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERE\nRERERA==\n-----END KEY-----",
+   "absent": [
+    "Q0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDWng5L2tRK3Y4d1QybU40cEw2",
+    "ckJERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERE"
+   ],
+   "present": [
+    "-----END KEY-----"
+   ]
+  },
+  {
+   "secrets": {
+    "SVC_KEY": "Zx9/kQ+v8wT2mN4pL6rB"
+   },
+   "text": "<p>Zx9&#x2F;kQ&#x2B;v8wT2mN4pL6rB</p> <p>Zx9&#47;kQ&#43;v8wT2mN4pL6rB</p> <p>Zx9&sol;kQ&plus;v8wT2mN4pL6rB</p>",
+   "absent": [
+    "v8wT2mN4pL6rB"
+   ],
+   "present": [
+    "<p>[secret:SVC_KEY]</p>"
+   ]
+  },
+  {
+   "secrets": {
+    "SVC_KEY": "Zx9/kQ+v8wT2mN4pL6rB"
+   },
+   "text": "u=Zx9%252FkQ%252Bv8wT2mN4pL6rB",
+   "absent": [
+    "v8wT2mN4pL6rB"
+   ]
   }
  ],
  "invisible": [
@@ -1346,7 +1466,27 @@
   },
   {
    "text": "line\u2028sep \u2800 \u17b4",
-   "expected": "line\u2028sep \u2800 \u17b4"
+   "expected": "line\u2028sep \u2800 "
+  },
+  {
+   "text": "a\udb40\ude59\udb40\ude57\udb40\ude5e\udb40\ude5f\udb40\ude62\udb40\ude55\udb40\ude10\udb40\ude60b",
+   "expected": "ab"
+  },
+  {
+   "text": "a\u180bb\u180cc\u180dd\u180fe",
+   "expected": "abcde"
+  },
+  {
+   "text": "a\ufff0b\ufff8c",
+   "expected": "abc"
+  },
+  {
+   "text": "a\u17b4b\u17b5c",
+   "expected": "abc"
+  },
+  {
+   "text": "a\udb43\udfffb\udb40\udc80c",
+   "expected": "abc"
   }
  ],
  "digest": [
@@ -2071,6 +2211,22 @@
    {
     "unit": "\\u0041",
     "times": 150000
+   },
+   {
+    "unit": "QUFBQUFBQUFBQUFB\n",
+    "times": 60000
+   },
+   {
+    "unit": "&#x72;",
+    "times": 160000
+   },
+   {
+    "unit": "%2572",
+    "times": 200000
+   },
+   {
+    "unit": "QUFB QUFB\r\n",
+    "times": 90000
    }
   ]
  },
@@ -2129,7 +2285,7 @@
   ]
  },
  "invisible_ranges": {
-  "about": "The canonical invisible set (review D1), inclusive code point ranges: every Cf, the variation selectors, the tag block, the bidi controls, the Hangul fillers, U+180E, U+2060-206F, U+FFF9-FFFB, U+1D173-1D17A, U+13430-1345F, U+00AD, U+034F, U+061C. Also stripped: C0/C1 controls except newline and tab. U+200D is kept only alone between two emoji code points (zwj_emoji_ranges); a run of two or more goes.",
+  "about": "The canonical invisible set (review D1, round 2 G2), inclusive code point ranges: every Default_Ignorable_Code_Point of Unicode's DerivedCoreProperties.txt (00AD, 034F, 061C, 115F-1160, 17B4-17B5, 180B-180F, 200B-200F, 202A-202E, 2060-206F, 3164, FE00-FE0F, FEFF, FFA0, FFF0-FFF8, 1BCA0-1BCA3, 1D173-1D17A, E0000-E0FFF), every Cf, 13430-1345F and FFF9-FFFB. Also stripped: C0/C1 controls except newline and tab. U+200D is kept only alone between two emoji code points (zwj_emoji_ranges); a run of two or more goes. Kept: U+2028/2029, U+2800.",
   "ranges": [
    [
     173,
@@ -2168,8 +2324,12 @@
     4448
    ],
    [
-    6158,
-    6158
+    6068,
+    6069
+   ],
+   [
+    6155,
+    6159
    ],
    [
     8203,
@@ -2204,7 +2364,7 @@
     65440
    ],
    [
-    65529,
+    65520,
     65531
    ],
    [
@@ -2229,11 +2389,7 @@
    ],
    [
     917504,
-    917631
-   ],
-   [
-    917760,
-    917999
+    921599
    ]
   ],
   "controls": [
@@ -2270,7 +2426,7 @@
   ]
  },
  "path_vars": {
-  "about": "Upstream path variables: each is one percent-encoded segment; a dot segment ('.', '..', raw or percent-encoded, alone or between slashes or backslashes, with a ;param, or NFKC-equal) is refused with ('policy', 'path_invalid').",
+  "about": "Upstream path variables: each is one percent-encoded segment; a dot segment ('.', '..', raw or percent-encoded, alone or between slashes or backslashes, with a ;param, or NFKC-equal) is refused with ('policy', 'path_invalid'). Round 2: a segment of nothing but dots and blanks after decoding (also %uXXXX) and stripping invisible characters is a dot segment (\"..\", \"...\", \".. \", \". .\").",
   "refused": [
    ".",
    "..",
@@ -2286,7 +2442,18 @@
    "x/.",
    "",
    "a\nb",
-   "a\u007fb"
+   "a\u007fb",
+   ".. ",
+   "...",
+   "..%20",
+   "..\u00ad",
+   ". .",
+   "..%09",
+   "%u002e%u002e",
+   ".\u200b.",
+   "%2e%2e%20",
+   "%2525252e%2525252e",
+   "..%00"
   ],
   "encoded": [
    [
@@ -2316,10 +2483,6 @@
    [
     "a..b",
     "a..b"
-   ],
-   [
-    "...",
-    "..."
    ],
    [
     "%41",

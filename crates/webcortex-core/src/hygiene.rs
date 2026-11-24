@@ -142,13 +142,62 @@ fn lower_percent_hex(s: &str) -> String {
     out
 }
 
+/// HTML5 named character references for ASCII characters (`/` is `&sol;`), as the shared core's
+/// `_named_entities` takes them from Python's `html.entities.html5` (names ending in `;`).
+const NAMED_REFS: &[(char, &[&str])] = &[
+    ('\t', &["Tab;"]),
+    ('\n', &["NewLine;"]),
+    ('!', &["excl;"]),
+    ('"', &["QUOT;", "quot;"]),
+    ('#', &["num;"]),
+    ('$', &["dollar;"]),
+    ('%', &["percnt;"]),
+    ('&', &["AMP;", "amp;"]),
+    ('\'', &["apos;"]),
+    ('(', &["lpar;"]),
+    (')', &["rpar;"]),
+    ('*', &["ast;", "midast;"]),
+    ('+', &["plus;"]),
+    (',', &["comma;"]),
+    ('.', &["period;"]),
+    ('/', &["sol;"]),
+    (':', &["colon;"]),
+    (';', &["semi;"]),
+    ('<', &["LT;", "lt;"]),
+    ('=', &["equals;"]),
+    ('>', &["GT;", "gt;"]),
+    ('?', &["quest;"]),
+    ('@', &["commat;"]),
+    ('[', &["lbrack;", "lsqb;"]),
+    ('\\', &["bsol;"]),
+    (']', &["rbrack;", "rsqb;"]),
+    ('^', &["Hat;"]),
+    ('_', &["UnderBar;", "lowbar;"]),
+    ('`', &["DiacriticalGrave;", "grave;"]),
+    ('{', &["lbrace;", "lcub;"]),
+    ('|', &["VerticalLine;", "verbar;", "vert;"]),
+    ('}', &["rbrace;", "rcub;"]),
+];
+
+/// One way a character of a value may be written in a mixed encoding.
+#[derive(Debug, Clone)]
+enum Alt {
+    /// These characters, ignoring case.
+    Lit(String),
+    /// `&#NNN;`, up to eight leading zeros.
+    Dec(u32),
+    /// `&#xHH;`, up to eight leading zeros, either case.
+    Hex(u32),
+}
+
 /// Values this long or shorter are also matched in mixed encodings (`_FLEX_MAX`).
 const FLEX_MAX: usize = 256;
 
 /// For each character of a value, the ways it may be written in a mixed encoding, as the core's
-/// `_flex`: plain, percent-encoded, a JSON `\u` escape (a surrogate pair beyond the BMP), a JSON
-/// short escape, `+` for a space. Matched ignoring case.
-fn flex(value: &str) -> Option<Vec<Vec<String>>> {
+/// `_flex`: plain, percent-encoded once or twice (`%25XX`), an HTML character reference (decimal,
+/// hex, or named for ASCII), a JSON `\u` escape (a surrogate pair beyond the BMP), a JSON short
+/// escape, `+` for a space. Matched ignoring case.
+fn flex(value: &str) -> Option<Vec<Vec<Alt>>> {
     if value.chars().count() > FLEX_MAX {
         return None;
     }
@@ -158,7 +207,12 @@ fn flex(value: &str) -> Option<Vec<Vec<String>>> {
             .map(|c| {
                 let mut alts = vec![c.to_string()];
                 let mut buf = [0u8; 4];
-                alts.push(c.encode_utf8(&mut buf).bytes().map(|b| format!("%{b:02x}")).collect());
+                let utf8 = c.encode_utf8(&mut buf).bytes().collect::<Vec<u8>>();
+                alts.push(utf8.iter().map(|b| format!("%{b:02x}")).collect());
+                alts.push(utf8.iter().map(|b| format!("%25{b:02x}")).collect());
+                if let Some((_, names)) = NAMED_REFS.iter().find(|(n, _)| *n == c) {
+                    alts.extend(names.iter().map(|n| format!("&{n}")));
+                }
                 let mut units = [0u16; 2];
                 alts.push(c.encode_utf16(&mut units).iter().map(|u| format!("\\u{u:04x}")).collect());
                 let short = match c {
@@ -176,10 +230,44 @@ fn flex(value: &str) -> Option<Vec<Vec<String>>> {
                 if c == ' ' {
                     alts.push("+".into());
                 }
+                let mut alts: Vec<Alt> = alts.into_iter().map(Alt::Lit).collect();
+                alts.push(Alt::Dec(c as u32));
+                alts.push(Alt::Hex(c as u32));
                 alts
             })
             .collect(),
     )
+}
+
+/// `alt` at byte `pos` of `text`: the byte offset after it.
+fn match_alt(text: &str, pos: usize, alt: &Alt) -> Option<usize> {
+    let reference = |prefix: &str, digits: String| -> Option<usize> {
+        let b = text.as_bytes();
+        let mut i = pos;
+        for p in prefix.bytes() {
+            if b.get(i).map(|c| c.to_ascii_lowercase()) != Some(p) {
+                return None;
+            }
+            i += 1;
+        }
+        let mut zeros = 0;
+        while zeros < 8 && b.get(i) == Some(&b'0') {
+            i += 1;
+            zeros += 1;
+        }
+        for d in digits.bytes() {
+            if b.get(i).map(|c| c.to_ascii_lowercase()) != Some(d) {
+                return None;
+            }
+            i += 1;
+        }
+        (b.get(i) == Some(&b';')).then_some(i + 1)
+    };
+    match alt {
+        Alt::Lit(s) => match_ci(text, pos, s),
+        Alt::Dec(code) => reference("&#", code.to_string()),
+        Alt::Hex(code) => reference("&#x", format!("{code:x}")),
+    }
 }
 
 /// One registered value: its literal forms, base64 fragments and mixed-encoding pattern.
@@ -189,7 +277,7 @@ struct Entry {
     name: String,
     literals: Vec<String>,
     fragments: Vec<String>,
-    flex: Option<Vec<Vec<String>>>,
+    flex: Option<Vec<Vec<Alt>>>,
 }
 
 impl Entry {
@@ -368,7 +456,8 @@ fn is_b64(c: u8) -> bool {
 /// of values up to [`FLEX_MAX`] characters. Overlapping matches merge into one mask. `None`: none.
 fn registered<'e>(text: &str, entries: impl Iterator<Item = &'e Entry>) -> Option<String> {
     let b = text.as_bytes();
-    let escaped = text.contains(['%', '\\', '+']);
+    let escaped = text.contains(['%', '\\', '+', '&']);
+    let blocks = if text.contains('\n') { b64_blocks(text) } else { Vec::new() };
     let mut spans: Vec<(usize, usize, &'e str)> = Vec::new();
     for e in entries {
         for form in &e.literals {
@@ -399,6 +488,13 @@ fn registered<'e>(text: &str, entries: impl Iterator<Item = &'e Entry>) -> Optio
         if escaped && let Some(flex) = &e.flex {
             flex_spans(text, flex, &e.name, &mut spans);
         }
+        // MIME/PEM base64 wrapped at 64 or 76 columns: joined, then searched (review round 2, G7).
+        for &(start, end) in &blocks {
+            let joined: String = text[start..end].chars().filter(|c| !c.is_whitespace()).collect();
+            if e.fragments.iter().any(|f| joined.contains(f.as_str())) {
+                spans.push((start, end, &e.name));
+            }
+        }
     }
     if spans.is_empty() {
         return None;
@@ -422,10 +518,85 @@ fn registered<'e>(text: &str, entries: impl Iterator<Item = &'e Entry>) -> Optio
     Some(out)
 }
 
+/// Runs of line-wrapped base64 (`_B64_BLOCK`): lines of 8 to 128 base64 characters, each
+/// followed by at most two blanks and a line break, then a last line of 1 to 128.
+fn b64_blocks(text: &str) -> Vec<(usize, usize)> {
+    let b = text.as_bytes();
+    let is_b64 = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=');
+    let run = |from: usize| {
+        let mut e = from;
+        while e < b.len() && is_b64(b[e]) {
+            e += 1;
+        }
+        e
+    };
+    // The end of a wrapped line at `from` (after its line break), when it is one.
+    let wrapped = |from: usize, end: usize| -> Option<usize> {
+        if !(8..=128).contains(&(end - from)) {
+            return None;
+        }
+        let mut i = end;
+        let mut blanks = 0;
+        while blanks < 2 && i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
+            i += 1;
+            blanks += 1;
+        }
+        if i < b.len() && b[i] == b'\r' {
+            i += 1;
+        }
+        (i < b.len() && b[i] == b'\n').then_some(i + 1)
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if !is_b64(b[i]) {
+            i += 1;
+            continue;
+        }
+        let end = run(i);
+        let start = i.max(end.saturating_sub(128));
+        let Some(mut next) = wrapped(start, end) else {
+            i = end.max(i + 1);
+            continue;
+        };
+        let (mut count, mut prev_end) = (1usize, end);
+        loop {
+            let e = run(next);
+            if e == next {
+                // No line follows: the last wrapped line is the final one, if there were two.
+                if count >= 2 {
+                    out.push((start, prev_end));
+                }
+                i = prev_end.max(i + 1);
+                break;
+            }
+            if e - next <= 128
+                && let Some(after) = wrapped(next, e)
+            {
+                count += 1;
+                prev_end = e;
+                next = after;
+                continue;
+            }
+            let stop = e.min(next + 128);
+            out.push((start, stop));
+            i = stop;
+            break;
+        }
+    }
+    out
+}
+
 /// Every non-overlapping match of a value's mixed-encoding pattern, leftmost first.
-fn flex_spans<'e>(text: &str, flex: &[Vec<String>], name: &'e str, spans: &mut Vec<(usize, usize, &'e str)>) {
+fn flex_spans<'e>(text: &str, flex: &[Vec<Alt>], name: &'e str, spans: &mut Vec<(usize, usize, &'e str)>) {
     let Some(first) = flex.first() else { return };
-    let starts: Vec<char> = first.iter().filter_map(|a| a.chars().next()).collect();
+    let starts: Vec<char> = first
+        .iter()
+        .filter_map(|a| match a {
+            Alt::Lit(s) => s.chars().next(),
+            Alt::Dec(_) | Alt::Hex(_) => Some('&'),
+        })
+        .collect();
     let mut i = 0;
     while i < text.len() {
         let c = text[i..].chars().next().expect("a char at a boundary");
@@ -441,13 +612,13 @@ fn flex_spans<'e>(text: &str, flex: &[Vec<String>], name: &'e str, spans: &mut V
 }
 
 /// The furthest end of a match of `flex` at `start`: every way through, as a set of positions.
-fn flex_match(text: &str, start: usize, flex: &[Vec<String>]) -> Option<usize> {
+fn flex_match(text: &str, start: usize, flex: &[Vec<Alt>]) -> Option<usize> {
     let mut positions = vec![start];
     for alts in flex {
         let mut next: Vec<usize> = Vec::new();
         for &p in &positions {
             for alt in alts {
-                if let Some(end) = match_ci(text, p, alt)
+                if let Some(end) = match_alt(text, p, alt)
                     && !next.contains(&end)
                 {
                     next.push(end);
@@ -761,16 +932,16 @@ fn mask_quoted_values(text: &str) -> String {
     out
 }
 
-/// The canonical invisible set (review round 1, decision D1), inclusive code point ranges, the
-/// same as the shared vectors' `invisible_ranges.ranges` (a test holds them equal): every Cf,
-/// the variation selectors, the tag block, the bidi controls, the Hangul fillers, U+180E,
-/// U+2060-206F, U+FFF9-FFFB, U+1D173-1D17A, U+13430-1345F, U+00AD, U+034F, U+061C.
+/// The canonical invisible set (review round 1 D1, round 2 G2), inclusive code point ranges, the
+/// same as the shared vectors' `invisible_ranges.ranges` (a test holds them equal): every
+/// Default_Ignorable_Code_Point of Unicode's DerivedCoreProperties.txt, every Cf, U+13430-1345F
+/// and U+FFF9-FFFB. U+2028/2029 and U+2800 are kept.
 pub const INVISIBLE_RANGES: &[(u32, u32)] = &[
     (0x00AD, 0x00AD), (0x034F, 0x034F), (0x0600, 0x0605), (0x061C, 0x061C), (0x06DD, 0x06DD), (0x070F, 0x070F),
-    (0x0890, 0x0891), (0x08E2, 0x08E2), (0x115F, 0x1160), (0x180E, 0x180E), (0x200B, 0x200C), (0x200E, 0x200F),
-    (0x202A, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0),
-    (0xFFF9, 0xFFFB), (0x110BD, 0x110BD), (0x110CD, 0x110CD), (0x13430, 0x1345F), (0x1BCA0, 0x1BCA3),
-    (0x1D173, 0x1D17A), (0xE0000, 0xE007F), (0xE0100, 0xE01EF),
+    (0x0890, 0x0891), (0x08E2, 0x08E2), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F), (0x200B, 0x200C),
+    (0x200E, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0), (0xFFF0, 0xFFFB), (0x110BD, 0x110BD), (0x110CD, 0x110CD), (0x13430, 0x1345F),
+    (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF),
 ];
 /// C0/C1 controls stripped too (newline and tab are kept): `invisible_ranges.controls`.
 pub const CONTROL_RANGES: &[(u32, u32)] = &[(0x00, 0x08), (0x0B, 0x1F), (0x7F, 0x9F)];
@@ -986,6 +1157,33 @@ mod tests {
         for leak in ["p%c3%a4ssw%c3%b6rt-Value-12345678", "p\\u00e4ssw\\u00f6rt-Value-12345678"] {
             assert!(u.clean(leak).contains("[secret:U]"), "{leak}");
         }
+    }
+
+    #[test]
+    fn wrapped_base64_html_references_and_double_percent_are_masked() {
+        // Review round 2 (G7), beside the shared vectors: a 76-column MIME body whose last line
+        // is a full one, decimal/hex/named references, and %25XX.
+        use base64::Engine as _;
+        let v = "sk-live-Q7f3Kp9Zt2Wm8Xv4";
+        let mut h = Hygiene::default();
+        h.add("T", v);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{}{v}{}", "A".repeat(40), "B".repeat(40)));
+        let wrapped: Vec<&str> = encoded.as_bytes().chunks(76).map(|c| std::str::from_utf8(c).unwrap()).collect();
+        let mime = format!("Content-Transfer-Encoding: base64\n\n{}\n\n-- end", wrapped.join("\n"));
+        let out = h.clean(&mime);
+        assert!(out.contains("[secret:T]") && !wrapped.iter().any(|line| out.contains(line)), "{out}");
+        let html: String = v.chars().map(|c| format!("&#{};", c as u32)).collect();
+        let hex: String = v.chars().map(|c| format!("&#x{:X};", c as u32)).collect();
+        let colon = "sk:live".to_string();
+        let mut c = Hygiene::default();
+        c.add("C", &format!("{colon}-Q7f3Kp9Zt2"));
+        assert!(c.clean("x sk&colon;live-Q7f3Kp9Zt2 y").contains("[secret:C]"), "a named reference");
+        for leak in [html, hex, v.replace('-', "%252D"), v.replacen('-', "&#x2d;", 1)] {
+            let text = format!("value {leak} end");
+            let out = h.clean(&text).into_owned();
+            assert!(out.contains("[secret:T]"), "{leak} -> {out}");
+        }
+        assert_eq!(b64_blocks("QUFBQUFBQUFB\nQkJCQkJCQkJC\n!"), vec![(0, 25)], "the last full line is the final one");
     }
 
     #[test]

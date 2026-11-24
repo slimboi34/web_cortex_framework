@@ -739,6 +739,29 @@ The Rust side follows the same vectors:
   `quote(safe="")` does;
 - the new metadata addresses.
 
+**Review round 2 (2.11): the shared guard, re-synced.** `_core.py` and `_lint.py` and the vectors
+are Jongo's round-2 re-freeze (08e3c70), byte-identical. Changes:
+- **ATTACH:** an ATTACH whose filename is an expression is denied, as is VACUUM INTO, and
+  `_sqlite3.connect` is guarded.
+- **Invisible set:** every Default_Ignorable_Code_Point (G2).
+- **Redirects:** a cross-origin redirect keeps only Accept, Accept-Language, Content-Type and
+  User-Agent.
+- **Dot segments:** nothing but dots and blanks after decoding, NFKC and invisible removal is
+  refused.
+- **Root:** writes past `max_bytes` through `seek()` or `truncate()` are refused, and `exists()`
+  is False for a FIFO.
+- **Program:** argv[0] is the path found, and the process group is killed after a normal exit.
+- **Redaction:** MIME/PEM base64, HTML references and double percent-encoding are masked.
+- **Lints:** more evasions are caught, and J526/WC746 follows same-package imports.
+- **Tripwire:** more bypasses are closed and the rest are documented.
+
+In Rust:
+- `hygiene.rs` uses the G2 set (tested against `invisible_ranges`).
+- The redactor matches the G7 forms: `%25XX`, decimal, hex and named HTML references, and
+  line-wrapped base64. It passes every redaction vector, the round-2 ones included.
+- The proxy's path-value rule is the core's: decoded four times (`%uXXXX` too), NFKC, invisible
+  characters removed, no dot segment. It passes `path_vars`.
+
 **Review round 2 (2.11).** Each item has a repro in `test_review_round2.py`, written against
 WebCortex before any fix.
 

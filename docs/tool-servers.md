@@ -126,14 +126,23 @@ raise no audit event) that, during a tool call and outside the guard's own helpe
 - loading a native library.
 
 Threads the call starts (`threading.Thread`, a `ThreadPoolExecutor`, asyncio's executor) and the
-steps of a generator tool carry the call's scope. A refusal the tool catches and swallows still
-fails the call. Outside a tool call the hook costs one ContextVar read.
+steps of a generator tool carry the call's scope; a thread may start inside a call only through
+`threading.Thread.start`, a fresh import of a module whose functions are wrapped (`posix`,
+`_posixsubprocess`, `_sqlite3`, ...) is refused, and a bytecode cache written in a call must hold
+what its source compiles to. A refusal the tool catches and swallows still fails the call.
+Outside a tool call the hook costs one ContextVar read.
 
-What it does **not** stop: reading (strict mode does not limit reads; `app.files` does), C code
-that acts without an audit event (a C extension, `ctypes` after loading, writes to a descriptor
-opened before the call), functions captured before strict mode started, threads started before
-the call, whatever a permitted child process does, and anything the model is talked into doing
-with the capabilities the server does declare. For isolation, run the server in a container or under
+What it does **not** stop:
+- reading (strict mode does not limit reads; `app.files` does);
+- C code that acts without an audit event (a C extension, `ctypes` after loading, writes to a
+  descriptor opened before the call, a raw `os.write(1, ...)`);
+- functions captured before strict mode started (`os.open` or `posix.open` kept in a variable,
+  then used with `dir_fd`; `posix.mkfifo` likewise);
+- work handed to a thread or pool started before the call;
+- a sqlite connection's own `set_authorizer`, which replaces the ATTACH check;
+- listening on loopback, which is allowed;
+- whatever a permitted child process does;
+- anything the model is talked into doing with the capabilities the server does declare. For isolation, run the server in a container or under
 your platform's sandbox (a dedicated user, `sandbox-exec`, Landlock, a seccomp profile) with only
 the network and files it declares. The Rust proxy client does not pass through Python audit
 hooks; it is vetted by its own resolver.

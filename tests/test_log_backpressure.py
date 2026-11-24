@@ -71,7 +71,7 @@ def pkg(tmp_path_factory):
 
 def test_a_server_whose_output_nobody_reads_keeps_answering(pkg):
     """Thousands of refused requests (a wrong Host, no token, a wrong token) and some accepted
-    ones, at info level, with stdout and stderr pipes this test never reads: an authorised
+    ones (four clients at a time), at info level, with stdout and stderr pipes this test never reads: an authorised
     request still answers promptly, and so does every request along the way."""
     port = free_port()
     proc = serve(pkg, port, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -83,7 +83,7 @@ def test_a_server_whose_output_nobody_reads_keeps_answering(pkg):
         lock = threading.Lock()
 
         def worker(offset: int) -> None:
-            for i in range(offset, 4000, 8):
+            for i in range(offset, 4000, 4):
                 host, token = kinds[i % len(kinds)]
                 try:
                     status, _ = send(port, host, token)
@@ -96,7 +96,9 @@ def test_a_server_whose_output_nobody_reads_keeps_answering(pkg):
                     if (host, token) == kinds[3] and status != 200:
                         failures.append((i, status))
 
-        threads = [threading.Thread(target=worker, args=(k,)) for k in range(8)]
+        # Four at a time: within the tool server's per-peer cap (8) even while closed connections
+        # are still being released (review round 2).
+        threads = [threading.Thread(target=worker, args=(k,)) for k in range(4)]
         for t in threads:
             t.start()
         for t in threads:

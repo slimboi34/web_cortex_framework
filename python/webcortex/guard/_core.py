@@ -28,9 +28,10 @@ What it gives a tool server, so the developer does not write the dangerous parts
 * :func:`strip_invisible`: removes text a human can't see but a model reads.
 * :func:`install_tripwire`: an audit hook (PEP 578) and a few wrapped functions that, during a
   strict tool call, refuse connections, lookups, listeners, programs and file writes the policy
-  doesn't declare (the exact list is in its docstring). It is a TRIPWIRE, NOT A SANDBOX: it
-  doesn't limit reads, and code that uses ctypes, a C extension, a function captured before it
-  was installed or a permitted child process can step around it.
+  doesn't declare (the exact list, and what it does not cover, is in its docstring). It is a
+  TRIPWIRE, NOT A SANDBOX: it doesn't limit reads, and code that uses ctypes, a C extension, a
+  function captured before it was installed (os.open, posix.open, posix.mkfifo), a thread or
+  pool started before the call, or a permitted child process can step around it.
 * :func:`definitions_digest` and :func:`audit_record`: the shared "agent-defs-v1" hash and the
   audit-log record.
 
@@ -135,6 +136,8 @@ _QUOTED_PASSWORD = re.compile(r"(?i)(\"(?:" + _KEYS + r"|(?:proxy-)?authorizatio
 _PERCENT = re.compile(r"%[0-9A-F]{2}")
 _B64_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/-_")
 _B64_URLSAFE = str.maketrans("+/", "-_")
+_B64_BLOCK = re.compile(r"(?:[A-Za-z0-9+/=]{8,128}[ \t]{0,2}\r?\n){1,100000}[A-Za-z0-9+/=]{1,128}")
+_WRAP = re.compile(r"\s+")
 _JSON_SHORT = {"\"": "\\\"", "\\": "\\\\", "/": "\\/", "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
 
 #: The shortest value :meth:`Redactor.add` registers; shorter values would scrub ordinary words.
@@ -165,13 +168,33 @@ def _masked_auth(match) -> str:
     return _masked(match, (match.group(5) + " " if match.group(5) else "") + "[redacted]")
 
 
+_NAMED_ENTITIES: dict = {}
+
+
+def _named_entities() -> dict:
+    """ASCII character -> its HTML5 named references (``/`` -> ``&sol;``, ``+`` -> ``&plus;``)."""
+    if not _NAMED_ENTITIES:
+        import html.entities
+
+        for name, text in html.entities.html5.items():
+            if name.endswith(";") and len(text) == 1 and ord(text) < 128:
+                _NAMED_ENTITIES.setdefault(text, []).append(name)
+    return _NAMED_ENTITIES
+
+
 def _flex(value: str):
     """One pattern for ``value``, ignoring case, with any of its characters written plain,
-    percent-encoded, as a JSON ``\\u`` escape or a JSON short escape, and a space as ``+``."""
+    percent-encoded (once or twice), as a JSON ``\\u`` escape, a JSON short escape or an HTML
+    character reference (decimal, hex, or named for ASCII), and a space as ``+``."""
     parts = []
+    named = _named_entities()
     for char in value:
-        alternatives = [re.escape(char), "".join(f"%{b:02x}" for b in char.encode("utf-8"))]
+        encoded = char.encode("utf-8")
+        alternatives = [re.escape(char), "".join(f"%{b:02x}" for b in encoded),
+                        "".join(f"%25{b:02x}" for b in encoded)]
         code = ord(char)
+        alternatives += [f"&#0{{0,8}}{code};", f"&#x0{{0,8}}{code:x};"]
+        alternatives += [re.escape("&" + name) for name in named.get(char, ())]
         if code < 0x10000:
             alternatives.append(rf"\\u{code:04x}")
         else:
@@ -221,7 +244,8 @@ class Redactor:
     percent-encoded (wholly or in part, any case, ``+`` for a space); JSON-escaped (``\\uXXXX``,
     ``\\/``); hex (either case); and base64 or URL-safe base64 at any alignment
     inside a longer encoded string (a Basic ``user:secret`` header, an encoded JSON blob), where
-    the whole encoded run is replaced. Overlapping matches of different secrets are merged and
+    the whole encoded run is replaced, also when wrapped in lines (MIME, PEM); HTML character
+    references (decimal, hex, named) and double percent-encoding. Overlapping matches of different secrets are merged and
     masked as one, so neither secret's tail shows. Credential patterns are masked whether
     registered or not: ``Authorization: <scheme> <value>``, a bare ``Bearer <value>``,
     ``api_key=``/``token=``/``secret=``/``password=``/``signature=`` parameters, quoted JSON
@@ -270,8 +294,9 @@ class Redactor:
     @staticmethod
     def _registered(text: str, entries) -> str:
         spans = []
-        escaped = "%" in text or "\\" in text or "+" in text
+        escaped = "%" in text or "\\" in text or "+" in text or "&" in text
         size = len(text)
+        blocks = list(_B64_BLOCK.finditer(text)) if "\n" in text else []
         for _value, name, literals, fragments, flex in entries:
             for form in literals:
                 at = text.find(form)
@@ -292,6 +317,10 @@ class Redactor:
                     at = text.find(fragment, end)
             if flex is not None and escaped:
                 spans.extend((m.start(), m.end(), name) for m in flex.finditer(text) if m.end() > m.start())
+            for block in blocks:  # MIME/PEM base64, wrapped at 64 or 76 columns: joined, then searched
+                joined = _WRAP.sub("", block.group(0))
+                if any(fragment in joined for fragment in fragments):
+                    spans.append((block.start(), block.end(), name))
         if not spans:
             return text
         spans.sort(key=lambda span: (span[0], -span[1]))
@@ -474,18 +503,20 @@ def _digits(text: str) -> bool:
 
 # ----------------------------------------------------------------------- invisible text --
 
-#: The canonical set of invisible characters (inclusive code point ranges): every format (Cf)
-#: character, the variation selectors, the tag block, the bidi controls, the Hangul fillers, U+180E,
-#: U+2060-206F, the interlinear annotation marks, the musical-symbol format characters, the Egyptian
-#: hieroglyph format controls, the soft hyphen, the combining grapheme joiner and the Arabic letter
-#: mark. The shared vectors carry the same list ("invisible_ranges") and a test derives it from
+#: The canonical set of invisible characters (inclusive code point ranges): every
+#: Default_Ignorable_Code_Point of Unicode's DerivedCoreProperties.txt (U+00AD, 034F, 061C,
+#: 115F-1160, 17B4-17B5, 180B-180F, 200B-200F, 202A-202E, 2060-206F, 3164, FE00-FE0F, FEFF, FFA0,
+#: FFF0-FFF8, 1BCA0-1BCA3, 1D173-1D17A, E0000-E0FFF), every format (Cf) character, the Egyptian
+#: hieroglyph format controls U+13430-1345F and the interlinear annotation marks U+FFF9-FFFB.
+#: The shared vectors carry the same list ("invisible_ranges") and a test derives it from
 #: unicodedata. U+200D (zero-width joiner) is handled on its own: see :func:`strip_invisible`.
+#: Kept as visible: U+2028/2029 (line breaks) and U+2800 (braille blank).
 INVISIBLE_RANGES = ((0x00AD, 0x00AD), (0x034F, 0x034F), (0x0600, 0x0605), (0x061C, 0x061C), (0x06DD, 0x06DD),
-                    (0x070F, 0x070F), (0x0890, 0x0891), (0x08E2, 0x08E2), (0x115F, 0x1160), (0x180E, 0x180E),
-                    (0x200B, 0x200C), (0x200E, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164),
-                    (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF9, 0xFFFB), (0x110BD, 0x110BD),
-                    (0x110CD, 0x110CD), (0x13430, 0x1345F), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A),
-                    (0xE0000, 0xE007F), (0xE0100, 0xE01EF))
+                    (0x070F, 0x070F), (0x0890, 0x0891), (0x08E2, 0x08E2), (0x115F, 0x1160), (0x17B4, 0x17B5),
+                    (0x180B, 0x180F), (0x200B, 0x200C), (0x200E, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F),
+                    (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFFB),
+                    (0x110BD, 0x110BD), (0x110CD, 0x110CD), (0x13430, 0x1345F), (0x1BCA0, 0x1BCA3),
+                    (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF))
 #: The code points a zero-width joiner may join (it builds one emoji picture: a family, a flag).
 EMOJI_RANGES = ((0x2300, 0x23FF), (0x2600, 0x27BF), (0x2B00, 0x2BFF), (0x1F000, 0x1FAFF))
 
@@ -926,6 +957,8 @@ def _budget(timeout: float) -> float:
 # --------------------------------------------------------------------------------- http --
 
 _HOP = ("authorization", "proxy-authorization", "cookie")
+#: The only caller-supplied headers a redirect to another origin keeps.
+_CROSS_ORIGIN_SAFE = ("accept", "accept-language", "content-type", "user-agent")
 _CHARSETS = {"utf-8", "utf-8-sig", "iso8859-1", "ascii", "utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le",
              "utf-32-be"}
 _HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
@@ -1087,10 +1120,9 @@ class HttpClient:
         """Send one request (following up to ``redirects`` redirects) and return the Response.
 
         ``credentials`` are headers (str or :class:`Secret` values) that are sent only to the
-        origin of ``url``: a redirect that changes scheme, host or port drops them, together
-        with Authorization, Proxy-Authorization, Cookie and every ``headers=`` entry that
-        carries a secret (a :class:`Secret`, or text holding a registered secret or a credential
-        pattern). ``timeout`` is one budget for the
+        origin of ``url``: a redirect that changes scheme, host or port drops them, and every
+        ``headers=`` entry except Accept, Accept-Language, Content-Type and User-Agent (a
+        header's name doesn't say whether it carries a credential: X-Session, X-Api-Key ...). ``timeout`` is one budget for the
         whole exchange, cut to the call's deadline. More than ``max_bytes`` of response (raw or
         inflated) is ``GuardError("net", "response_too_large")``.
         """
@@ -1147,8 +1179,8 @@ class HttpClient:
             send = dict(user_headers)
             if same:
                 send.update(secret_headers)
-            else:
-                send = {k: v for k, v in send.items() if k.lower() not in _HOP}
+            else:  # another origin gets only headers that can't carry a credential, whatever their name
+                send = {k: v for k, v in send.items() if k.lower() in _CROSS_ORIGIN_SAFE}
             response = self._once(method, origin, host, port, target, send, body, stop, max_bytes, current_url)
             if response.status not in (301, 302, 303, 307, 308) or redirects <= 0:
                 return response
@@ -1295,6 +1327,14 @@ def _read_capped(raw, max_bytes: int, method: str, stop: float | None = None) ->
 
 
 _TEMPLATE_VAR = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_PERCENT_U = re.compile(r"%u([0-9A-Fa-f]{4})")
+_TRIMMED = frozenset(". \t\r\n\x00\x0b\x0c")
+
+
+def _dot_segment(part: str) -> bool:
+    """A segment that is, or a server trimming trailing spaces and dots turns into, "." or "..":
+    nothing but dots and blanks (".", "..", "...", ".. ", ". .")."""
+    return "." in part and set(part) <= _TRIMMED
 
 
 def _segment(name: str, value) -> str:
@@ -1306,10 +1346,10 @@ def _segment(name: str, value) -> str:
     if text == "" or any(ord(c) < 0x20 or ord(c) == 0x7F for c in text):
         raise GuardError("policy", "path_invalid", f"path variable {name} is empty or holds a control character")
     decoded = text
-    for _ in range(3):
-        decoded = urllib.parse.unquote(decoded)
-    decoded = unicodedata.normalize("NFKC", decoded)
-    if any(part.split(";")[0] in (".", "..") for part in re.split(r"[/\\]", decoded)):
+    for _ in range(4):
+        decoded = _PERCENT_U.sub(lambda m: chr(int(m.group(1), 16)), urllib.parse.unquote(decoded))
+    decoded = strip_invisible(unicodedata.normalize("NFKC", decoded))
+    if any(_dot_segment(part.split(";")[0]) for part in re.split(r"[/\\]", decoded)):
         raise GuardError("policy", "path_invalid", f"path variable {name} is or holds a dot segment ('.' or '..', "
                                                    "raw or percent-encoded), which could climb out of the base path")
     return urllib.parse.quote(text, safe="")
@@ -1538,11 +1578,17 @@ class _CappedIO(io.FileIO):
 
     def write(self, data):
         size = memoryview(data).nbytes
-        if self._used + size > self._cap:
+        # The file's size after the write: where it lands (a seek far ahead makes a sparse file;
+        # in append mode every write lands at the end, wherever the position is).
+        at = os.fstat(self.fileno()).st_size if "a" in self.mode else self.tell()
+        if at + size > self._cap:
             self._over()
-        written = super().write(data)
-        self._used += written or 0
-        return written
+        return super().write(data)
+
+    def truncate(self, size=None):
+        if (self.tell() if size is None else size) > self._cap:
+            self._over()
+        return super().truncate(size)
 
     def readinto(self, buffer):
         count = super().readinto(buffer)
@@ -1884,15 +1930,16 @@ class Root:
         return self.read_bytes(name, max_bytes=max_bytes).decode(encoding, errors)
 
     def exists(self, name: str) -> bool:
-        """Whether ``name`` is a regular file or directory under the root (a refused name still raises)."""
+        """Whether ``name`` is a regular file or a directory under the root: what the reads accept
+        (a FIFO, socket or device is not; a refused name still raises)."""
         try:
-            fd, _ = self._walk(name, final="any")
+            fd, info = self._walk(name, final="any")
         except GuardError as exc:
             if exc.reason in ("not_found",):
                 return False
             raise
         os.close(fd)
-        return True
+        return stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)
 
     def list(self, name: str = "") -> list[dict]:  # noqa: A003 - the documented name
         """The entries of a directory: ``[{name, type: file|dir|link|other, size}]``, sorted."""
@@ -2045,9 +2092,10 @@ _ENV_KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TEMP", "TM
 class Program:
     """A declared executable, pinned to the absolute path found at declaration.
 
-    The program is started from that path with its declared name as ``argv[0]``, as a shell
-    would: a multi-call binary (``xzcat`` -> ``xz``, ``rvim`` -> ``vim``, busybox) behaves as
-    the name declared, not as the file it links to. On Windows a ``.bat``/``.cmd`` file is
+    The program is started from that real path with ``argv[0]`` set to the path it was found
+    at (``shutil.which``, or ``path=``), as a shell would: a multi-call binary (``xzcat`` ->
+    ``xz``, ``rvim`` -> ``vim``, busybox) behaves as the name declared, not as the file it
+    links to, and an interpreter finds itself without a PATH lookup. On Windows a ``.bat``/``.cmd`` file is
     refused: Windows runs it through ``cmd.exe``, a shell, whatever the arguments."""
 
     def __init__(self, policy: Policy, name: str, path: str | None = None):
@@ -2057,10 +2105,12 @@ class Program:
         if path is None:
             found = shutil.which(name)
             self.path = os.path.realpath(found) if found else None
+            self.found = os.path.abspath(found) if found else None
         else:
             if not os.path.isabs(path):
                 raise GuardError("proc", "not_declared", f"{name}: path= must be absolute")
             self.path = os.path.realpath(path)
+            self.found = os.path.abspath(path)
         self.policy = policy
         policy.programs[name] = self
 
@@ -2105,12 +2155,13 @@ def refuse_options(values: list) -> list:
 def run_program(policy: Policy, argv, *, timeout: float = 30.0, max_output: int = MiB, cwd: Root | None = None,
                 input=None, env: dict | None = None) -> Completed:  # noqa: A002
     """Run a declared program. ``argv`` is a list (a str is refused: there is no shell); ``argv[0]``
-    is a declared program's name: the pinned absolute path is executed, with that name as its
-    ``argv[0]``. ``cwd`` is a declared :class:`Root` (anything else is refused). The environment
+    is a declared program's name: the pinned real path is executed, with the path it was found
+    at as its ``argv[0]``. ``cwd`` is a declared :class:`Root` (anything else is refused). The environment
     is rebuilt (PATH, HOME, LANG, TMPDIR and the like, plus ``env``); stdin is closed unless
     ``input`` is given; the process runs in its own process group (session) and the group is
-    killed on timeout or when the output passes ``max_output`` bytes. A descendant that starts
-    its own session (``setsid``, a daemon) leaves the group and is not killed: this bounds a
+    killed on timeout, when the output passes ``max_output`` bytes, and after a normal exit (a
+    background child left in the group dies too; not on Windows). A descendant that starts its
+    own session (``setsid``, a daemon) leaves the group and is not killed: this bounds a
     program, it doesn't contain one."""
     if isinstance(argv, (str, bytes)):
         raise GuardError("proc", "shell_string", "a command is a list of arguments, never a string (there is no shell)")
@@ -2133,7 +2184,7 @@ def run_program(policy: Policy, argv, *, timeout: float = 30.0, max_output: int 
     if cwd is not None and not isinstance(cwd, Root):
         raise GuardError("proc", "argument_invalid", "cwd= is a declared Root (app.files(...)), not a path",
                          {"program": program.name})
-    full = [program.name, *argv[1:]]
+    full = [program.found or program.path, *argv[1:]]
     environ = {k: os.environ[k] for k in _ENV_KEEP if k in os.environ}
     for key, value in (env or {}).items():
         if not isinstance(key, str) or not isinstance(value, str) or "\x00" in key + value or "=" in key:
@@ -2203,6 +2254,8 @@ def run_program(policy: Policy, argv, *, timeout: float = 30.0, max_output: int 
     if process.poll() is None:
         _kill_group(process)
     process.wait()
+    if os.name != "nt":
+        _kill_group(process)   # background children left in the group die with it
     for reader in readers:
         reader.join(1.0)
     if over.is_set():
@@ -2500,6 +2553,9 @@ _DIR_FD_ARGS = {"os.mkdir": {0: 2}, "os.remove": {0: 1}, "os.rmdir": {0: 1}, "os
 _PROC_EVENTS = {"subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.spawn", "pty.spawn", "os.fork",
                 "os.forkpty", "os.startfile", "os.popen", "_winapi.CreateProcess"}
 _OPEN_DIR_FD: contextvars.ContextVar = contextvars.ContextVar("guard_open_dir_fd", default=None)
+#: Modules whose functions the tripwire wraps: importing one again (after removing it from
+#: sys.modules) would hand back unwrapped functions, so that is refused inside a strict call.
+_RAW_MODULES = {"posix", "nt", "_posixsubprocess", "_sqlite3", "_thread", "_io"}
 
 
 def _trip(state: _Scope, event: str, message: str, detail: dict) -> None:
@@ -2543,6 +2599,7 @@ def _bytecode_write(real: str) -> bool:
     tag = sys.implementation.cache_tag
     if not tag:
         return False
+    match = None
     if os.path.basename(real) == "__pycache__":
         package = os.path.dirname(real)
     else:
@@ -2562,9 +2619,41 @@ def _bytecode_write(real: str) -> bool:
         if frame is None:
             return False
         if frame.f_code is code:
-            return True
+            if os.path.basename(real) == "__pycache__":
+                return True
+            # set_data is public API: the bytes must be what the source itself compiles to.
+            return _pyc_matches_source(frame.f_locals.get("data"), os.path.join(package, match.group(1) + ".py"),
+                                       real)
         frame = frame.f_back
     return False
+
+
+def _pyc_matches_source(data, source_path: str, pyc_path: str) -> bool:
+    """Whether ``data`` is the bytecode cache of ``source_path``: the right magic number, the
+    source's mtime and size (or hash) in the header, and the code object the source compiles to."""
+    import importlib.util
+    import marshal
+
+    try:
+        data = bytes(data)
+        if data[:4] != importlib.util.MAGIC_NUMBER:
+            return False
+        flags = int.from_bytes(data[4:8], "little")
+        with open(source_path, "rb") as handle:
+            source = handle.read()
+        if flags & 1:
+            if data[8:16] != importlib.util.source_hash(source):
+                return False
+        else:
+            info = os.stat(source_path)
+            if (int.from_bytes(data[8:12], "little") != int(info.st_mtime) & 0xFFFFFFFF
+                    or int.from_bytes(data[12:16], "little") != info.st_size & 0xFFFFFFFF):
+                return False
+        optimize = 2 if ".opt-2." in pyc_path else 1 if ".opt-1." in pyc_path else 0
+        expected = compile(source, source_path, "exec", dont_inherit=True, optimize=optimize)
+        return marshal.loads(data[16:]) == expected
+    except Exception:  # noqa: BLE001 - anything unreadable is not the source's cache
+        return False
 
 
 def _under_write_root(policy: Policy, path, dir_fd=None) -> bool:
@@ -2608,7 +2697,9 @@ def _sqlite_database(database) -> str | None:
 
 def _sqlite_attach_guard(policy: Policy):
     def authorizer(action, arg1, _arg2, _database, _trigger):
-        if action == 24 and _sqlite_database(arg1 or "") is not None:   # SQLITE_ATTACH (VACUUM INTO too)
+        if action == 24 and arg1 is None:
+            return 1   # ATTACH (or VACUUM INTO) of an expression: sqlite can't say which file, so refused
+        if action == 24 and _sqlite_database(arg1) is not None:   # SQLITE_ATTACH (VACUUM INTO too)
             token = _TRUSTED.set(True)
             try:
                 if not _under_write_root(policy, _sqlite_database(arg1)):
@@ -2714,11 +2805,15 @@ def _judge(state: _Scope, policy: Policy, event: str, args) -> None:
               {"program": os.path.basename(os.fsdecode(executable)) if isinstance(executable, (str, bytes))
                else "?"})
     if event == "_thread.start_new_thread":
-        if not isinstance(getattr(args[0] if args else None, "__self__", None), threading.Thread):
+        owner = getattr(args[0] if args else None, "__self__", None)
+        if not (isinstance(owner, threading.Thread) and getattr(owner, "_guard_scope_carried", False)):
             _trip(state, event, "a raw thread (use threading.Thread, which carries the call's scope)", {})
         return
     if event == "os.chdir":
         _trip(state, event, "changing the working directory inside a tool call", {})
+    if event == "import" and args and args[0] in _RAW_MODULES:
+        _trip(state, event, f"importing {args[0]} afresh inside a tool call (its guarded functions would be lost)",
+              {"module": str(args[0])})
     if event == "open":
         path, mode = args[0], args[1] if len(args) > 1 else "r"
         flags = args[2] if len(args) > 2 else 0
@@ -2807,10 +2902,18 @@ def install_tripwire() -> bool:
     ``set_authorizer`` replaces that check); and loading a native library. Bytecode caches are allowed
     only when importlib writes them, for a module whose ``.py`` is on sys.path. Threads started
     in the call (``threading.Thread``, a ``ThreadPoolExecutor``, asyncio's executor) carry the
-    call's scope. Not covered: reading (strict mode doesn't limit reads), C code that acts
-    without an audit event (a C extension, ctypes after loading, direct writes to a descriptor
-    opened earlier), functions captured before installation, threads started before the call,
-    and whatever a permitted child process does.
+    call's scope; a thread may start inside a call only through ``threading.Thread.start``, and
+    a fresh import of a module whose functions are wrapped (``posix``, ``_posixsubprocess``,
+    ``_sqlite3``, ...) is refused. A bytecode cache written through
+    ``SourceFileLoader.set_data`` must hold what its source compiles to.
+
+    Not covered (developer code can step around these): reading (strict mode doesn't limit
+    reads); C code that acts without an audit event (a C extension, ctypes after loading, direct
+    writes to a descriptor opened earlier); functions captured before installation (``os.open``
+    or ``posix.open`` kept in a variable, then used with ``dir_fd``; ``posix.mkfifo`` likewise);
+    work handed to a thread or pool started before the call (it runs outside the call's scope);
+    a connection's own ``set_authorizer`` replacing the ATTACH check; listening on loopback
+    (allowed); and whatever a permitted child process does.
     """
     with _TRIP_LOCK:
         if _INSTALLED["hook"]:
@@ -2824,6 +2927,7 @@ def install_tripwire() -> bool:
         _patch_os()
         _patch_threads()
         _patch_sqlite()
+        sys.meta_path.insert(0, _RawModuleFinder())
         sys.addaudithook(_hook)
         _INSTALLED["hook"] = True
         return True
@@ -2880,6 +2984,9 @@ def _patch_os() -> None:
 
     guarded_open._guard_wrapped = True
     os.open = guarded_open
+    raw = sys.modules.get("posix") or sys.modules.get("nt")
+    if raw is not None and getattr(raw, "open", None) is original_open:
+        raw.open = guarded_open   # posix.open is the same function under its module's name
     if original_open in os.supports_dir_fd:
         os.supports_dir_fd.add(guarded_open)
     for name, defaults in (("mkfifo", (0o666,)), ("mknod", (0o600, 0))):
@@ -2895,6 +3002,8 @@ def _patch_os() -> None:
 
         wrapper = make()
         setattr(os, name, wrapper)
+        if raw is not None and getattr(raw, name, None) is original:
+            setattr(raw, name, wrapper)
         if original in os.supports_dir_fd:
             os.supports_dir_fd.add(wrapper)
     try:
@@ -2928,6 +3037,7 @@ def _patch_threads() -> None:
             context = contextvars.copy_context()
             run = self.run
             self.run = lambda: context.run(run)
+            self._guard_scope_carried = True   # the only way a thread may start inside a strict call
         return start(self)
 
     guarded_start._guard_wrapped = True
@@ -2964,4 +3074,23 @@ def _patch_sqlite() -> None:
 
     guarded_connect._guard_wrapped = True
     sqlite3.connect = dbapi2.connect = guarded_connect
+    try:
+        import _sqlite3
+
+        _sqlite3.connect = guarded_connect   # the C module's own name for it, too
+    except ImportError:
+        pass
+
+
+class _RawModuleFinder:
+    """A meta path finder that refuses, inside a strict call, a fresh import of a module whose
+    functions the tripwire wraps (removed from sys.modules and imported again, it would hand back
+    the unwrapped functions; importlib.import_module raises no "import" audit event)."""
+
+    def find_spec(self, name, path=None, target=None):
+        if name in _RAW_MODULES:
+            state = _strict_state()
+            if state is not None:
+                _trip(state, "import", f"importing {name} afresh inside a tool call", {"module": name})
+        return None
 

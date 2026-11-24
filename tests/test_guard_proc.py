@@ -120,15 +120,16 @@ def test_after_options_and_refuse_options(py):
 # -- review round 1 (FINDINGS-guard 2 and 7) ---------------------------------------------------
 
 @pytest.mark.skipif(os.name != "posix", reason="a symlink to the interpreter")
-def test_argv0_is_the_name(tmp_path):
-    """vector "argv0_is_the_name": the pinned real path runs with the declared name as argv[0], so a
-    multi-call binary (xzcat -> xz, rvim -> vim) behaves as declared, not as the file it links to."""
+def test_argv0_is_the_found_path(tmp_path):
+    """vector "argv0_is_the_found_path": the pinned real path runs with argv[0] = the path it was
+    found at (round 2, G6: not the bare name, which made an interpreter look itself up on PATH),
+    so a multi-call binary (xzcat -> xz, rvim -> vim) still sees its declared basename."""
     (tmp_path / "toolcat").symlink_to(sys.executable)
     policy = core.Policy()
     program = core.Program(policy, "toolcat", path=str(tmp_path / "toolcat"))
     assert program.path == os.path.realpath(sys.executable)
     shown = program.run("-c", "import sys; print(sys.orig_argv[0])").stdout.strip()
-    assert shown == "toolcat"
+    assert shown == str(tmp_path / "toolcat")
 
 
 def test_cwd_string_refused(py, tmp_path):
@@ -147,3 +148,25 @@ def test_windows_batch_files_are_refused(tmp_path, monkeypatch):
     program = core.Program(policy, "tool", path=str(batch))
     monkeypatch.setattr(core.os, "name", "nt")
     assert program.problem() == "batch_file"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process groups")
+def test_group_killed_after_exit(tmp_path):
+    """vector "group_killed_after_exit" (round 2, G6): a background child left in the group outlived
+    a normal exit."""
+    policy = core.Policy()
+    sh = core.Program(policy, "sh", path="/bin/sh")
+    marker = tmp_path / "child.pid"
+    done = sh.run("-c", f"sleep 30 & echo $! > {marker}; exit 0")
+    assert done.returncode == 0
+    pid = int(marker.read_text().strip())
+    deadline = time.monotonic() + 5
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            alive = False
+            break
+        time.sleep(0.05)
+    assert not alive

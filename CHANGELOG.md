@@ -209,6 +209,16 @@ Changed comes first: items 18 to 22 change what an existing app's tools return o
 
 ### Security
 
+- **Review round 2, shared guard (Jongo 08e3c70, re-synced byte for byte).**
+  - sqlite: an ATTACH or VACUUM INTO whose filename is an expression is denied.
+  - The invisible set is every Default_Ignorable_Code_Point.
+  - A cross-origin redirect keeps only safelisted headers.
+  - Dot-and-blank path values are refused.
+  - Root writes are capped through `seek()` and `truncate()`.
+  - A program's argv[0] is the path found.
+  - The redactor also matches MIME/PEM base64, HTML references and double percent-encoding.
+  - The lints catch more evasions, and the tripwire closes more bypasses and documents the rest.
+  - Rust's hygiene, redactor and proxy path rule follow the same vectors.
 - **Review round 2.**
   - A tool server caps connections per peer (8, loopback included) and cuts a connection that has
     not sent its headers after 5 s.

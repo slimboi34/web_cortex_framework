@@ -408,3 +408,42 @@ def test_sqlite_readonly_checks_the_file_it_opened(tree, monkeypatch):
 
     monkeypatch.setattr(data, "_check_path", swap)
     assert refused(core.sqlite_readonly, data, "app.db").reason == "symlink"
+
+
+def test_open_seek_write_capped(tree):
+    """vector "open_seek_write_capped" (round 2, G5): seek(10 GB) + write(1 byte) made a 10 GB sparse file."""
+    root, _ = tree
+    data = core.Root("data", root, write=True, max_bytes=1024)
+    with pytest.raises(core.GuardError) as caught:
+        with data.open("sparse.bin", "wb") as stream:
+            stream.seek(10 * 1024 ** 3)
+            stream.write(b"x")
+    assert caught.value.reason == "too_large"
+    assert (root / "sparse.bin").stat().st_size <= 1024
+    (root / "log.bin").write_bytes(b"a" * 1000)
+    with pytest.raises(core.GuardError):
+        with data.open("log.bin", "ab") as stream:
+            stream.seek(0)
+            stream.write(b"b" * 100)   # append mode writes at the end, wherever the position is
+
+
+def test_open_truncate_capped(tree):
+    """vector "open_truncate_capped" (round 2, G5): truncate(100 GB) on a write stream."""
+    root, _ = tree
+    data = core.Root("data", root, write=True, max_bytes=1024)
+    with data.open("t.bin", "wb") as stream:
+        with pytest.raises(core.GuardError) as caught:
+            stream.truncate(100 * 1024 ** 3)
+        stream.truncate(10)
+    assert caught.value.reason == "too_large"
+    assert (root / "t.bin").stat().st_size == 10
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no FIFOs")
+def test_exists_fifo(tree):
+    """vector "exists_fifo" (round 2, G5): exists() said True for a FIFO that every read refuses."""
+    root, _ = tree
+    os.mkfifo(root / "pipe")
+    data = core.Root("data", root)
+    assert data.exists("pipe") is False
+    assert data.exists("notes.txt") is True and data.exists("sub") is True

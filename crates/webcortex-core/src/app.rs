@@ -2119,37 +2119,30 @@ fn anonymous_principal_refused() -> WebCortexResponse {
 /// decoding, and again on the raw text, so a doubly-encoded payload cannot slip
 /// through whichever layer decoded only once.
 fn is_traversal(value: &str) -> bool {
-    let decoded = percent_decode_twice(value);
-    // NFKC-equal dots (fullwidth, small, leaders) are dots to a server that normalises, and a
-    // control character has no business in a path segment (the shared vectors' path_vars).
-    let folded = |s: &str| -> String {
-        s.chars()
-            .map(|c| match c {
-                '\u{FF0E}' | '\u{FE52}' | '\u{2024}' => ".".to_string(),
-                '\u{2025}' => "..".to_string(),
-                '\u{2026}' => "...".to_string(),
-                c => c.to_string(),
-            })
-            .collect()
-    };
-    if [value, decoded.as_str()].iter().any(|s| s.chars().any(|c| c.is_control())) {
+    // The shared core's `_segment` rule (review rounds 1 and 2, D5/G4): decoded up to four times
+    // (percent and IIS-style %uXXXX), NFKC-normalised, invisible characters removed, then no part
+    // between slashes may be a dot segment: nothing but dots and blanks once a server trims them
+    // (".", "..", "...", ".. ", ". ."). A control character, a "/" or a "\\" anywhere is refused
+    // outright (Python encodes the slash; Rust keeps a value one segment by refusing it).
+    use unicode_normalization::UnicodeNormalization as _;
+    if value.chars().any(|c| c.is_control()) {
         return true;
     }
-    // A value of only dots and spaces once invisible characters are gone (". ", "...", ".\u{ad}",
-    // "%2e%20") is a dot segment to a server that trims them (review round 2, G4).
-    let dotlike = |s: &str| {
-        let visible = crate::hygiene::strip_invisible(s);
-        !visible.is_empty() && visible.contains('.') && visible.chars().all(|c| c == '.' || c == ' ')
-    };
-    if [value, decoded.as_str()].iter().any(|s| dotlike(s)) {
+    let mut decoded = value.to_string();
+    for _ in 0..4 {
+        decoded = percent_u_decode(&crate::http::percent_decode(&decoded, false));
+    }
+    if decoded.chars().any(|c| c.is_control()) {
         return true;
     }
-    let (value_folded, decoded_folded) = (folded(value), folded(&decoded));
-    for candidate in [value, decoded.as_str(), value_folded.as_str(), decoded_folded.as_str()] {
-        // "." too: a URL resolver collapses it (raw or as %2E) like "..", so
-        // `/items/{id}` with id "." reached `/items/` (review round 1).
-        if candidate == "."
-            || candidate.contains("..")
+    let normal: String = decoded.nfkc().collect();
+    let visible = crate::hygiene::strip_invisible(&normal).into_owned();
+    let dot_segment = |part: &str| {
+        let part = part.split(';').next().unwrap_or("");
+        part.contains('.') && part.chars().all(|c| c == '.' || c == ' ' || c == '\t')
+    };
+    for candidate in [value, decoded.as_str(), visible.as_str()] {
+        if candidate.contains("..")
             || candidate.contains('/')
             || candidate.contains('\\')
             || candidate.contains('\0')
@@ -2157,13 +2150,31 @@ fn is_traversal(value: &str) -> bool {
             return true;
         }
     }
-    false
+    visible.split(['/', '\\']).any(dot_segment)
 }
 
-/// The first argument a proxy route does not declare: neither one of its path
-/// parameters nor a property of its input schema. A schema that says
-/// `"additionalProperties": true` opts out; a body-carrying route with no
-/// schema at all forwards its arguments as the body, as declared.
+/// IIS-style `%uXXXX` escapes decoded (a server that understands them would see the character).
+fn percent_u_decode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find("%u").or_else(|| rest.find("%U")) {
+        out.push_str(&rest[..at]);
+        let hex = rest.get(at + 2..at + 6).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
+        match hex.and_then(|h| u32::from_str_radix(h, 16).ok()).and_then(char::from_u32) {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[at + 6..];
+            }
+            None => {
+                out.push_str(&rest[at..at + 2]);
+                rest = &rest[at + 2..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn undeclared_argument(route: &crate::manifest::Route, args: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
     let schema = route.input_schema.as_ref();
     if schema.and_then(|s| s.get("additionalProperties")).and_then(|a| a.as_bool()) == Some(true) {
@@ -2182,11 +2193,6 @@ fn undeclared_argument(route: &crate::manifest::Route, args: &serde_json::Map<St
             .is_some_and(|p| p.contains_key(k))
     };
     args.keys().find(|k| !declared(k)).cloned()
-}
-
-fn percent_decode_twice(s: &str) -> String {
-    use crate::http::percent_decode;
-    percent_decode(&percent_decode(s, false), false)
 }
 
 fn json_to_path_string(v: &serde_json::Value) -> String {

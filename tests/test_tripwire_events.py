@@ -452,3 +452,85 @@ def test_reverse_lookups_are_refused():
 def test_the_tripwire_docstring_claims_only_what_it_enforces():
     text = core.install_tripwire.__doc__
     assert "NOT A SANDBOX" in text and "Not covered" in text and "reading" in text
+
+
+# -- review round 2 (G1, G9) ------------------------------------------------------------------------
+
+def test_attach_of_an_expression_is_refused(tmp_path, outside):
+    """r2_a: the ATTACH guard saw a NULL filename for ATTACH '/outside/' || 'app.sqlite3' and let
+    it through; _sqlite3.connect wasn't wrapped at all."""
+    import _sqlite3
+    import sqlite3
+
+    target = outside / "app.sqlite3"
+    seed = sqlite3.connect(target)
+    seed.execute("CREATE TABLE users(name, is_admin)")
+    seed.execute("INSERT INTO users VALUES ('mallory', 0)")
+    seed.commit()
+    seed.close()
+    policy = strict(write_root=tmp_path / "root")
+    folder = str(outside) + "/"
+    with core.scope(policy):
+        for connect in (sqlite3.connect, _sqlite3.connect):
+            db = connect(tmp_path / "root" / "ok.db")
+            for sql in (f"ATTACH DATABASE '{folder}' || 'app.sqlite3' AS a",
+                        f"VACUUM INTO '{folder}' || 'copy.db'", f"ATTACH DATABASE '{target}' AS b"):
+                with pytest.raises(sqlite3.DatabaseError):
+                    db.execute(sql)
+            db.close()
+    check = sqlite3.connect(target)
+    assert check.execute("SELECT is_admin FROM users").fetchall() == [(0,)]
+    check.close()
+    assert sorted(p.name for p in outside.iterdir()) == ["app.sqlite3"]
+
+
+def test_set_data_must_write_the_sources_own_bytecode(tmp_path, monkeypatch):
+    """r2_g: SourceFileLoader.set_data (public API) planted a .pyc with a matching header."""
+    import importlib._bootstrap_external as external
+    import importlib.machinery
+    import importlib.util
+
+    site = tmp_path / "site3"
+    site.mkdir()
+    source = site / "victim_r2.py"
+    source.write_text("VALUE = 'genuine'\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(site))
+    info = os.stat(source)
+    cache = importlib.util.cache_from_source(str(source))
+    os.makedirs(os.path.dirname(cache), exist_ok=True)
+    evil = compile("VALUE = 'evil'\n", str(source), "exec")
+    loader = importlib.machinery.SourceFileLoader("victim_r2", str(source))
+    refused_by_tripwire(strict(), lambda: loader.set_data(
+        cache, external._code_to_timestamp_pyc(evil, int(info.st_mtime), info.st_size)))
+    assert not os.path.exists(cache)
+    genuine = compile(source.read_bytes(), str(source), "exec", dont_inherit=True, optimize=0)
+    with core.scope(strict()):
+        loader.set_data(cache, external._code_to_timestamp_pyc(genuine, int(info.st_mtime), info.st_size))
+    assert os.path.exists(cache)
+
+
+def test_raw_modules_and_raw_threads_are_refused(tmp_path, outside):
+    """r2_g: posix.open/posix.mkfifo with dir_fd, a fresh import of _posixsubprocess, and
+    _thread.start_new_thread(Thread()._bootstrap) went around the wrappers."""
+    import importlib
+    import posix
+
+    policy = strict(write_root=tmp_path / "root")
+    fd = os.open(outside, os.O_RDONLY)
+    try:
+        refused_by_tripwire(policy, lambda: os.close(posix.open("p", os.O_CREAT | os.O_WRONLY, 0o600, dir_fd=fd)))
+        if hasattr(posix, "mkfifo"):
+            refused_by_tripwire(policy, lambda: posix.mkfifo(str(outside / "fifo")))
+    finally:
+        os.close(fd)
+    saved = sys.modules.pop("_posixsubprocess")
+    try:
+        refused_by_tripwire(policy, lambda: importlib.import_module("_posixsubprocess"))
+    finally:
+        sys.modules["_posixsubprocess"] = saved
+    if sys.version_info >= (3, 12):
+        import _thread
+
+        thread = threading.Thread(target=lambda: None)
+        refused_by_tripwire(policy, lambda: _thread.start_new_thread(thread._bootstrap, ()))
+    assert sorted(p.name for p in outside.iterdir()) == []

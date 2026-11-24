@@ -259,7 +259,7 @@ def test_redirect_cross_origin_declared_drops_credentials(servers, secret):
     assert acme.get("/a").json() == {"there": 1}
     (landed,) = second.handler.log
     assert "Authorization" not in landed["headers"] and "Cookie" not in landed["headers"]
-    assert landed["headers"]["X-Keep"] == "yes"
+    assert "X-Keep" not in landed["headers"]   # round 2: only the safelist crosses origins
 
 
 def test_redirect_cross_origin_undeclared_is_refused(servers, secret):
@@ -562,7 +562,6 @@ def test_a_secret_in_headers_is_dropped_on_a_cross_origin_redirect(servers, monk
     assert first.handler.log[0]["headers"]["X-App-Key"] == "appkey-9876543210fedcba"
     (landed,) = second.handler.log
     assert "X-App-Key" not in landed["headers"] and "X-Built" not in landed["headers"]
-    assert landed["headers"]["X-Keep"] == "yes"
 
 
 def test_superscript_digits_are_refused_not_crashing(servers):
@@ -635,3 +634,23 @@ def test_connection_close_keeps_the_deadline(servers):
         local_upstream(server, timeout=0.6).get("/drip")
     assert caught.value.reason == "timeout"
     assert time.monotonic() - started < 2.0
+
+
+def test_redirect_cross_origin_safelist(servers):
+    """vector "cross_origin_safelist" (round 2, G3): a runtime JWT in X-Session and an unregistered
+    X-Api-Key crossed origins, because only secret-looking headers were dropped. Now a redirect to
+    another origin keeps Accept, Accept-Language, Content-Type and User-Agent, nothing else."""
+    first, second = servers(), servers()
+    policy = core.Policy()
+    policy.add_origin(core.Origin.parse(f"http://127.0.0.1:{second.server_port}", allow_private=True))
+    second.handler.routes["*"] = lambda h: h.send(200, b"{}")
+    first.handler.routes["/v1/a"] = _redirect(f"http://127.0.0.1:{second.server_port}/landing", status=307)
+    acme = local_upstream(first, policy, redirects=1)
+    sent = {"X-Session": "eyJhbGciOiJIUzI1NiJ9.e30.runtime-jwt", "X-Api-Key": "unregistered-key-123", "Accept": "text/plain",
+            "Accept-Language": "en", "User-Agent": "acme/1", "X-Trace": "abc"}
+    acme.post("/a", json={"k": 1}, headers=sent)
+    (landed,) = second.handler.log
+    got = {k.lower() for k in landed["headers"]}
+    assert not got & {"x-session", "x-api-key", "x-trace", "authorization", "cookie"}
+    assert landed["headers"]["Accept"] == "text/plain" and landed["headers"]["User-Agent"] == "acme/1"
+    assert landed["headers"]["Accept-Language"] == "en" and landed["headers"]["Content-Type"] == "application/json"
