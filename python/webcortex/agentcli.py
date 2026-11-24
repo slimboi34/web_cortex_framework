@@ -455,6 +455,11 @@ class Program:
         for t in self.tools():
             if t["name"] == name:
                 return t
+        # `get-issue` for `get_issue`: the hyphenated command form the shared contract uses.
+        if "-" in name:
+            for t in self.tools():
+                if t["name"] == name.replace("-", "_"):
+                    return t
         names = [t["name"] for t in self.tools()]
         close = difflib.get_close_matches(name, names + list(RESERVED), n=1)
         hint = (f"Did you mean {close[0]!r}? " if close else "") + f"`{self.prog} list` shows the commands"

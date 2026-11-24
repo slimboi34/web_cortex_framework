@@ -1,0 +1,349 @@
+[
+ {
+  "argv": [
+   "list"
+  ],
+  "exit": 0,
+  "ok": true,
+  "untrusted": false,
+  "keys": [
+   "ok",
+   "result"
+  ],
+  "error": null
+ },
+ {
+  "argv": [
+   "get-issue",
+   "--issue-id",
+   "7"
+  ],
+  "exit": 0,
+  "ok": true,
+  "untrusted": true,
+  "keys": [
+   "ok",
+   "result",
+   "tool",
+   "untrusted"
+  ],
+  "error": null
+ },
+ {
+  "argv": [
+   "list-issues",
+   "--state",
+   "all"
+  ],
+  "exit": 0,
+  "ok": true,
+  "untrusted": true,
+  "keys": [
+   "ok",
+   "result",
+   "tool",
+   "untrusted"
+  ],
+  "error": null
+ },
+ {
+  "argv": [
+   "delete-issue",
+   "--issue-id",
+   "7"
+  ],
+  "exit": 5,
+  "ok": false,
+  "untrusted": false,
+  "keys": [
+   "error",
+   "error.code",
+   "error.explain",
+   "error.hint",
+   "error.message",
+   "ok"
+  ],
+  "error": {
+   "meaning": "confirmation_required",
+   "capability": null,
+   "retryable": null
+  }
+ },
+ {
+  "argv": [
+   "delete-issue",
+   "--issue-id",
+   "7",
+   "--dry-run"
+  ],
+  "exit": 0,
+  "ok": true,
+  "untrusted": false,
+  "keys": [
+   "arguments",
+   "command",
+   "destructive",
+   "dry_run",
+   "ok",
+   "would_run"
+  ],
+  "error": null
+ },
+ {
+  "argv": [
+   "delete-issue",
+   "--issue-id",
+   "7",
+   "--yes"
+  ],
+  "exit": 0,
+  "ok": true,
+  "untrusted": true,
+  "keys": [
+   "ok",
+   "result",
+   "tool",
+   "untrusted"
+  ],
+  "error": null
+ },
+ {
+  "argv": [
+   "get-issue",
+   "--issue-id",
+   "404"
+  ],
+  "exit": 3,
+  "ok": false,
+  "untrusted": false,
+  "keys": [
+   "error",
+   "error.capability",
+   "error.code",
+   "error.explain",
+   "error.hint",
+   "error.message",
+   "error.reason",
+   "error.retryable",
+   "error.status",
+   "error.type",
+   "error.upstream_status",
+   "ok"
+  ],
+  "error": {
+   "meaning": "upstream_status",
+   "capability": "net",
+   "retryable": false
+  }
+ },
+ {
+  "argv": [
+   "get-issue",
+   "--issue-id",
+   "500"
+  ],
+  "exit": 1,
+  "ok": false,
+  "untrusted": false,
+  "keys": [
+   "error",
+   "error.capability",
+   "error.code",
+   "error.explain",
+   "error.hint",
+   "error.message",
+   "error.reason",
+   "error.retryable",
+   "error.status",
+   "error.type",
+   "error.upstream_status",
+   "ok"
+  ],
+  "error": {
+   "meaning": "upstream_status",
+   "capability": "net",
+   "retryable": true
+  }
+ },
+ {
+  "argv": [
+   "get-issue",
+   "--issue-id",
+   "429"
+  ],
+  "exit": 6,
+  "ok": false,
+  "untrusted": false,
+  "keys": [
+   "error",
+   "error.capability",
+   "error.code",
+   "error.explain",
+   "error.hint",
+   "error.message",
+   "error.reason",
+   "error.retry_after",
+   "error.retryable",
+   "error.status",
+   "error.type",
+   "error.upstream_status",
+   "ok"
+  ],
+  "error": {
+   "meaning": "upstream_status",
+   "capability": "net",
+   "retryable": true
+  }
+ },
+ {
+  "argv": [
+   "get-issue",
+   "--issue-id",
+   "abc"
+  ],
+  "exit": 2,
+  "ok": false,
+  "untrusted": false,
+  "keys": [
+   "error",
+   "error.code",
+   "error.explain",
+   "error.hint",
+   "error.message",
+   "ok"
+  ],
+  "error": {
+   "meaning": "usage",
+   "capability": null,
+   "retryable": null
+  }
+ },
+ {
+  "argv": [
+   "read-note",
+   "--name",
+   "../outside.md"
+  ],
+  "exit": 4,
+  "ok": false,
+  "untrusted": false,
+  "keys": [
+   "error",
+   "error.capability",
+   "error.code",
+   "error.explain",
+   "error.hint",
+   "error.message",
+   "error.reason",
+   "error.retryable",
+   "error.status",
+   "error.type",
+   "ok"
+  ],
+  "error": {
+   "meaning": "path_refused",
+   "capability": "fs",
+   "retryable": false
+  }
+ },
+ {
+  "argv": [
+   "read-note",
+   "--name",
+   "missing.md"
+  ],
+  "exit": 3,
+  "ok": false,
+  "untrusted": false,
+  "keys": [
+   "error",
+   "error.capability",
+   "error.code",
+   "error.explain",
+   "error.hint",
+   "error.message",
+   "error.reason",
+   "error.retryable",
+   "error.status",
+   "error.type",
+   "ok"
+  ],
+  "error": {
+   "meaning": "not_found",
+   "capability": "fs",
+   "retryable": false
+  }
+ },
+ {
+  "argv": [
+   "read-note",
+   "--name",
+   "standup.md"
+  ],
+  "exit": 0,
+  "ok": true,
+  "untrusted": false,
+  "keys": [
+   "ok",
+   "result",
+   "tool"
+  ],
+  "error": null
+ },
+ {
+  "argv": [
+   "no-such-command"
+  ],
+  "exit": 2,
+  "ok": false,
+  "untrusted": false,
+  "keys": [
+   "error",
+   "error.code",
+   "error.explain",
+   "error.hint",
+   "error.message",
+   "ok"
+  ],
+  "error": {
+   "meaning": "usage",
+   "capability": null,
+   "retryable": null
+  }
+ },
+ {
+  "argv": [
+   "mcp",
+   "frobnicate"
+  ],
+  "exit": 2,
+  "ok": false,
+  "untrusted": false,
+  "keys": [
+   "error",
+   "error.code",
+   "error.explain",
+   "error.hint",
+   "error.message",
+   "ok"
+  ],
+  "error": {
+   "meaning": "usage",
+   "capability": null,
+   "retryable": null
+  }
+ },
+ {
+  "argv": [
+   "version"
+  ],
+  "exit": 0,
+  "ok": true,
+  "untrusted": false,
+  "keys": [
+   "ok",
+   "result"
+  ],
+  "error": null
+ }
+]

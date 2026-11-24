@@ -259,6 +259,8 @@ class FakeUpstream:
                     status, value = answer[0], answer[1]
                     headers = answer[2] if len(answer) > 2 else {}
                 raw = value if isinstance(value, bytes) else _json.dumps(value).encode()
+                if status in (204, 304) or self.command == "HEAD":
+                    raw = b""  # no body on these
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))

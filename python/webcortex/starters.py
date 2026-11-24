@@ -1570,9 +1570,10 @@ def get_issue(issue_id: int) -> Issue:
 
 
 @app.tool(destructive=True, open_world=True)
-def close_issue(issue_id: int) -> Issue:
-    """Close an issue. The command line asks for --yes."""
-    return api.post("/issues/{{id}}/close", id=issue_id).json()
+def delete_issue(issue_id: int) -> dict:
+    """Delete an issue for good. The command line asks for --yes."""
+    api.delete("/issues/{{id}}", id=issue_id)
+    return {{"deleted": issue_id}}
 
 
 @app.tool(read_only=True)
@@ -1607,8 +1608,7 @@ ISSUE = {{"id": 7, "title": "Printer on fire", "state": "open"}}
 def fake(monkeypatch):
     monkeypatch.setenv("{env}_API_TOKEN", TOKEN)
     server.token.reload()
-    routes = {{"GET /v1/issues": [ISSUE], "GET /v1/issues/7": ISSUE,
-              "POST /v1/issues/7/close": {{**ISSUE, "state": "closed"}}}}
+    routes = {{"GET /v1/issues": [ISSUE], "GET /v1/issues/7": ISSUE, "DELETE /v1/issues/7": (204, None)}}
     with FakeUpstream(routes) as up:
         monkeypatch.setattr(server, "api", server.api.replace(up.url + "/v1", allow_private=True, allow_http=True))
         yield up
@@ -1630,9 +1630,9 @@ def test_results_from_the_api_are_marked_untrusted(fake):
 def test_the_command_line(fake, capsys):
     assert server.app.cli(["get_issue", "--issue-id", "7"], prog="{script}") == 0
     assert json.loads(capsys.readouterr().out)["result"] == ISSUE
-    assert server.app.cli(["close_issue", "--issue-id", "7"], prog="{script}") == 5, "destructive: needs --yes"
+    assert server.app.cli(["delete-issue", "--issue-id", "7"], prog="{script}") == 5, "destructive: needs --yes"
     capsys.readouterr()
-    assert server.app.cli(["close_issue", "--issue-id", "7", "--yes"], prog="{script}") == 0
+    assert server.app.cli(["delete-issue", "--issue-id", "7", "--yes"], prog="{script}") == 0
 
 
 def test_a_note_outside_the_folder_is_refused():

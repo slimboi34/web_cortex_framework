@@ -249,6 +249,16 @@ Built on 2.10.0, whose bridge and hot path are unchanged.
 
 ### Tests
 
+Standalone tool servers: `test_standalone_adversarial.py` runs every case of the shared plan's 8.2
+against the `tool-server` starter installed with its console script (injected and invisible text,
+redirects with the token, `--url` remote mode, a raw fd-1 write, a 50 MB result, a 30 s upstream, a
+secret in an exception versus stdout, stderr and the audit log, the Host/Origin matrix, the
+tripwire, pinned and idempotent install entries, `--expect-digest`); it found a deadlock in the
+shared core's tripwire (fixed in both projects). `test_parity_standalone.py` runs the CLI script
+shared with Jongo against the starter and matches Jongo's golden transcript on every exit status,
+`ok`, `untrusted`, error meaning, `capability` and `retryable`. The generated CLI accepts the
+hyphenated command form (`get-issue` for `get_issue`), as Jongo's does.
+
 New: `test_agent_surfaces_api.py`, `test_mcp_protocol.py`, `test_mcp_reach.py`,
 `test_mcp_testclient.py`, `test_mcp_stdio.py`, `test_mcp_progress.py`, `test_mcp_cli.py`,
 `test_agent_cli.py`, `test_agent_surfaces_check.py`, `test_mcp_interop.py`; Rust unit tests in
