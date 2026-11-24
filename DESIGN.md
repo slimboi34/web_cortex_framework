@@ -307,6 +307,14 @@ is someone else's product. Sampling would be a second model path beside the
 agent runtime, and elicitation would move the human check to the client the
 approval gate exists to constrain.
 
+**Do not build a sandbox.** The tool-server guard (`webcortex.guard`, shared with Jongo) makes
+the safe path the easy one: declared origins, roots and programs, helpers that refuse everything
+else, and a strict mode that watches a tool call through Python's audit hooks. Python cannot
+sandbox itself, so strict mode is a tripwire, not a sandbox: `ctypes`, a C extension or a child
+process can step around it, and the docs say so. Isolation belongs to the operating system (a
+container, a dedicated user, the platform's sandbox), and WebCortex says how to run under one
+rather than pretending to be one.
+
 **Do not build a third provider abstraction.** Two wire formats cover
 Anthropic and everything OpenAI-compatible, which is everything that matters
 locally. A universal layer would hide exactly the differences (tool-choice
@@ -500,6 +508,25 @@ bound, so a handful of anonymous requests could hold every thread waiting for
 another. Two independent fixes, either of which prevents the wedge: behaviours
 have their own capped pool that refuses rather than queues, and every wait from
 a behaviour ends at the run's deadline or when its caller goes away.
+
+### The tool-server review (2.11)
+
+Building a standalone server against a fake API with each framework, the way a hurried developer
+writes one, found that the tool surface was a side door of a web app: nothing supplied an HTTP
+client, a path guard or a secret loader, so the naive tools read files outside their folder, ran
+`; echo` through a shell and followed a redirect to another host with the bearer token. The
+framework's own `--url` mode leaked the token the same way; `mcp serve --http` silently served
+stdio; HTTP had no Host check, so a page that rebinds its name to 127.0.0.1 could call the tools;
+every tool was also a public route; and a 50 MB result went out as one line.
+
+What changed in the design, not just the code: the dangerous parts moved into the framework
+(`guard/_core.py`, the same bytes in Jongo and WebCortex, pinned by hash, with shared vectors),
+capabilities became declarations the manifest publishes and the helpers enforce, environment
+variables and flags may only tighten (never loosen) the policy, results are cleaned in one place
+in Rust on every surface, a tool server serves MCP and nothing else, and every install entry is
+pinned and names secrets without holding them. The residual risks are written down: a model can
+still be talked into misusing what a server does declare, and only the operating system can
+contain a malicious dependency.
 
 ## 8. The honest summary
 

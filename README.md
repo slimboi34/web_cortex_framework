@@ -90,6 +90,53 @@ the caller; the whole run, handoff included, is bounded by one budget; and
 
 ---
 
+## Tool servers: MCP servers and CLIs for other systems
+
+A package that wraps another system (an HTTP API, a folder, a local program) and is its own
+command: an MCP server any harness can launch, and the same tools from a shell for agents without
+MCP. The framework supplies the dangerous parts; the developer declares what the tools may reach.
+
+```python
+# src/acme_tools/server.py
+from webcortex import ToolServer
+
+app = ToolServer("acme", instructions="Acme tracker tools.")
+token = app.secret("ACME_API_TOKEN")                      # never printed; scrubbed from every output
+acme = app.upstream("acme", "https://api.acme.com/v1", bearer=token)   # this origin only
+data = app.files("data", "~/acme-data")                   # read-only; no .., no links
+
+
+@app.tool(read_only=True, open_world=True)
+def get_issue(issue_id: int) -> dict:
+    """One issue by id."""
+    return acme.get("/issues/{id}", id=issue_id).json()
+
+
+@app.tool(read_only=True)
+def read_note(name: str) -> str:
+    """Read a note from the data folder."""
+    return data.read_text(name)
+
+
+main = app.main                                           # [project.scripts] acme = "acme_tools.server:main"
+```
+
+```console
+$ uvx --from acme-tools==1.2.0 acme mcp serve           # stdio, what an MCP client launches
+$ acme get_issue --issue-id 7                           # the same tool from a shell
+$ acme mcp install --client claude-code,vscode --write  # pinned, secret-free entries
+$ acme mcp serve --http --token-env ACME_MCP_TOKEN      # MCP only, a token, the Host check
+$ acme doctor && webcortex check src/acme_tools/server.py
+```
+
+Nothing in that file can reach a host other than `api.acme.com`, read outside `~/acme-data`, run
+a program, print the token, run for ever or return 100 MB. Results from the API are marked
+untrusted and stripped of invisible characters; every call can be written to a JSONL audit log;
+strict mode watches what the code does around the helpers (a tripwire, not a sandbox).
+`webcortex new acme -t tool-server` starts one. [Tool servers](docs/tool-servers.md).
+
+---
+
 ## Start here
 
 ```bash

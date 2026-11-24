@@ -198,6 +198,7 @@ user-level files 0600. The emitters are shared with Jongo (`guard/_install.py`).
 
 `mcp pin` writes `tools.lock`: the agent-defs-v1 digest of the tool, resource and prompt
 definitions (a hash per item), the same algorithm as Jongo's. `mcp verify` names what changed.
+The same digest is in `manifest` as `"definitions": {"sha256": ..., "algorithm": "agent-defs-v1"}`.
 
 ## AGENTS.md
 

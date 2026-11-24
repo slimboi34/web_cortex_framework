@@ -625,6 +625,30 @@ through one choke point, `crates/webcortex-core/src/surface.rs`.
 | Untrusted data never reaches descriptions | names, titles, descriptions, `instructions` and schemas come from source code; control characters are stripped; no dynamic resource lists; progress carries step numbers and tool names only | `test_mcp_progress.py` |
 | Header and era confusion | 2026-07-28 requests must mirror method and name in headers (WC221); unknown revisions are WC220; every malformed message gets a coded JSON-RPC error | `test_mcp_protocol.py`, `proptest_fuzz.rs::mcp_any_message_gets_a_coded_answer` |
 
+**Standalone tool servers (2.11).** `ToolServer` and the guard turn the agent surfaces into a way
+to build MCP servers and agent CLIs for other systems. Threats, highest first, and what answers each
+(the full table is in [docs/tool-servers.md](docs/tool-servers.md)):
+
+| Threat | Control |
+|---|---|
+| Prompt injection through results and resources | `untrusted` marking, invisible characters removed on every surface; capabilities bound what an obeying model can reach |
+| A tool wider than its purpose (confused deputy) | declared origins, roots and programs; helpers refuse the rest (WC700-WC722); strict-mode tripwire (WC719); `--read-only`, `--tools` |
+| Secrets reaching the model, logs, argv or configs | `app.secret`: never printed, values and encodings scrubbed from results, errors, tracebacks and the audit log; names only in manifests and install entries; `--env-file` refused unless private |
+| SSRF: private ranges, metadata, redirects, rebinding | addresses classified after resolution (every answer), connection to the vetted address, no redirects by default, credentials dropped on an origin change; the Rust proxy resolver does the same for a tool server |
+| Filesystem traversal, links, special files | relative names, `O_NOFOLLOW` component walk with `dir_fd`, regular files only, size caps |
+| Command injection | argument lists only, pinned executables, rebuilt environment, group kill |
+| Browser drive-by, DNS rebinding, LAN exposure | `mcp serve --http`: MCP only, a token (or `--no-token` on loopback), the Host check (WC731), the Origin check; non-loopback without a token refused (WC730) |
+| Supply chain and rug pull | pinned `uvx`/`pipx` install entries, `tools.lock`, `mcp verify`, `--expect-digest` (WC732), the `check` pin lint (WC751) |
+| Resource exhaustion | per-tool timeout, 1 MiB output cap (WC716), 8 calls at once (WC717), response and file caps |
+| No record of what an agent did | the JSONL audit log, 0600, digests not values |
+
+**Residual risks, stated:** the strict-mode tripwire is not a sandbox (ctypes, native code, child
+processes, threads a tool starts); a malicious dependency runs with the server's authority; no
+framework can stop a model obeying text it was shown; Windows file checks are lexical plus a
+real-path check before and after the open; a server's WARN line per refused request blocks if its
+stderr is a pipe nobody drains (run it with logs to a file or a terminal). Run untrusted servers in
+a container or an OS sandbox.
+
 **Fixed before release** (found by building a standalone tool server with the 2.11 branch; each
 has a repro that failed before the fix and a regression test):
 

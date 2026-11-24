@@ -14,6 +14,67 @@ HTTP and now stdio, with resources, prompts, pagination, progress and cancellati
 client no longer needs an admin key; and every app gets a command line an AI agent can drive.
 Built on 2.10.0, whose bridge and hot path are unchanged.
 
+### Changed
+
+Changed comes first: items 18 to 22 change what an existing app's tools return over MCP and the CLI.
+
+1. The newest MCP revision is 2026-07-28; an `initialize` asking for an unknown revision is
+   answered with 2025-11-25 (was 2025-06-18).
+2. `destructiveHint` follows one rule (declared; read-only no; actuator or DELETE yes; an agent,
+   behaviour or flow by what it can reach) and is omitted when undeclared, so clients assume
+   `true`. Through 2.10 it was `true` only for actuators, so every DELETE route said `false`.
+3. Tool descriptors gain `title`, `outputSchema` (wrapped like `structuredContent` before
+   2026-07-28) and `_meta` (`webcortex/approval`, `actuator`, `op`, `destructive`, `examples`);
+   `requiresApproval` and `actuator` inside `annotations` are deprecated.
+4. A tool result that does not match its declared output schema is a WC321 error over MCP and
+   the CLI; `app.mcp(output_schemas=False)` restores the old behaviour.
+5. `tools/list` is paginated above `page_size` (default 200).
+6. `/mcp` accepts `webcortex:mcp` as well as `webcortex:admin`.
+7. `GET` and `DELETE` on `/mcp` answer 405 with `Allow: POST` (GET was a 200 info document).
+8. Agent, behaviour and flow tools called over MCP get `agent_timeout`; every MCP tool call now
+   has a time limit (`request_timeout` for the rest).
+9. A legacy JSON-RPC batch costs one rate-limit token per `tools/call` in it.
+10. `webcortex mcp-config` prints a reference to `WEBCORTEX_API_KEY`, not the key
+    (`--show-secrets` prints the old output).
+11. A failing MCP tool's `structuredContent.error` carries the route's own `message` (no longer
+    the whole response body) and gains `status`, and `retry_after` / `trace_id` when they apply.
+12. MCP tool calls are recorded in the audit trail (`tool_called` / `tool_refused`, with the
+    `surface` they came through).
+13. `webcortex check` exits 1 when an agent-surface problem is an error (a destructive tool
+    callable with no credential while auth is on, an input schema that is not an object, an
+    unresolved `$ref`).
+14. CRUD tools from `app.resource(..., tools=True)` declare `destructive` (create no; update and
+    delete yes).
+15. The built-in `fast` alias is `claude-haiku-4-5`, the undated alias of the
+    `claude-haiku-4-5-20251001` it named before: the same model. A cassette recorded against
+    the built-in `fast` fingerprints the concrete name, so it goes stale once (WC319); record
+    it again.
+16. The Anthropic provider still sends `anthropic-version: 2023-06-01`. `2026-10-21` is opt-in,
+    because it refuses `temperature`, `top_p` and `top_k` on every model (WebCortex sends
+    `temperature` whenever an app sets it); under it such a call fails before it is sent,
+    with WC101. Every other request and response field WebCortex uses is unaffected.
+17. An unhandled exception in a Python handler is still `WC002` with the message `internal error`,
+    and its error object now names the exception's class: `"type": "KeyError"`, on the HTTP route,
+    over MCP (`structuredContent.error`) and in the agent CLI's envelope. A failing surface error
+    also carries `capability` and `retryable` when the handler's error body sets them.
+18. **Every tool on the agent surfaces (MCP over HTTP and stdio, the CLI, the test client) now has
+    an output cap and a concurrency cap**: a result over `tool_max_output` (1 MiB) is `WC716`
+    rather than sent, and more than `tool_max_concurrent` (8) calls at once get `WC717`
+    (retryable). Raise them on `WebCortex(...)` or per tool (`max_output=`). Plain HTTP routes are
+    unaffected.
+19. **Results, resources, prompts and errors on the agent surfaces are cleaned**: declared secret
+    values become `[secret:NAME]`, credential-shaped text `[redacted]`, and invisible characters
+    (the Unicode tag block, bidi controls, zero-width characters, C0/C1 controls but newline and
+    tab) are removed; descriptions and titles lose the same characters. A tool that echoes control
+    characters back gets them back without them.
+20. Results of `open_world` tools, and every resource, carry `_meta["webcortex/untrusted"]` (and
+    `"untrusted": true` in the CLI envelope); `truncated` likewise when a tool opted in to it.
+21. A loopback-bound `ToolServer` (or an app with `allowed_hosts`) refuses a `Host` that does not
+    name this machine with 403 `WC731`; a `ToolServer` serves only MCP and health over HTTP.
+
+22. `app.upstream(...)` returns the upstream's handle (it returned `None`), and `headers=` values
+    may be `app.secret(...)` (sent, never published: the manifest lists the header names).
+
 ### Added
 
 - **MCP 2026-07-28**, served beside the handshake revisions (2025-11-25, 2025-06-18,
@@ -146,62 +207,6 @@ Built on 2.10.0, whose bridge and hot path are unchanged.
   - `usage.iterations` (fallback and compaction attempts) is summed, so every billed attempt
     is charged to the budget.
 
-### Changed
-
-1. The newest MCP revision is 2026-07-28; an `initialize` asking for an unknown revision is
-   answered with 2025-11-25 (was 2025-06-18).
-2. `destructiveHint` follows one rule (declared; read-only no; actuator or DELETE yes; an agent,
-   behaviour or flow by what it can reach) and is omitted when undeclared, so clients assume
-   `true`. Through 2.10 it was `true` only for actuators, so every DELETE route said `false`.
-3. Tool descriptors gain `title`, `outputSchema` (wrapped like `structuredContent` before
-   2026-07-28) and `_meta` (`webcortex/approval`, `actuator`, `op`, `destructive`, `examples`);
-   `requiresApproval` and `actuator` inside `annotations` are deprecated.
-4. A tool result that does not match its declared output schema is a WC321 error over MCP and
-   the CLI; `app.mcp(output_schemas=False)` restores the old behaviour.
-5. `tools/list` is paginated above `page_size` (default 200).
-6. `/mcp` accepts `webcortex:mcp` as well as `webcortex:admin`.
-7. `GET` and `DELETE` on `/mcp` answer 405 with `Allow: POST` (GET was a 200 info document).
-8. Agent, behaviour and flow tools called over MCP get `agent_timeout`; every MCP tool call now
-   has a time limit (`request_timeout` for the rest).
-9. A legacy JSON-RPC batch costs one rate-limit token per `tools/call` in it.
-10. `webcortex mcp-config` prints a reference to `WEBCORTEX_API_KEY`, not the key
-    (`--show-secrets` prints the old output).
-11. A failing MCP tool's `structuredContent.error` carries the route's own `message` (no longer
-    the whole response body) and gains `status`, and `retry_after` / `trace_id` when they apply.
-12. MCP tool calls are recorded in the audit trail (`tool_called` / `tool_refused`, with the
-    `surface` they came through).
-13. `webcortex check` exits 1 when an agent-surface problem is an error (a destructive tool
-    callable with no credential while auth is on, an input schema that is not an object, an
-    unresolved `$ref`).
-14. CRUD tools from `app.resource(..., tools=True)` declare `destructive` (create no; update and
-    delete yes).
-15. The built-in `fast` alias is `claude-haiku-4-5`, the undated alias of the
-    `claude-haiku-4-5-20251001` it named before: the same model. A cassette recorded against
-    the built-in `fast` fingerprints the concrete name, so it goes stale once (WC319); record
-    it again.
-16. The Anthropic provider still sends `anthropic-version: 2023-06-01`. `2026-10-21` is opt-in,
-    because it refuses `temperature`, `top_p` and `top_k` on every model (WebCortex sends
-    `temperature` whenever an app sets it); under it such a call fails before it is sent,
-    with WC101. Every other request and response field WebCortex uses is unaffected.
-17. An unhandled exception in a Python handler is still `WC002` with the message `internal error`,
-    and its error object now names the exception's class: `"type": "KeyError"`, on the HTTP route,
-    over MCP (`structuredContent.error`) and in the agent CLI's envelope. A failing surface error
-    also carries `capability` and `retryable` when the handler's error body sets them.
-18. **Every tool on the agent surfaces (MCP over HTTP and stdio, the CLI, the test client) now has
-    an output cap and a concurrency cap**: a result over `tool_max_output` (1 MiB) is `WC716`
-    rather than sent, and more than `tool_max_concurrent` (8) calls at once get `WC717`
-    (retryable). Raise them on `WebCortex(...)` or per tool (`max_output=`). Plain HTTP routes are
-    unaffected.
-19. **Results, resources, prompts and errors on the agent surfaces are cleaned**: declared secret
-    values become `[secret:NAME]`, credential-shaped text `[redacted]`, and invisible characters
-    (the Unicode tag block, bidi controls, zero-width characters, C0/C1 controls but newline and
-    tab) are removed; descriptions and titles lose the same characters. A tool that echoes control
-    characters back gets them back without them.
-20. Results of `open_world` tools, and every resource, carry `_meta["webcortex/untrusted"]` (and
-    `"untrusted": true` in the CLI envelope); `truncated` likewise when a tool opted in to it.
-21. A loopback-bound `ToolServer` (or an app with `allowed_hosts`) refuses a `Host` that does not
-    name this machine with 403 `WC731`; a `ToolServer` serves only MCP and health over HTTP.
-
 ### Security
 
 - **A redirect never carries a credential.** The agent CLI's `--url` mode, `webcortex mcp list |
@@ -258,6 +263,12 @@ shared core's tripwire (fixed in both projects). `test_parity_standalone.py` run
 shared with Jongo against the starter and matches Jongo's golden transcript on every exit status,
 `ok`, `untrusted`, error meaning, `capability` and `retryable`. The generated CLI accepts the
 hyphenated command form (`get-issue` for `get_issue`), as Jongo's does.
+`test_standalone_http_fuzz.py` sends seeded raw requests to `mcp serve --http` (Host spellings,
+a duplicate Host, absolute-form targets, h2c upgrades, credential variants): the tool runs only
+with the token and a Host naming this machine, every error body has a code, and the server
+survives. It found that a server whose stderr is an undrained pipe stops answering after a few
+hundred refused requests (one log line each); documented under what is not protected.
+`test_definitions_lock.py` covers the digest, the lock and the manifest's `definitions`.
 
 New: `test_agent_surfaces_api.py`, `test_mcp_protocol.py`, `test_mcp_reach.py`,
 `test_mcp_testclient.py`, `test_mcp_stdio.py`, `test_mcp_progress.py`, `test_mcp_cli.py`,
