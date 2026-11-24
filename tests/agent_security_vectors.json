@@ -1,6 +1,6 @@
 {
  "vectors_version": 1,
- "core_sha256": "47dee3e2dc40c7fce6697342679049e131be13b1b5b5376de82c9ac0ff917ef6",
+ "core_sha256": "ccf19ac4725c80d5228bbd19d2270161c43c22303dda07da99388d1ebbbf8cbe",
  "lint_sha256": null,
  "install_sha256": null,
  "about": "Shared conformance vectors for the guard core (PLAN-shared 8.1). Identical bytes in Jongo and WebCortex. Every refusal names the stable (kind, reason) the core raises; each framework maps them to its own codes.",

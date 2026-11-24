@@ -102,7 +102,8 @@ def _scrub_detail(detail: dict) -> dict:
 
 _CREDENTIAL_URL = re.compile(r"(://[^:/@\s]*:)[^@\s]*@")
 _AUTH_HEADER = re.compile(r"(?i)\b((?:proxy-)?authorization[\"']?\s*[:=]\s*[\"']?)(?:(bearer|basic|token|digest)\s+)?"
-                          r"(?!\[(?:redacted|secret:))[^\s,;\"'}]+")
+                          r"(?!\[(?:redacted|secret:)|(?:bearer|basic|token|digest)\s+\[(?:redacted|secret:))"
+                          r"[^\s,;\"'}]+")
 _BEARER = re.compile(r"(?i)\b(bearer|basic)\s+(?!\[(?:redacted|secret:))[A-Za-z0-9._~+/=:-]{6,}")
 _SECRET_PARAM = re.compile(r"(?i)(?<!\[)\b((?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|"
                            r"client[_-]?secret|token|secret|password|passwd|pwd|signature|sig|x-api-key)"
@@ -241,7 +242,7 @@ class Secret:
                     except OSError:
                         value, source = None, "file_unreadable"
             self._value, self._source, self._loaded = (value or None), source, True
-            if value:
+            if value and not _PLACEHOLDERS.match(value.strip()):  # a placeholder isn't a secret: don't scrub it
                 REDACTOR.add(self.name, value)
                 stripped = value.strip()
                 if stripped != value:

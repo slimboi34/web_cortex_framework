@@ -131,6 +131,15 @@ def test_redaction(case):
         assert len(shown) <= case["limit"]
 
 
+@pytest.mark.parametrize("case", VECTORS["redaction"], ids=lambda c: c["text"][:40])
+def test_redaction_is_idempotent(case):
+    redactor = core.Redactor()
+    for name, value in case["secrets"].items():
+        redactor.add(name, value)
+    once = redactor.scrub(case["text"])
+    assert redactor.scrub(once) == once
+
+
 @pytest.mark.parametrize("case", VECTORS["invisible"], ids=lambda c: c["text"].encode("unicode_escape").decode()[:40])
 def test_strip_invisible(case):
     assert core.strip_invisible(case["text"]) == case["expected"]

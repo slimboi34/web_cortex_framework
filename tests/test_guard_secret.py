@@ -54,6 +54,8 @@ def test_unusable_values(monkeypatch, value, problem):
         monkeypatch.setenv("GUARD_T4_TOKEN", value)
     secret = core.Secret("GUARD_T4_TOKEN")
     assert secret.problem() == problem
+    if problem == "placeholder":
+        assert value not in core.REDACTOR.names() and core.redact(f"x {value} y") == f"x {value} y"
     with pytest.raises(core.GuardError) as caught:
         secret.reveal()
     assert (caught.value.kind, caught.value.reason) == ("secret", problem)
