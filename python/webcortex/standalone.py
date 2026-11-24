@@ -236,9 +236,9 @@ def serve(app: Any, opts: dict, *, prog: str) -> int:
                       "Set them in the environment the client starts the server with, or pass --env-file PATH "
                       "(a 0600 file of KEY=VALUE lines).", exit=8)
     if app._policy.enforce == "strict":
-        from .guard import _core
+        from .app import _install_tripwire
 
-        _core.install_tripwire()
+        _install_tripwire()
     if opts.get("http"):
         host, port = prepare_http(app, opts, offered)
         if opts.get("no-token"):

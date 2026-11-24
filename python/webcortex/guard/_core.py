@@ -48,6 +48,7 @@ import ssl
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -2101,8 +2102,6 @@ def _under_write_root(policy: Policy, path) -> bool:
     if "__pycache__" in (os.path.basename(real), os.path.basename(os.path.dirname(real))):
         return True  # an import inside the call writing its bytecode cache
     allowed = [r.path for r in policy.roots.values() if r.write]
-    import tempfile
-
     allowed.append(os.path.realpath(tempfile.gettempdir()))
     return any(real == base or real.startswith(base.rstrip(os.sep) + os.sep) for base in allowed)
 
@@ -2141,6 +2140,16 @@ def _hook(event: str, args) -> None:
     policy = state.policy
     if policy is None or policy.enforce != "strict":
         return
+    # Anything the hook itself does (the first tempfile.gettempdir() creates a probe file, under a
+    # lock that isn't reentrant) must not come back into the hook: that would deadlock.
+    token = _TRUSTED.set(True)
+    try:
+        _judge(state, policy, event, args)
+    finally:
+        _TRUSTED.reset(token)
+
+
+def _judge(state: _Scope, policy: Policy, event: str, args) -> None:
     if event in ("socket.getaddrinfo",):
         host, port = args[0], args[1]
         host = host.decode("idna") if isinstance(host, bytes) else host

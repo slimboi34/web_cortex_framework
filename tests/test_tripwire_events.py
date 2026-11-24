@@ -253,3 +253,21 @@ def test_the_message_says_it_is_not_a_sandbox(tmp_path):
     with core.scope(strict()):
         error = tripped(open, tmp_path / "x.txt", "w")
     assert "not a sandbox" in str(error)
+
+
+def test_the_first_temp_dir_lookup_inside_a_call_does_not_deadlock(tmp_path):
+    """Found by the adversarial tests: in a fresh process, tempfile.gettempdir() creates a probe file
+    under a lock that isn't reentrant; the hook asking for it while judging a write must not recurse."""
+    import subprocess
+
+    code = ("import tempfile; assert tempfile.tempdir is None\n"
+            "from webcortex.guard import _core as core\n"
+            "core.install_tripwire()\n"
+            "with core.scope(core.Policy(enforce='strict')):\n"
+            "    try:\n"
+            f"        open({str(tmp_path / 'x.txt')!r}, 'w')\n"
+            "    except core.GuardError as exc:\n"
+            "        print(exc.reason)\n")
+    env = {k: v for k, v in os.environ.items() if k not in ("TMPDIR", "TEMP", "TMP")}
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30, env=env)
+    assert done.stdout.strip() == "tripwire", done.stderr

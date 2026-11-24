@@ -3248,7 +3248,7 @@ class _CallContext:
             # this call: a connection, program or file write the app does not declare
             # is refused, WC719. A tripwire, not a sandbox.
             if not _guard._core.tripwire_installed():
-                _guard._core.install_tripwire()
+                _install_tripwire()
             self._scope = _guard.scope(app._policy)
             self._state = self._scope.__enter__()
         return self
@@ -3264,6 +3264,16 @@ class _CallContext:
         if violation is not None and not isinstance(exc, _guard.GuardError):
             raise violation
         return False
+
+
+def _install_tripwire() -> None:
+    """Install the shared core's audit hook, priming ``tempfile.gettempdir()`` first: the hook
+    asks it for the temp directory, and its first call writes a probe file, which re-enters the
+    hook and deadlocks on tempfile's own lock (filed in SHARED_CHANGE_REQUESTS)."""
+    import tempfile
+
+    tempfile.gettempdir()
+    _guard._core.install_tripwire()
 
 
 def _in_call_context(app: "WebCortex", fn: Callable, timeout: float | None, max_output: int | None) -> Callable:
