@@ -622,6 +622,15 @@ through one choke point, `crates/webcortex-core/src/surface.rs`.
 | Untrusted data never reaches descriptions | names, titles, descriptions, `instructions` and schemas come from source code; control characters are stripped; no dynamic resource lists; progress carries step numbers and tool names only | `test_mcp_progress.py` |
 | Header and era confusion | 2026-07-28 requests must mirror method and name in headers (WC221); unknown revisions are WC220; every malformed message gets a coded JSON-RPC error | `test_mcp_protocol.py`, `proptest_fuzz.rs::mcp_any_message_gets_a_coded_answer` |
 
+**Fixed before release** (found by building a standalone tool server with the 2.11 branch; each
+has a repro that failed before the fix and a regression test):
+
+- The CLI's own HTTP requests (`--url` remote mode, `webcortex mcp ... --url`, and the operator
+  commands `status`, `trace`, `halt`, `release` and `doctor`) followed redirects with
+  `urllib`'s default opener, sending the API key, bearer token or admin key to whatever host a
+  3xx named. They now refuse every redirect (WC108) and name its origin; the credential goes only
+  to the URL given (`webcortex/_http.py`; `test_mcp_cli.py`).
+
 **Trust statement for in-process surfaces.** The stdio server and the agent CLI without `--url`
 run with the operating-system user's authority: they hold the app's secrets and database already,
 and whoever can run them can import the module and call the function. Scopes, `--yes` and the

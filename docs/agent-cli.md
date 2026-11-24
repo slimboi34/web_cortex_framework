@@ -142,6 +142,8 @@ By default the app runs **in this process**: no server is needed.
 `--url URL` (or `WEBCORTEX_URL`) talks to the running app over MCP instead: the app's base URL or
 its MCP endpoint. The server enforces everything; `list` and `--help` show exactly what that
 credential can call. Same flags, same output, same exit codes: a test runs one script both ways.
+A redirect is never followed: the key or token goes only to the URL given, and an answer that
+redirects is WC108, exit 7, naming the origin it pointed at.
 
 ## AGENTS.md
 

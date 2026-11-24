@@ -127,6 +127,17 @@ Built on 2.10.0, whose bridge and hot path are unchanged.
     `temperature` whenever an app sets it); under it such a call fails before it is sent,
     with WC101. Every other request and response field WebCortex uses is unaffected.
 
+### Security
+
+- **A redirect never carries a credential.** The agent CLI's `--url` mode, `webcortex mcp list |
+  call | read | prompt --url`, and the operator commands that send the admin key (`webcortex
+  status`, `trace`, `halt`, `release`, `doctor` against a running app) used `urllib`'s default
+  opener, which follows a 3xx to any host and copies `x-api-key` and `Authorization` across: a
+  server, or anything on the path to it, could hand the credential to a third party with one
+  `Location` header. A redirect is now WC108, naming the origin it pointed at (exit 7 from the
+  agent CLI), and nothing is sent there. The operator commands had done this since 2.2 (`halt`,
+  `release`) and 2.5 (`status`, `doctor`).
+
 ### Known limits
 
 - No OAuth resource-server mode: clients authenticate with an API key or a bearer JWT.

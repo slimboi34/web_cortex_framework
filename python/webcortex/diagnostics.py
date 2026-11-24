@@ -114,9 +114,12 @@ def operator_credential(key: str | None = None) -> str | None:
 
 
 def _get_json(url: str, key: str | None, timeout: float) -> tuple[int, Any]:
+    from ._http import urlopen
+
     req = urllib.request.Request(url, headers={"accept": "application/json", **credential_headers(key)})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as res:
+        # Never follows a redirect: the operator's key goes to this URL only.
+        with urlopen(req, timeout=timeout) as res:
             try:
                 return res.status, json.loads(res.read() or b"null")
             except ValueError:

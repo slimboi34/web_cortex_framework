@@ -364,8 +364,10 @@ def _control(app: Any, method: str, path: str, body: dict | None = None,
         req.add_header(name, value)
     not_webcortex = ("Check --url (or WEBCORTEX_HOST/WEBCORTEX_PORT) points at the running WebCortex app, "
                      "without a path.")
+    from ._http import urlopen
+
     try:
-        with urllib.request.urlopen(req, timeout=5) as res:
+        with urlopen(req, timeout=5) as res:  # never follows a redirect with the operator's key
             raw = res.read()
     except urllib.error.HTTPError as e:
         raw = e.read().decode(errors="replace")

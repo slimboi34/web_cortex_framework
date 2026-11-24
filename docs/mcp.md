@@ -212,7 +212,9 @@ in the file and a `.bak` of it, and refuses to replace a different entry of the 
 custom connector in its settings, not in the file. `--dry-run` writes nothing.
 
 `webcortex mcp list | call | read | prompt` speak JSON-RPC from the command line, in-process or to
-a running app with `--url`, and print the protocol's own result.
+a running app with `--url`, and print the protocol's own result. `--url` names the endpoint
+itself: an answer that redirects is an error (WC108) that names where it pointed, and nothing is
+sent there, so the key or token goes only to the URL given.
 
 ## Testing
 

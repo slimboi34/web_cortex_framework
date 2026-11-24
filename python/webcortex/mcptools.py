@@ -106,15 +106,24 @@ class RemoteMCP:
         named = p.get("uri") if method == "resources/read" else p.get("name")
         if method in ("tools/call", "prompts/get", "resources/read") and isinstance(named, str):
             headers["Mcp-Name"] = _header_value(named)
+        from ._http import RedirectRefused, origin, urlopen
+
         req = urllib.request.Request(self.url, data=json.dumps(msg).encode(), method="POST", headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as res:
+            with urlopen(req, timeout=self.timeout) as res:
                 if (res.headers.get("content-type") or "").startswith("text/event-stream"):
                     return self._sse(res, on_progress)
                 raw = res.read()
                 status = res.status
         except urllib.error.HTTPError as e:
             raw, status = e.read(), e.code
+        except RedirectRefused as e:
+            # Never followed: the key and the token go to the URL given and
+            # nowhere else (a redirect could hand them to any host).
+            raise MCPTransportError("WC108", f"the MCP endpoint {self.url} answered with a redirect to "
+                                             f"{origin(e.location)}, which is not followed",
+                                    "--url must name the endpoint itself; credentials are sent only to the "
+                                    "URL given.", status=e.status) from None
         except (urllib.error.URLError, OSError) as e:
             reason = getattr(e, "reason", e)
             if isinstance(reason, TimeoutError) or "timed out" in str(reason):

@@ -189,3 +189,87 @@ def test_list_and_call_against_a_served_app(project, capsys):
         assert code == 1 and "WC603" in err
     code, _, err = _run(capsys, "mcp", "list", "--url", "http://127.0.0.1:9")
     assert code == 1 and "WC108" in err
+
+
+# ----------------------------------------------------------------------
+# Tier 0 (2.11.0, before release): remote mode never follows a redirect, and
+# a module target is never turned into an invented file path.
+# ----------------------------------------------------------------------
+
+
+@pytest.fixture
+def redirecting():
+    """Two local servers: the first answers every request with a 302 to the
+    second, which records whatever reaches it."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from mcp_helpers import free_port
+
+    got: list[dict] = []
+    servers = []
+
+    def start(other):
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _h(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if other is None:
+                    got.append({"path": self.path, "authorization": self.headers.get("Authorization"),
+                                "x-api-key": self.headers.get("x-api-key")})
+                    body = b'{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                else:
+                    body = b""
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{other}/stolen")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = do_POST = _h
+
+        srv = HTTPServer(("127.0.0.1", free_port()), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        servers.append(srv)
+        return srv.server_address[1]
+
+    second = start(None)
+    first = start(second)
+    yield f"http://127.0.0.1:{first}", f"127.0.0.1:{second}", got
+    for s in servers:
+        s.shutdown()
+        s.server_close()
+
+
+@pytest.mark.parametrize("credential", ["token", "key"])
+def test_agent_cli_remote_mode_never_follows_a_redirect(redirecting, capsys, monkeypatch, credential):
+    from webcortex import agentcli
+
+    base, second, got = redirecting
+    monkeypatch.setenv("REMOTE_TOKEN", "remote-bearer-SECRET-0123456789")
+    monkeypatch.setenv("WEBCORTEX_API_KEY", "wc-key-SECRET-0123456789")
+    argv = ["list", "--url", base + "/mcp"] + (["--token-env", "REMOTE_TOKEN"] if credential == "token" else [])
+    code = agentcli.main(None, argv, prog="t")
+    out = json.loads(capsys.readouterr().out)
+    assert got == [], "the redirect target received a request"
+    assert code == 7 and out["error"]["code"] == "WC108"
+    assert f"redirect to http://{second}" in out["error"]["message"] and "not followed" in out["error"]["message"]
+    assert "SECRET" not in json.dumps(out)
+
+
+def test_framework_cli_remote_and_operator_commands_never_follow_a_redirect(redirecting, capsys, monkeypatch):
+    base, _, got = redirecting
+    monkeypatch.setenv("REMOTE_TOKEN", "remote-bearer-SECRET-0123456789")
+    monkeypatch.setenv("WEBCORTEX_API_KEY", "wc-admin-SECRET-0123456789")
+    for argv in (["mcp", "list", "--url", base + "/mcp", "--token-env", "REMOTE_TOKEN"],
+                 ["status", "--url", base], ["halt", "--url", base, "--reason", "x"],
+                 ["trace", "--url", base]):
+        code = cli.main(argv)
+        captured = capsys.readouterr()
+        assert code != 0, argv
+        assert "WC108" in captured.out + captured.err, argv
+    assert got == [], "the redirect target received a request"
