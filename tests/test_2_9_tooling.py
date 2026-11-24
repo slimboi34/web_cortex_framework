@@ -564,7 +564,7 @@ def test_mcp_config_prints_a_command_a_shell_reads_as_written(tmp_path, monkeypa
     monkeypatch.chdir(tmp_path)
     key = "k$(id)`whoami`'\"x"
     monkeypatch.setenv("WEBCORTEX_API_KEY", key)
-    assert cli.main(["mcp-config"]) == 0
+    assert cli.main(["mcp-config", "--show-secrets"]) == 0
     out = capsys.readouterr().out
     config = json.loads(out.partition("\n# Claude Code")[0])
     assert list(config["mcpServers"]) == ["My-Shop-touch-PWNED"]
