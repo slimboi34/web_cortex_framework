@@ -554,6 +554,7 @@ def _write_lock_for(server: Path, lock: Path) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
+    args._process_entry = argv is None  # the console script, not a call from Python
     try:
         try:
             return _run(parser, args)
@@ -1142,7 +1143,12 @@ def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         return _cmd_mcp(args)
 
     if args.command in ("cli", "agents-md"):
-        return _cmd_agent_cli(args)
+        code = _cmd_agent_cli(args)
+        if getattr(args, "_process_entry", False):
+            from .agentcli import seal_stdout
+
+            seal_stdout()  # until exit (review round 3, J5)
+        return code
 
     if args.command == "explain":
         return _cmd_explain(args)

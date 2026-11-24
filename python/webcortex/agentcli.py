@@ -1023,6 +1023,22 @@ def _content_text(result: dict) -> str:
     return "\n".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text")
 
 
+def seal_stdout() -> None:
+    """For a process whose stdout carried the CLI's envelope: from now until exit, descriptor 1
+    and ``sys.stdout`` point at stderr, so an atexit handler a tool module registered on import
+    cannot write a second, forged envelope (review round 3, J5). Process entries only (a console
+    script's ``main``), never a library call to ``app.cli()``, whose caller owns stdout."""
+    try:
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
+    try:
+        os.dup2(2, 1)
+    except (OSError, ValueError):
+        pass
+    sys.stdout = sys.stderr
+
+
 class _stdout_to_stderr:
     """Descriptor 1 and ``sys.stdout`` point at stderr for the duration (and back after), so a
     tool running in this process cannot write what looks like the CLI's envelope."""

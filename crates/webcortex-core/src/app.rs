@@ -190,10 +190,15 @@ impl Drop for PeerSlot {
     }
 }
 
-/// An IPv4 peer is one peer however it arrived (`::ffff:a.b.c.d` on a dual-stack bind).
+/// The peer an address belongs to: an IPv4 address itself (also when it arrives as
+/// `::ffff:a.b.c.d` on a dual-stack bind), an IPv6 address's /64, which one host usually holds
+/// whole (review round 3, K1: one host rotating addresses within its /64 was many peers).
 fn peer_key(ip: std::net::IpAddr) -> std::net::IpAddr {
     match ip {
-        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(ip),
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & !((1u128 << 64) - 1))),
+        },
         v4 => v4,
     }
 }
@@ -2291,6 +2296,17 @@ mod tests {
         assert!(admit("::1").is_some(), "another peer is not");
         drop(a);
         assert!(admit("127.0.0.1").is_some(), "a place comes back when a connection ends");
+    }
+
+    #[test]
+    fn ipv6_peers_are_counted_by_their_64() {
+        // Review round 3 (K1): an IPv6 host holds a whole /64, so one peer is one /64.
+        let count = Arc::new(PeerCount { cap: 2, open: Default::default() });
+        let admit = |ip: &str| count.admit(ip.parse().unwrap());
+        let _a = admit("2001:db8:1:2::1").unwrap();
+        let _b = admit("2001:db8:1:2:ffff::9").expect("same /64, second place");
+        assert!(admit("2001:db8:1:2:abcd::1").is_none(), "a third address in the same /64 is the same peer");
+        assert!(admit("2001:db8:1:3::1").is_some(), "the next /64 is another peer");
     }
 
     #[test]

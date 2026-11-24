@@ -1384,7 +1384,11 @@ def delete_task(id: int) -> dict:
 
 
 def main() -> None:
-    raise SystemExit(app.cli(prog="{script}"))
+    from webcortex.agentcli import seal_stdout
+
+    code = app.cli(prog="{script}")
+    seal_stdout()  # stdout carried the envelope: nothing else may follow it
+    raise SystemExit(code)
 
 
 if __name__ == "__main__":

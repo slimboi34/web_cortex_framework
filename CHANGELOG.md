@@ -209,6 +209,13 @@ Changed comes first: items 18 to 22 change what an existing app's tools return o
 
 ### Security
 
+- **Review round 3, WebCortex items.**
+  - The per-peer connection cap keys IPv6 peers by /64.
+  - The standalone redacting stream holds a partial line until its newline, 8 KiB or exit, even
+    across `flush()`.
+  - The docs list exactly what is not redacted.
+  - A console-script CLI keeps descriptor 1 on stderr after printing its envelope, so a tool
+    module's atexit handler can't forge a second one.
 - **Review round 2, shared guard (Jongo 08e3c70, re-synced byte for byte).**
   - sqlite: an ATTACH or VACUUM INTO whose filename is an expression is denied.
   - The invisible set is every Default_Ignorable_Code_Point.

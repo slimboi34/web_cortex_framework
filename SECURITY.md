@@ -739,6 +739,19 @@ The Rust side follows the same vectors:
   `quote(safe="")` does;
 - the new metadata addresses.
 
+**Review round 3 (2.11), WebCortex items.** Repros are in `test_review_round3.py` and in
+`app.rs` (`ipv6_peers_are_counted_by_their_64`).
+- **K1 (reproduced, fixed):** the per-peer cap counted each IPv6 address separately. It now keys
+  IPv6 by /64; IPv4 keeps one key per address, and IPv4-mapped addresses fold into IPv4.
+- **K2 (reproduced, fixed):** the redacting stream wrote out a partial line on `flush()`, so a
+  secret written in two pieces left the process whole. A partial line is now held until a
+  newline, 8 KiB or exit (an atexit handler writes it).
+- **K3:** the docs list every write that is not redacted (tool-servers.md, "Not redacted").
+- **J5 (reproduced, fixed):** a tool module's atexit handler could write a forged envelope after
+  the CLI restored descriptor 1. Process entries (a ToolServer's `main`, the starters' `main`,
+  `webcortex cli`) now keep descriptor 1 and `sys.stdout` on stderr after the envelope, until
+  exit.
+
 **Review round 2 (2.11): the shared guard, re-synced.** `_core.py` and `_lint.py` and the vectors
 are Jongo's round-2 re-freeze (08e3c70), byte-identical. Changes:
 - **ATTACH:** an ATTACH whose filename is an expression is denied, as is VACUUM INTO, and

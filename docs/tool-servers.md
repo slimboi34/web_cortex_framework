@@ -91,7 +91,7 @@ shapes the answer, combines calls or reads files.
 | `app.upstream(name, base_url, bearer=, redirects=0, allow_private=False, allow_http=False, ca_file=None)` | `acme.get/post/put/patch/delete("/path/{id}", id=..., params=, json=)` | any other origin (WC701); private, loopback, link-local or metadata addresses, after resolution, every answer checked (WC702); redirects unless `redirects=N`, and credentials never cross an origin change (WC703); responses over the smaller of `max_response_bytes` and the tool's `max_output` (WC217); non-2xx answers become WC706 with the status mapped (401/403 exit 4, 404 exit 3, 429 exit 6) |
 | `app.files(name, path, write=False, max_bytes=1 MiB, symlinks=False, create=False)` | `data.read_text(name)`, `read_bytes`, `write_text`, `write_bytes`, `list`, `exists`, `open`, `resolve` | `..`, absolute paths, drives, streams, `~` and reserved names (WC707); symbolic links unless `symlinks=True` (and then only links that stay inside), FIFOs, devices and other mounts (WC708); files over `max_bytes` (WC709); any write without `write=True` (WC710). On POSIX each component is opened with `O_NOFOLLOW` relative to the one before, so a link swapped in after a check cannot redirect the read |
 | `app.program(name, path=None)` | `git.run("log", "-n", "5")` | anything but a list of arguments: there is no shell (WC711); an undeclared program; it runs with a rebuilt environment, its process group killed at the timeout or past `max_output` (WC712) |
-| `app.secret(NAME, required=True, min_length=8)` | `token.reveal()` | a missing, short or placeholder value (WC106, exit 8); it never prints, cannot be pickled, and its value (and its URL-encoded, hex, JSON-escaped and base64 forms, base64 at any offset as in a Basic credential) is scrubbed from every result, error, resource (binary ones too) and, standalone, from what tool code writes to stderr or logs; a value reloaded later (`token.reload()`, a rotated `NAME_FILE`) is scrubbed from then on. Not covered: transformed copies (reversed, upper-cased, split across fields) and a C extension writing to descriptor 2 |
+| `app.secret(NAME, required=True, min_length=8)` | `token.reveal()` | a missing, short or placeholder value (WC106, exit 8); it never prints, cannot be pickled, and its value (and its URL-encoded, hex, JSON-escaped and base64 forms, base64 at any offset as in a Basic credential) is scrubbed from every result, error, resource (binary ones too) and, standalone, from what tool code writes to stderr or logs; a value reloaded later (`token.reload()`, a rotated `NAME_FILE`) is scrubbed from then on. Not covered: transformed copies (reversed, split across fields) and the writes listed under [Not redacted](#not-redacted) |
 | `app.capabilities(strict=True)` | the tripwire | see below |
 
 Declarations are made at module level; one made inside a tool call is WC700. A refusal says what
@@ -313,6 +313,25 @@ new refusals or defaults, does not install itself under your users.
 | Destructive actions without consent | `destructive=True`, `--yes` on the CLI, annotations over MCP, approval gates |
 | Resource exhaustion | time, output, concurrency and size caps |
 | No record of what an agent did | the audit log |
+
+## Not redacted
+
+Standalone, what tool code writes with `print()`, `sys.stdout`, `sys.stderr`, `sys.__stdout__`,
+`sys.__stderr__` and `logging` passes the redactor a line at a time; a partial line is held until
+its newline, 8 KiB or exit, even across `flush()`, so a secret written in pieces is masked whole.
+Results, errors, resources and prompts are cleaned in the runtime. These are **not** redacted:
+
+- `os.write(1, ...)` and `os.write(2, ...)`: raw writes to the descriptors (over stdio and in the
+  CLI, descriptor 1 points at stderr while a tool runs, so they can't reach the protocol or the
+  envelope, but they are not scrubbed);
+- `sys.stdout.buffer` and `sys.stderr.buffer`, the byte streams under the text streams;
+- a duplicate of descriptor 1 or 2 (`os.fdopen(1, "w")`, `os.dup(2)`), or a file opened on
+  `/dev/stdout` or `/dev/stderr`;
+- C extensions and `ctypes` writing to a descriptor themselves;
+- child processes: a declared program's captured output is returned to the tool, and is cleaned
+  only if the tool returns it as a result; anything a child writes straight to an inherited
+  descriptor is not;
+- transformed copies of a secret (reversed, upper-cased, split across fields or messages).
 
 ## What is not protected
 

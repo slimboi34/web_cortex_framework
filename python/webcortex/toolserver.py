@@ -127,7 +127,10 @@ class ToolServer(WebCortex):
     def main(self, argv: Sequence[str] | None = None) -> NoReturn:
         """The console-script entry: ``[project.scripts] acme = "acme_tools.server:main"``.
         Standalone: what tool code writes to stderr or logs is redacted (``redact_stdio``)."""
+        from .agentcli import seal_stdout
         from .standalone import redact_stdio
 
         redact_stdio()
-        raise SystemExit(self.cli(argv))
+        code = self.cli(argv)
+        seal_stdout()  # until exit: an atexit handler can't add to the envelope (review round 3, J5)
+        raise SystemExit(code)

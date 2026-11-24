@@ -230,8 +230,12 @@ class _RedactingStream:
     """``sys.stderr`` (and, over stdio, ``sys.stdout``) while a tool server runs: what tool code
     writes goes out a line at a time through the shared redactor, via the runtime's
     non-blocking log writer (decision D2; review round 1: ``print(token, file=sys.stderr)``
-    and ``logging`` wrote the raw secret). A C extension writing to descriptor 2 directly is
-    not covered."""
+    and ``logging`` wrote the raw secret). A partial line is held until a newline, 8 KiB or exit,
+    even across ``flush()``, so a secret written in two pieces is masked whole (review round 3,
+    K2). What is not covered is listed in docs/tool-servers.md ("not redacted")."""
+
+    #: A partial line longer than this goes out without waiting for its newline.
+    HOLD = 8192
 
     def __init__(self, raw: Any) -> None:
         import threading
@@ -259,12 +263,16 @@ class _RedactingStream:
             if "\n" in self._buf:
                 head, _, self._buf = self._buf.rpartition("\n")
                 self._emit(head + "\n")
-            if len(self._buf) > 65536:
+            if len(self._buf) > self.HOLD:
                 text, self._buf = self._buf, ""
                 self._emit(text)
         return len(s)
 
     def flush(self) -> None:
+        """Holds a partial line: written at its newline, at 8 KiB, or at exit (``close``)."""
+
+    def close(self) -> None:
+        """Write what is held (at exit; registered with atexit by :func:`redact_stdio`)."""
         with self._lock:
             text, self._buf = self._buf, ""
         if text:
@@ -284,7 +292,12 @@ def redact_stdio() -> None:
 
     if isinstance(sys.stderr, _RedactingStream):
         return
+    import atexit
+
     sys.stderr = _RedactingStream(sys.stderr)
+    # Registered after the log writer's own flush, so it runs before it: a held partial line is
+    # handed to the writer, then written.
+    atexit.register(sys.stderr.close)
     # Code that reaches for the original streams gets the wrapper too (review round 2, J2): over
     # stdio Python's stdout is the protocol's descriptor and in the CLI it is the envelope's, so
     # what tool code writes to sys.__stdout__ goes to stderr, redacted, like a print().
