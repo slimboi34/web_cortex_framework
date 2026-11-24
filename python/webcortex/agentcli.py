@@ -71,10 +71,14 @@ GLOBAL_VALUE_FLAGS = ("--url", "--key", "--token-env", "--scopes", "--output", "
 GLOBAL_BOOL_FLAGS = ("--json", "--text", "--raw", "--dry-run", "--yes", "-y", "--progress", "--quiet",
                      "--help", "-h", "--version", "--write", "--stdio")
 
-#: Global flags a tool's own argument of the same name takes over for that
-#: command (``--text`` for a ``text`` parameter). The rest always stay global.
-SHADOWABLE = frozenset({"text", "raw", "quiet", "progress", "key", "url", "scopes", "timeout", "output",
-                        "write", "file", "stdio", "version"})
+#: Argument names a tool cannot have as a plain ``--flag``, because the flag
+#: is the CLI's own: such an argument is ``--arg-NAME`` (``--arg-text``), and
+#: ``webcortex check`` warns. (``--write``, ``--file`` and ``--stdio`` belong
+#: to ``agents-md`` and ``mcp`` only, so a tool may use those names.)
+GLOBAL_NAMES = frozenset(_n.lstrip("-").replace("-", "_") for _n in
+                         ("--url", "--key", "--token-env", "--scopes", "--output", "--timeout", "--input",
+                          "--input-text", "--json", "--text", "--raw", "--dry-run", "--yes", "--progress",
+                          "--quiet", "--help", "--version"))
 
 MARK_START = "<!-- webcortex:agent-surfaces:start -->"
 MARK_END = "<!-- webcortex:agent-surfaces:end -->"
@@ -127,7 +131,7 @@ def _hint(code: str) -> str:
 class Args:
     """argv split into the command words, global options and tool flags."""
 
-    def __init__(self, argv: list[str], shadow: frozenset = frozenset()) -> None:
+    def __init__(self, argv: list[str]) -> None:
         self.raw = list(argv)
         self.words: list[str] = []
         self.opts: dict[str, Any] = {}
@@ -142,14 +146,14 @@ class Args:
                 rest_positional = True
             elif a.startswith("-") and a != "-":
                 name, eq, value = a.partition("=")
-                if _norm(name) not in shadow and name in GLOBAL_VALUE_FLAGS:
+                if name in GLOBAL_VALUE_FLAGS:
                     if not eq:
                         if i + 1 >= len(argv):
                             raise CLIFailure("WC110", f"{name} needs a value")
                         i += 1
                         value = argv[i]
                     self.opts[name.lstrip("-")] = value
-                elif _norm(name) not in shadow and name in GLOBAL_BOOL_FLAGS:
+                elif name in GLOBAL_BOOL_FLAGS:
                     if eq:
                         raise CLIFailure("WC110", f"{name} takes no value")
                     self.opts[{"-y": "yes", "-h": "help"}.get(name, name.lstrip("-"))] = True
@@ -181,6 +185,13 @@ def _is_number(s: str) -> bool:
 
 def _norm(name: str) -> str:
     return name.lstrip("-").replace("-", "_")
+
+
+def _flag(prop: str) -> str:
+    """The flag for an argument: ``--name``, or ``--arg-name`` when ``--name``
+    is one of the CLI's own."""
+    dashed = prop.replace("_", "-")
+    return f"--arg-{dashed}" if _norm(prop) in GLOBAL_NAMES else f"--{dashed}"
 
 
 def _types(schema: dict) -> set[str]:
@@ -260,12 +271,18 @@ def build_arguments(tool: dict, args: Args) -> dict:
     lists: dict[str, list] = {}
     for flag, value in args.flags:
         name = _norm(flag)
+        if name.startswith("arg_") and name[4:] in by_norm:
+            name = name[4:]  # --arg-NAME: an argument named like a global flag
+        elif name.startswith("no_arg_") and name[7:] in by_norm:
+            name = "no_" + name[7:]
         negated = False
         if name not in by_norm and name.startswith("no_") and name[3:] in by_norm:
             name, negated = name[3:], True
         key = by_norm.get(name)
+        if key is not None and _norm(key) in GLOBAL_NAMES and not _norm(flag).startswith(("arg_", "no_arg_")):
+            key = None  # the plain flag is the CLI's own (it never gets here); be explicit
         if key is None:
-            choices = [f"--{k.replace('_', '-')}" for k in props]
+            choices = [_flag(k) for k in props]
             close = difflib.get_close_matches(flag if flag.startswith("--") else "--" + flag, choices, n=1)
             hint = f"Did you mean {close[0]}? " if close else ""
             raise CLIFailure("WC110", f"{tool['name']} has no flag {flag}",
@@ -451,7 +468,7 @@ class Program:
 
     def emit_result(self, result: Any, **extra: Any) -> None:
         if self.args.opt("raw"):
-            _write((_line(result) if self.json or not isinstance(result, str) else result) + "\n")
+            _write((result if isinstance(result, str) else _line(result)) + "\n")
             return
         self.emit({"ok": True, **extra, "result": result},
                   text=result if isinstance(result, str) else json.dumps(result, indent=2, ensure_ascii=False))
@@ -493,7 +510,8 @@ class Program:
         if cmd == "schema":
             return self.schema(rest[0] if rest else None)
         if cmd == "manifest":
-            self.emit(self.manifest(), text=json.dumps(self.manifest(), indent=2))
+            m = self.manifest()
+            self.emit({"ok": True, "result": m}, text=json.dumps(m, indent=2))
             return 0
         if cmd == "agents-md":
             return self.agents_md()
@@ -559,9 +577,9 @@ class Program:
         words = [*shlex.split(self.prog), t["name"] if t["name"] not in RESERVED else f"call {t['name']}"]
         props = (t.get("inputSchema") or {}).get("properties") or {}
         for k, v in ex.items():
-            flag = "--" + k.replace("_", "-")
+            flag = _flag(k)
             if isinstance(v, bool) and _types(props.get(k) or {}) == {"boolean"}:
-                words.append(flag if v else f"--no-{k.replace('_', '-')}")
+                words.append(flag if v else f"--no-{flag[2:]}")
             elif isinstance(v, (dict, list)):
                 words += [flag, json.dumps(v)]
             else:
@@ -578,11 +596,10 @@ class Program:
         lines = [f"{t.get('title') or t['name']}", "", t.get("description", ""), "", "flags:"]
         for k, p in props.items():
             types = "|".join(sorted(_types(p))) or "json"
-            flag = f"--{k.replace('_', '-')}" + ("/--no-" + k.replace("_", "-") if types == "boolean" else "")
+            flag = _flag(k) + ("/--no-" + _flag(k)[2:] if types == "boolean" else "")
             extra = " (required)" if k in required else (f" (default {json.dumps(p['default'])})"
                                                          if "default" in p else "")
-            reserved = " [use --input]" if f"--{k.replace('_', '-')}" in GLOBAL_VALUE_FLAGS + GLOBAL_BOOL_FLAGS else ""
-            lines.append(f"  {flag:<26} {types}{extra}{reserved}")
+            lines.append(f"  {flag:<26} {types}{extra}")
         lines += ["", "  --input '{...}' | @file.json | -   the whole argument object (flags override)"]
         if entry["examples"]:
             lines += ["", "examples:"] + [f"  {e}" for e in entry["examples"]]
@@ -653,13 +670,6 @@ class Program:
 
     def call(self, name: str) -> int:
         t = self.tool(name)
-        props = {_norm(k) for k in ((t.get("inputSchema") or {}).get("properties") or {})}
-        shadow = frozenset(props & SHADOWABLE)
-        if shadow:
-            # The tool's own --text (and the like): parse again, knowing it.
-            self.args = Args(self.args.raw, shadow)
-            if not (self.args.opt("json") or self.args.opt("output")):
-                self.json = not sys.stdout.isatty() if "text" in shadow else self.json
         extra = self.args.words[2:] if self.args.words[:1] == ["call"] else self.args.words[1:]
         if extra:
             raise CLIFailure("WC110", f"unexpected argument {extra[0]!r}",

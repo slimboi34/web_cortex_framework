@@ -827,10 +827,12 @@ pub async fn get_prompt(
 pub const CLI_RESERVED: [&str; 11] =
     ["list", "describe", "schema", "manifest", "call", "resource", "prompt", "mcp", "agents-md", "help", "version"];
 
-/// Argument names the agent CLI cannot offer as `--flags` (they are its own,
-/// on every command): such an argument is passed with `--input`. (`input`
-/// itself is `--input-text`.)
-const CLI_GLOBAL_ARGS: [&str; 5] = ["input_text", "json", "help", "yes", "dry_run"];
+/// The agent CLI's own flags (as argument names). A tool argument with one
+/// of these names is `--arg-NAME` on the command line (`--arg-text`).
+pub const CLI_GLOBAL_ARGS: [&str; 17] = [
+    "url", "key", "token_env", "scopes", "output", "timeout", "input", "input_text", "json", "text", "raw",
+    "dry_run", "yes", "progress", "quiet", "help", "version",
+];
 
 fn problem(level: &str, id: &str, subject: &str, message: String, hint: &str) -> Value {
     json!({"level": level, "id": id, "subject": subject, "message": message, "hint": hint})
@@ -913,12 +915,18 @@ pub fn problems(m: &crate::manifest::Manifest) -> Value {
                             format!("{name}: parameter {k:?} has no type"),
                             "Annotate it: a model given an untyped parameter guesses its shape."));
                     }
-                    let flaggable = k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-                        && !CLI_GLOBAL_ARGS.contains(&k.replace('-', "_").as_str());
-                    if !flaggable {
+                    let plain = k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+                    let global = CLI_GLOBAL_ARGS.contains(&k.replace('-', "_").as_str());
+                    // An agent's own `input` is `--input-text`: nothing to fix.
+                    let agent_input = k == "input" && matches!(r.op, Op::Agent { .. });
+                    if !plain {
                         out.push(problem("info", "schema.cli_flag", &subject,
                             format!("{name}: parameter {k:?} cannot be a CLI flag"),
                             "Pass it with --input '{...}' in the agent CLI."));
+                    } else if global && !agent_input {
+                        out.push(problem("warn", "schema.cli_flag", &subject,
+                            format!("{name}: parameter {k:?} has the name of an agent CLI flag"),
+                            "The CLI takes it as --arg-NAME (e.g. --arg-text); rename it for a plain --flag."));
                     }
                 }
             }

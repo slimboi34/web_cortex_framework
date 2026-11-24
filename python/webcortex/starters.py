@@ -1392,8 +1392,9 @@ def test_arguments_from_stdin(capsys, monkeypatch):
 
 def test_the_manifest_lists_every_command(capsys):
     code, doc = run(capsys, "manifest")
-    assert {{c["name"] for c in doc["commands"]}} >= {{"list_tasks", "add_task", "complete_task", "delete_task"}}
-    assert doc["exit_codes"]["5"].startswith("confirmation")
+    manifest = doc["result"]
+    assert {{c["name"] for c in manifest["commands"]}} >= {{"list_tasks", "add_task", "complete_task", "delete_task"}}
+    assert manifest["exit_codes"]["5"].startswith("confirmation")
 '''
 
 CLI_PYPROJECT = '''\

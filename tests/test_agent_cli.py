@@ -149,12 +149,17 @@ def test_exit_4_not_permitted(mod, capsys):
 
 
 def test_exit_5_confirmation_and_the_handler_never_runs(mod, capsys):
-    for tool in (["delete_item", "--id", "1"], ["edit", "--text", "t"]):
+    for tool in (["delete_item", "--id", "1"], ["edit", "--arg-text", "t"]):
         code, doc = run(mod.app, capsys, *tool)
         assert code == 5 and doc["error"]["code"] == "WC322" and "--yes" in doc["error"]["hint"]
     assert mod.CALLS == {"delete": 0, "purge": 0, "edit": 0}
-    code, doc = run(mod.app, capsys, "edit", "--text", "t", "-y")
-    assert code == 0 and mod.CALLS["edit"] == 1
+    code, doc = run(mod.app, capsys, "edit", "--arg-text", "t", "-y")
+    assert code == 0 and mod.CALLS["edit"] == 1 and doc["result"] == {"text": "t"}
+    # Bad arguments are reported before the confirmation check (exit 2, not 5).
+    code, doc = run(mod.app, capsys, "delete_item", "--id", "x")
+    assert code == 2 and doc["error"]["code"] == "WC206"
+    code, doc = run(mod.app, capsys, "delete_item")
+    assert code == 2 and doc["error"]["code"] == "WC206"
 
 
 def test_exit_6_rate_limited_over_url(tmp_path, capsys, monkeypatch):
@@ -278,6 +283,19 @@ def test_dry_run_never_calls_the_handler(mod, capsys):
 def test_raw_prints_the_result_alone(mod, capsys):
     assert mod.app.cli(["echo", "--s", "x", "--raw"], prog="x") == 0
     assert json.loads(capsys.readouterr().out)["s"] == "x"
+    assert mod.app.cli(["edit", "--arg-text", "plain words", "--yes", "--raw"], prog="x") == 0
+    assert capsys.readouterr().out == '{"text":"plain words"}\n'
+
+
+def test_an_argument_named_like_a_global_flag_is_arg_name(mod, capsys):
+    code, doc = run(mod.app, capsys, "describe", "edit")
+    assert code == 0
+    code, doc = run(mod.app, capsys, "edit", "--text", "t", "--yes", "--json")
+    assert code == 2 and doc["error"]["code"] == "WC110", "--text is the CLI's own flag; t is left over"
+    assert doc["error"]["message"] == "unexpected argument 't'"
+    from webcortex.agentcli import _flag
+
+    assert _flag("text") == "--arg-text" and _flag("title") == "--title"
 
 
 def test_a_reserved_name_is_reachable_through_call(mod, capsys):
@@ -289,18 +307,20 @@ def test_a_reserved_name_is_reachable_through_call(mod, capsys):
 
 def test_describe_schema_manifest(mod, capsys):
     code, doc = run(mod.app, capsys, "describe", "echo")
-    assert doc["result"]["examples"] == ["clitest echo --text hi"]
+    assert doc["result"]["examples"] == ["clitest echo --arg-text hi"], "text is a CLI flag name"
     assert doc["result"]["needs_yes"] is False
     _, doc = run(mod.app, capsys, "describe", "edit")
     assert doc["result"]["needs_yes"] is True and doc["result"]["destructive"] is None
     _, doc = run(mod.app, capsys, "schema", "echo")
     assert doc["result"]["input"]["properties"]["i"]["type"] == "integer"
     code, doc = run(mod.app, capsys, "manifest")
-    assert doc["manifest"] == 1 and doc["framework"]["name"] == "webcortex"
-    assert doc["exit_codes"]["5"].startswith("confirmation")
-    by = {c["name"]: c for c in doc["commands"]}
+    assert doc["ok"] is True, "every built-in is wrapped in the envelope"
+    m = doc["result"]
+    assert m["manifest"] == 1 and m["framework"]["name"] == "webcortex"
+    assert m["exit_codes"]["5"].startswith("confirmation")
+    by = {c["name"]: c for c in m["commands"]}
     assert by["list"]["reserved_name"] is True and by["purge"]["approval"] == "required"
-    assert doc["mcp"]["stdio"] == ["clitest", "mcp", "serve", "--stdio"]
+    assert m["mcp"]["stdio"] == ["clitest", "mcp", "serve", "--stdio"]
     assert KEY not in json.dumps(doc)
 
 

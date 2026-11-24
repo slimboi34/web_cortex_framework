@@ -60,9 +60,10 @@ Reserved words: `list`, `describe`, `schema`, `manifest`, `call`, `resource`, `p
 - `--input '{...}'`, `--input @file.json` or `--input -` (stdin) gives the whole argument object;
   flags override its keys. **Stdin is read only for an explicit `-`.**
 - Agents take `--input-text "..."` (their `input`) and `--session-id`.
-- A global flag a tool has an argument of the same name for (`--text`, `--url`, `--key` ...) is
-  that tool's flag on that command. `--input`, `--json`, `--yes` and `--dry-run` are always
-  global: pass such an argument with `--input`.
+- A tool argument named like one of the CLI's own flags (`url`, `key`, `scopes`, `input`, `json`,
+  `text`, `raw`, `yes`, `dry_run`, `timeout`, ...) is `--arg-NAME`: `--arg-text "..."`.
+  `webcortex check` warns about such names. (`--write`, `--file` and `--stdio` belong to
+  `agents-md` and `mcp` only.)
 
 Global flags: `--url`, `--key`, `--token-env VAR`, `--scopes a,b`, `--json`, `--text`
 (`--output json|text`), `--raw`, `--dry-run`, `--yes`/`-y`, `--timeout`, `--progress`, `--quiet`.
@@ -72,7 +73,9 @@ Global flags: `--url`, `--key`, `--token-env VAR`, `--scopes a,b`, `--json`, `--
 - Not a terminal, or `--json`: exactly **one JSON document on one line** on stdout, success or
   failure. U+2028, U+2029 and U+0085 are escaped, so no line reader splits it.
   - `{"ok": true, "tool": "search_notes", "result": ..., "trace_id": "..."}`; `--raw` prints the
-    result alone.
+    result alone: a string as plain text, anything else as one line of JSON.
+  - Every built-in (`list`, `describe`, `schema`, `manifest`, ...) answers in the same envelope:
+    `{"ok": true, "result": {...}}`.
   - `{"ok": false, "error": {"code": "WC206", "message": "...", "hint": "..."}}`.
   - Agents ignore keys they do not know.
 - A terminal, or `--text`: readable text; errors on stderr.
@@ -105,6 +108,8 @@ A tool may destroy something unless it says otherwise: `destructive=False` or `r
 (see [the rules](mcp.md#destructive-tools)). Such a tool needs `--yes`. On a terminal the CLI
 asks once; off one it refuses with `WC322`, exit 5, and a hint naming `--yes` and `--dry-run`.
 `--yes` is a visible flag on purpose: an agent harness can match it in its permission rules.
+Arguments are checked first (flags, required arguments, scopes, the gate), so bad arguments exit
+2, 3 or 4, never 5.
 
 `--yes` never approves anything. An approval-gated tool (`approval="required"`) is exit 9 with or
 without it: it runs only when an agent calls it and a human approves the suspended run on the
