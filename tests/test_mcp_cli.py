@@ -273,3 +273,52 @@ def test_framework_cli_remote_and_operator_commands_never_follow_a_redirect(redi
         assert code != 0, argv
         assert "WC108" in captured.out + captured.err, argv
     assert got == [], "the redirect target received a request"
+
+
+def test_install_entry_for_an_installed_module_target_starts_the_server(tmp_path):
+    """`webcortex mcp config pkg.module:app` used to emit `<cwd>/pkg.module.py:app`,
+    a file that does not exist (WC102, exit 8). The package here is "installed"
+    through a .pth in a throwaway venv, as pip would leave it."""
+    import os
+    import subprocess
+
+    import webcortex
+
+    src = tmp_path / "src" / "acme_wc"
+    src.mkdir(parents=True)
+    (src / "__init__.py").write_text("", encoding="utf-8")
+    (src / "server.py").write_text(
+        'from webcortex import WebCortex\napp = WebCortex("acme", description="acme")\n'
+        '@app.tool(read_only=True)\ndef ping() -> str:\n    """Ping."""\n    return "pong"\n', encoding="utf-8")
+    venv = tmp_path / "venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+    py = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    site = Path(subprocess.run([str(py), "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+                               capture_output=True, text=True, check=True).stdout.strip())
+    (site / "dev.pth").write_text(f"{Path(webcortex.__file__).parent.parent}\n{src.parent}\n", encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "VIRTUAL_ENV", "WEBCORTEX_API_KEY")}
+    work = tmp_path / "work"
+    work.mkdir()
+    r = subprocess.run([str(py), "-m", "webcortex.cli", "mcp", "config", "acme_wc.server:app", "--client",
+                        "codex", "--json"], cwd=work, env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    e = json.loads(r.stdout)["entry"]
+    assert e["args"] == ["-m", "webcortex.cli", "mcp", "serve", "acme_wc.server:app", "--stdio"]
+    assert "cwd" not in e and not any("acme_wc.server.py" in a for a in e["args"])
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}
+    r = subprocess.run([e["command"], *e["args"]], cwd=elsewhere, env=env, input=json.dumps(init) + "\n",
+                       capture_output=True, text=True, timeout=120)
+    answers = [json.loads(line) for line in r.stdout.splitlines() if line.strip()]
+    assert r.returncode == 0 and answers and answers[0]["result"]["serverInfo"]["name"] == "acme", r.stderr
+
+
+def test_a_module_found_only_under_the_working_directory_keeps_it(project, capsys):
+    (project / "t0pkg").mkdir()
+    (project / "t0pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (project / "t0pkg" / "api.py").write_text(SOURCE, encoding="utf-8")
+    doc = _json(capsys, "mcp", "config", "t0pkg.api:app", "--client", "claude-code", "--json")
+    assert doc["entry"]["args"] == ["-m", "webcortex.cli", "mcp", "serve", "t0pkg.api:app", "--stdio", "--cwd",
+                                    str(project.resolve())]

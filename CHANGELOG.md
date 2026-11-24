@@ -44,7 +44,8 @@ Built on 2.10.0, whose bridge and hot path are unchanged.
 - **`webcortex mcp config | install | list | call | read | prompt`**: client configuration for
   Claude Code, Claude Desktop, Cursor and Codex (a reference to `WEBCORTEX_API_KEY`, never the
   key; merges, backs up, refuses to clobber without `--force`, writes off a terminal only with
-  `--yes`), and JSON-RPC from the command line, in-process or `--url`.
+  `--yes`; a file target becomes an absolute path with `--cwd`, a module of an installed package
+  is passed by name), and JSON-RPC from the command line, in-process or `--url`.
 - **The agent CLI**: `app.cli()` and `webcortex cli [target] ...`: every tool a command, flags
   from its schema, `--input '{...}' | @file | -`, one JSON line off a terminal, stable exit codes
   0–10 and 130, `--yes` for destructive tools, `--dry-run`, `describe`, `schema`, `manifest`,

@@ -195,14 +195,45 @@ def http_url(app: Any) -> str:
     return f"http://{host}:{resolve_port(app.port)}{getattr(app, 'control_prefix', '/_webcortex')}/mcp"
 
 
-def stdio_command(target: str) -> tuple[str, list[str], str]:
-    """``(command, args, cwd)`` that start this app as a stdio MCP server, with
-    absolute paths so the client may launch it from anywhere."""
-    module, _, attr = target.partition(":")
-    path = Path(module if module.endswith(".py") else module + ".py").resolve()
-    shown = str(path) + (f":{attr}" if attr else "")
-    return sys.executable, ["-m", "webcortex.cli", "mcp", "serve", shown, "--stdio", "--cwd", str(path.parent)], \
-        str(path.parent)
+def serve_target(target: str) -> tuple[str, str | None]:
+    """How a launched server names the app: ``(target, cwd)``.
+
+    * A file (``api.py``, ``api``, ``api.py:app``): its absolute path, and its
+      directory as the working directory, so sibling modules import.
+    * A module (``acme_tools.server:app``), as given, never turned into a file
+      path. An installed package imports from the interpreter's own
+      site-packages wherever the client starts it, so there is no working
+      directory; a module found only under the current directory (a source
+      checkout) keeps that directory.
+    """
+    from .cli import _split_target
+
+    module, attr = _split_target(target)
+    explicit = module != target
+    path = Path(module if module.endswith(".py") else module + ".py")
+    if path.is_file():
+        path = path.resolve()
+        return str(path) + (f":{attr}" if explicit else ""), str(path.parent)
+    cwd = None
+    loaded = sys.modules.get(module)
+    file = getattr(loaded, "__file__", None)
+    if file:
+        root = Path(file).resolve().parent
+        for _ in range(module.count(".") + (Path(file).name == "__init__.py")):
+            root = root.parent
+        if root == Path.cwd().resolve():
+            cwd = str(root)
+    return target, cwd
+
+
+def stdio_command(target: str) -> tuple[str, list[str], str | None]:
+    """``(command, args, cwd)`` that start this app as a stdio MCP server. A
+    file target is an absolute path, so the client may launch it from
+    anywhere; a module target is passed by name (``cwd`` is then ``None``
+    unless the module lives only under the current directory)."""
+    shown, cwd = serve_target(target)
+    args = ["-m", "webcortex.cli", "mcp", "serve", shown, "--stdio"]
+    return sys.executable, args + (["--cwd", cwd] if cwd else []), cwd
 
 
 def entry(client: str, transport: str, app: Any, target: str, *, show_secret: str | None = None) -> dict:
@@ -233,7 +264,7 @@ def entry(client: str, transport: str, app: Any, target: str, *, show_secret: st
             e["env"] = {KEY_ENV: show_secret}
         return e
     if client == "codex":
-        e = {"command": command, "args": args, "cwd": cwd}
+        e = {"command": command, "args": args, **({"cwd": cwd} if cwd else {})}
         if show_secret:
             e["env"] = {KEY_ENV: show_secret}
         else:

@@ -1086,11 +1086,14 @@ def _cmd_agent_cli(args: argparse.Namespace) -> int:
             json_mode = "--json" in argv or not sys.stdout.isatty()
             agentcli._report({"code": e.code, "message": e.message, "hint": e.hint}, json_mode)
             return 8
-    module, _, attr = target.partition(":")
-    path = Path(module if module.endswith(".py") else module + ".py").resolve()
-    shown = str(path) + (f":{attr}" if attr else "")
+    from .mcptools import serve_target
+
+    shown, cwd = serve_target(target)
+    stdio = ["webcortex", "mcp", "serve", shown, "--stdio"]
+    if cwd and shown == target:  # a module that imports only from this directory
+        stdio += ["--cwd", cwd]
     prog = "webcortex cli" + ("" if target == DEFAULT_MODULE else f" {target}")
-    return agentcli.main(app, argv, prog=prog, stdio_argv=["webcortex", "mcp", "serve", shown, "--stdio"])
+    return agentcli.main(app, argv, prog=prog, stdio_argv=stdio)
 
 
 def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:

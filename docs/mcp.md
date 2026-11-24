@@ -207,8 +207,10 @@ $ webcortex mcp install api.py --client codex --scope user --yes       # ~/.code
 
 `install` shows the change first, writes off a terminal only with `--yes`, keeps every other server
 in the file and a `.bak` of it, and refuses to replace a different entry of the same name without
-`--force` (WC109). A Codex table is appended, never rewritten. stdio entries use absolute paths and
-`--cwd`, since only Codex has a working-directory field. Claude Desktop takes a remote server as a
+`--force` (WC109). A Codex table is appended, never rewritten. stdio entries for a file target use
+absolute paths and `--cwd`, since only Codex has a working-directory field; a module target
+(`acme_tools.server:app`, an installed package) is passed by name with no `--cwd`, so it imports
+from the interpreter's own site-packages wherever the client starts it. Claude Desktop takes a remote server as a
 custom connector in its settings, not in the file. `--dry-run` writes nothing.
 
 `webcortex mcp list | call | read | prompt` speak JSON-RPC from the command line, in-process or to
