@@ -156,7 +156,10 @@ By default the app runs **in this process**: no server is needed.
 its MCP endpoint. The server enforces everything; `list` and `--help` show exactly what that
 credential can call. Same flags, same output, same exit codes: a test runs one script both ways.
 A redirect is never followed: the key or token goes only to the URL given, and an answer that
-redirects is WC108, exit 7, naming the origin it pointed at.
+redirects is WC108, exit 7, naming the origin it pointed at. Proxy variables (`HTTP_PROXY` and the
+rest) are ignored; a key or token is not sent over plain `http://` to another machine unless you
+pass `--insecure-http` (or set `WEBCORTEX_INSECURE_HTTP=1`); messages name the URL without its
+password or query; and an answer over 64 MiB is WC217 rather than read.
 
 ## `mcp serve`, `config`, `install`, `pin`, `verify`
 

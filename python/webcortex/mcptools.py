@@ -87,14 +87,22 @@ class RemoteMCP:
     """MCP JSON-RPC (2026-07-28) to a running app over HTTP, stdlib only."""
 
     def __init__(self, url: str, *, key: str | None = None, token: str | None = None,
-                 key_header: str = "x-api-key", timeout: float = 600.0) -> None:
+                 key_header: str = "x-api-key", timeout: float = 600.0, insecure_http: bool | None = None) -> None:
+        from ._http import display, plain_http_refusal
+
         self.url = url
+        self.shown = display(url)  # for messages: no password, no query
         self.timeout = timeout
         self.auth: dict[str, str] = {}
         if key:
             self.auth[key_header] = key
         elif token:
             self.auth["authorization"] = f"Bearer {token}"
+        if insecure_http is None:
+            insecure_http = os.environ.get("WEBCORTEX_INSECURE_HTTP") == "1"
+        refusal = plain_http_refusal(url, credentials=bool(self.auth), insecure=insecure_http)
+        if refusal:
+            raise MCPTransportError("WC108", refusal, "https://... keeps the credential private on the way.")
         self._ids = itertools.count(1)
 
     def rpc(self, method: str, params: dict | None = None, *, progress: bool = False,
@@ -106,30 +114,37 @@ class RemoteMCP:
         named = p.get("uri") if method == "resources/read" else p.get("name")
         if method in ("tools/call", "prompts/get", "resources/read") and isinstance(named, str):
             headers["Mcp-Name"] = _header_value(named)
-        from ._http import RedirectRefused, origin, urlopen
+        from ._http import RedirectRefused, ResponseTooLarge, origin, read_capped, urlopen
 
         req = urllib.request.Request(self.url, data=json.dumps(msg).encode(), method="POST", headers=headers)
         try:
             with urlopen(req, timeout=self.timeout) as res:
                 if (res.headers.get("content-type") or "").startswith("text/event-stream"):
                     return self._sse(res, on_progress)
-                raw = res.read()
+                raw = read_capped(res)
                 status = res.status
         except urllib.error.HTTPError as e:
-            raw, status = e.read(), e.code
+            try:
+                raw, status = read_capped(e), e.code
+            except ResponseTooLarge as too_big:
+                raise MCPTransportError("WC217", f"{self.shown}: {too_big}", status=502) from None
+        except ResponseTooLarge as e:
+            raise MCPTransportError("WC217", f"{self.shown}: {e}", status=502) from None
         except RedirectRefused as e:
             # Never followed: the key and the token go to the URL given and
             # nowhere else (a redirect could hand them to any host).
-            raise MCPTransportError("WC108", f"the MCP endpoint {self.url} answered with a redirect to "
+            raise MCPTransportError("WC108", f"the MCP endpoint {self.shown} answered with a redirect to "
                                              f"{origin(e.location)}, which is not followed",
                                     "--url must name the endpoint itself; credentials are sent only to the "
                                     "URL given.", status=e.status) from None
         except (urllib.error.URLError, OSError) as e:
             reason = getattr(e, "reason", e)
             if isinstance(reason, TimeoutError) or "timed out" in str(reason):
-                raise MCPTransportError("WC203", f"{self.url} did not answer within {self.timeout:g} s",
+                raise MCPTransportError("WC203", f"{self.shown} did not answer within {self.timeout:g} s",
                                         status=504) from None
-            raise MCPTransportError("WC108", f"cannot reach {self.url}: {reason}",
+            # The reason is the OS's (refused, no route); never the URL's user info or query.
+            raise MCPTransportError("WC108", f"cannot reach {self.shown}: {type(reason).__name__}: "
+                                             f"{getattr(reason, 'strerror', None) or reason}",
                                     "Start the app (webcortex run) or check --url.") from None
         try:
             answer = json.loads(raw) if raw else None
@@ -140,14 +155,21 @@ class RemoteMCP:
         if isinstance(answer, dict) and isinstance(answer.get("error"), dict):
             err = answer["error"]  # an HTTP-level WebCortex error (401, 403, 429 ...)
             raise MCPTransportError(err.get("code") or "WC200", err.get("message", ""), err.get("hint"), status)
-        raise MCPTransportError("WC108", f"{self.url} answered {status}, not with MCP JSON-RPC",
+        raise MCPTransportError("WC108", f"{self.shown} answered {status}, not with MCP JSON-RPC",
                                 "Point --url at the app's MCP endpoint (…/_webcortex/mcp) or its base URL.",
                                 status)
 
     @staticmethod
     def _sse(res: Any, on_progress: Any) -> dict:
+        from ._http import MAX_RESPONSE
+
         final = None
+        seen = 0
         for raw in res:
+            seen += len(raw)
+            if seen > MAX_RESPONSE:
+                raise MCPTransportError("WC217", f"the event stream is over {MAX_RESPONSE // (1024 * 1024)} MiB; "
+                                                 "not read", status=502)
             line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
             if not line.startswith("data: "):
                 continue

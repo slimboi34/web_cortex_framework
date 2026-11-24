@@ -291,6 +291,25 @@ pub fn host_allowed(headers: &BTreeMap<String, String>, allowed: &[String]) -> b
     }
 }
 
+/// The address a listen host names: an IP literal, bracketed or not
+/// (`::1`, `[::1]`, `127.0.0.1`), or `localhost` (127.0.0.1). Anything else is
+/// `None`: the server binds addresses, not names it would have to resolve.
+pub fn listen_ip(host: &str) -> Option<std::net::IpAddr> {
+    let host = host.trim();
+    if host.eq_ignore_ascii_case("localhost") {
+        return Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    }
+    let literal = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    literal.parse().ok()
+}
+
+/// Whether a listen host is this machine only. `[::1]`, `::1`, `localhost`
+/// and any 127.0.0.0/8 literal are; a name or an unparsable value is not
+/// (2.11: "[::1]" was not, which turned the Host check off).
+pub fn is_loopback_host(host: &str) -> bool {
+    listen_ip(host).is_some_and(|ip| ip.is_loopback())
+}
+
 // ---------------------------------------------------------------------------
 // Security headers
 // ---------------------------------------------------------------------------
@@ -489,6 +508,20 @@ mod tests {
 
     fn host(value: &str) -> BTreeMap<String, String> {
         BTreeMap::from([("host".to_string(), value.to_string())])
+    }
+
+    #[test]
+    fn listen_hosts_bracketed_or_not() {
+        // Review round 1: "[::1]" was not loopback, so the Host check was off.
+        for h in ["[::1]", "::1", "127.0.0.1", "127.0.0.2", "localhost", "LOCALHOST"] {
+            assert!(is_loopback_host(h), "{h}");
+        }
+        for h in ["0.0.0.0", "::", "[::]", "10.0.0.1", "example.com", "", "[::1"] {
+            assert!(!is_loopback_host(h), "{h}");
+        }
+        assert_eq!(listen_ip("[::1]"), Some("::1".parse().unwrap()));
+        assert_eq!(listen_ip("localhost"), Some("127.0.0.1".parse().unwrap()));
+        assert_eq!(listen_ip("example.com"), None);
     }
 
     #[test]

@@ -74,7 +74,7 @@ _STATUS_EXITS = {400: 2, 422: 2, 404: 3, 401: 4, 403: 4, 429: 6, 408: 7, 503: 7,
 GLOBAL_VALUE_FLAGS = ("--url", "--key", "--token-env", "--scopes", "--output", "--timeout", "--input",
                       "--input-text", "--file")
 GLOBAL_BOOL_FLAGS = ("--json", "--text", "--raw", "--dry-run", "--yes", "-y", "--progress", "--quiet",
-                     "--help", "-h", "--version", "--write", "--stdio")
+                     "--help", "-h", "--version", "--write", "--stdio", "--insecure-http")
 
 #: Argument names a tool cannot have as a plain ``--flag``, because the flag
 #: is the CLI's own: such an argument is ``--arg-NAME`` (``--arg-text``), and
@@ -83,7 +83,7 @@ GLOBAL_BOOL_FLAGS = ("--json", "--text", "--raw", "--dry-run", "--yes", "-y", "-
 GLOBAL_NAMES = frozenset(_n.lstrip("-").replace("-", "_") for _n in
                          ("--url", "--key", "--token-env", "--scopes", "--output", "--timeout", "--input",
                           "--input-text", "--json", "--text", "--raw", "--dry-run", "--yes", "--progress",
-                          "--quiet", "--help", "--version"))
+                          "--quiet", "--help", "--version", "--insecure-http"))
 
 MARK_START = "<!-- webcortex:agent-surfaces:start -->"
 MARK_END = "<!-- webcortex:agent-surfaces:end -->"
@@ -384,7 +384,8 @@ class Program:
             header = (self.app._auth.get("api_key_header") if self.app is not None else None) or "x-api-key"
             prefix = getattr(self.app, "control_prefix", "/_webcortex") if self.app is not None else "/_webcortex"
             self._channel = mcptools.RemoteMCP(mcptools.endpoint(self.url, prefix), key=key, token=token,
-                                               key_header=header, timeout=timeout)
+                                               key_header=header, timeout=timeout,
+                                               insecure_http=True if self.args.opt("insecure-http") else None)
             return self._channel
         if self.app is None:
             raise CLIFailure("WC102", "no app to load: give a target (api.py) or --url")

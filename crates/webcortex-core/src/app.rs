@@ -334,12 +334,9 @@ impl App {
             .max_concurrent
             .filter(|n| *n > 0)
             .map(|n| Arc::new(tokio::sync::Semaphore::new(n)));
-        let loopback = manifest
-            .server
-            .host
-            .parse::<std::net::IpAddr>()
-            .map(|ip| ip.is_loopback())
-            .unwrap_or(manifest.server.host.eq_ignore_ascii_case("localhost"));
+        // "[::1]" counts: parsed bracketed, as the Python side does (review round 1:
+        // it did not, so `--host [::1]` turned the Host check off).
+        let loopback = crate::middleware::is_loopback_host(&manifest.server.host);
         let host_check = loopback && (manifest.server.tools_only || !manifest.server.allowed_hosts.is_empty());
 
         Ok(Self {
@@ -1638,6 +1635,20 @@ impl App {
 
         let obj = args.as_object().cloned().unwrap_or_default();
 
+        // A proxy tool takes the arguments it declares and nothing else: an
+        // undeclared one used to become an upstream query parameter, sent with
+        // the server's own credential (review round 1: `user_id=someone-else`).
+        if let Op::Proxy { .. } = &route.op
+            && let Some(unknown) = undeclared_argument(route, &obj)
+        {
+            let res = WebCortexResponse::coded(
+                422,
+                "WC206",
+                format!("unknown argument {unknown:?}: {tool_name} takes only the arguments its schema declares"),
+            );
+            return Err(format!("tool {tool_name} failed with {}: {}", res.status, String::from_utf8_lossy(&res.body)));
+        }
+
         let mut path_params = std::collections::BTreeMap::new();
         for seg in route.path.split('/') {
             let Some(name) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
@@ -2033,7 +2044,10 @@ fn anonymous_principal_refused() -> WebCortexResponse {
 fn is_traversal(value: &str) -> bool {
     let decoded = percent_decode_twice(value);
     for candidate in [value, decoded.as_str()] {
-        if candidate.contains("..")
+        // "." too: a URL resolver collapses it (raw or as %2E) like "..", so
+        // `/items/{id}` with id "." reached `/items/` (review round 1).
+        if candidate == "."
+            || candidate.contains("..")
             || candidate.contains('/')
             || candidate.contains('\\')
             || candidate.contains('\0')
@@ -2042,6 +2056,30 @@ fn is_traversal(value: &str) -> bool {
         }
     }
     false
+}
+
+/// The first argument a proxy route does not declare: neither one of its path
+/// parameters nor a property of its input schema. A schema that says
+/// `"additionalProperties": true` opts out; a body-carrying route with no
+/// schema at all forwards its arguments as the body, as declared.
+fn undeclared_argument(route: &crate::manifest::Route, args: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    let schema = route.input_schema.as_ref();
+    if schema.and_then(|s| s.get("additionalProperties")).and_then(|a| a.as_bool()) == Some(true) {
+        return None;
+    }
+    let body_less = route.method == "GET" || route.method == "DELETE" || route.method == "HEAD";
+    if schema.is_none() && !body_less {
+        return None;
+    }
+    let declared = |k: &str| {
+        route.path.split('/').any(|seg| {
+            seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')).map(|n| n.trim_start_matches('*')) == Some(k)
+        }) || schema
+            .and_then(|s| s.get("properties"))
+            .and_then(|p| p.as_object())
+            .is_some_and(|p| p.contains_key(k))
+    };
+    args.keys().find(|k| !declared(k)).cloned()
 }
 
 fn percent_decode_twice(s: &str) -> String {
@@ -2119,6 +2157,39 @@ pub fn substitute_path(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn dot_values_are_traversal() {
+        // Review round 1: "." (raw or %2E) reached the upstream as a dot segment.
+        for v in [".", "%2e", "%2E", "%252e", "..", "%2e%2e", "a/b"] {
+            assert!(is_traversal(v), "{v}");
+        }
+        for v in ["7", ".x", "x.", "a.b", "..."] {
+            assert_eq!(is_traversal(v), v.contains(".."), "{v}");
+        }
+    }
+
+    #[test]
+    fn a_proxy_route_takes_only_declared_arguments() {
+        let route = |method: &str, schema: Option<serde_json::Value>| crate::manifest::Route {
+            method: method.into(),
+            path: "/items/{id}".into(),
+            input_schema: schema,
+            ..serde_json::from_value(json!({"id": 0, "method": "GET", "path": "/x", "op": {"kind": "proxy", "upstream": "u"}}))
+                .unwrap()
+        };
+        let args = |v: serde_json::Value| v.as_object().cloned().unwrap();
+        let get = route("GET", None);
+        assert_eq!(undeclared_argument(&get, &args(json!({"id": "7"}))), None);
+        assert_eq!(undeclared_argument(&get, &args(json!({"id": "7", "user_id": "x"}))), Some("user_id".into()));
+        let declared = route("GET", Some(json!({"properties": {"id": {}, "limit": {}}})));
+        assert_eq!(undeclared_argument(&declared, &args(json!({"id": "7", "limit": 5}))), None);
+        assert_eq!(undeclared_argument(&declared, &args(json!({"id": "7", "x": 1}))), Some("x".into()));
+        let open = route("GET", Some(json!({"properties": {}, "additionalProperties": true})));
+        assert_eq!(undeclared_argument(&open, &args(json!({"anything": 1}))), None);
+        // A body-carrying proxy with no schema forwards its arguments as the body, as declared.
+        assert_eq!(undeclared_argument(&route("POST", None), &args(json!({"title": "x"}))), None);
+    }
 
     #[test]
     fn a_substituted_value_stays_one_path_segment() {

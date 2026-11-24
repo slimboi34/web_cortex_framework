@@ -62,9 +62,16 @@ static REFUSING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 /// reset, and the reset can discard the 503 before the client reads it. So
 /// the write side is shut first and what the client sent is read for a
 /// moment, in a short task with a ceiling of its own.
-fn refuse(stream: tokio::net::TcpStream) {
+fn refuse(stream: tokio::net::TcpStream, polite: bool) {
     use std::sync::atomic::Ordering;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // A tool server closes at once: a refused connection must not hold a
+    // descriptor for the polite half-second (review round 1: during a burst
+    // those held sockets were what ran a 256-descriptor process out).
+    if !polite {
+        let _ = stream.try_write(&TOO_MANY_CONNECTIONS);
+        return;
+    }
     if REFUSING.fetch_add(1, Ordering::Relaxed) >= MAX_REFUSING {
         REFUSING.fetch_sub(1, Ordering::Relaxed);
         let _ = stream.try_write(&TOO_MANY_CONNECTIONS);
@@ -100,6 +107,13 @@ fn header_read_timeout(request_timeout_secs: u64) -> std::time::Duration {
     std::time::Duration::from_secs(request_timeout_secs.clamp(1, MAX_HEADER_READ_SECS))
 }
 
+/// A tool server's header timeout: at most [`TOOL_SERVER_HEADER_READ_SECS`].
+/// With its connection cap (64 by default), connections that never finish
+/// their headers hold at most that many descriptors for at most that long
+/// (review round 1: 246 such sockets exhausted a 256-descriptor limit for 30 s
+/// at a time, refusing authenticated clients).
+const TOOL_SERVER_HEADER_READ_SECS: u64 = 10;
+
 /// The most concurrent streams one HTTP/2 connection may open. Each can hold
 /// a response being sent; hyper's default allowed 200.
 const MAX_H2_STREAMS: u32 = 64;
@@ -119,9 +133,23 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let cfg = app.manifest.server.clone();
-    let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port)
-        .parse()
-        .map_err(|e| format!("bad listen address: {e}"))?;
+    let ip = crate::middleware::listen_ip(&cfg.host).ok_or_else(|| {
+        format!("bad listen address {:?}: give an IP address (127.0.0.1, ::1, [::1], 0.0.0.0) or localhost", cfg.host)
+    })?;
+    let addr = SocketAddr::new(ip, cfg.port);
+    // One rule for every way a tool server is started (`<prog> mcp serve
+    // --http`, `webcortex run`, `app.run()`, WEBCORTEX_HOST): beyond this
+    // machine it needs a credential, because the Host check that guards a
+    // loopback bind does not apply there (review round 1: `webcortex run
+    // --host 0.0.0.0` served every tool to the LAN with none).
+    let auth_configured = !app.manifest.auth.api_keys.is_empty() || app.manifest.auth.jwt.is_some();
+    if cfg.tools_only && !ip.is_loopback() && !auth_configured {
+        return Err(format!(
+            "WC730: a tool server on {} needs a token: use `<prog> mcp serve --http --token-env VAR`, or \
+             configure app.api_key(...) / app.jwt(...); a loopback bind (127.0.0.1, ::1) relies on the Host check",
+            cfg.host
+        ));
+    }
 
     let listener = TcpListener::bind(addr)
         .await
@@ -193,11 +221,14 @@ where
                 // more than the accept. 2.6.0 had no ceiling at all.
                 let Some(slot) = app.admit_connection() else {
                     tracing::debug!(%peer, max = cfg.max_connections, "connection refused: max_connections open");
-                    refuse(stream);
+                    refuse(stream, !app.manifest.server.tools_only);
                     continue;
                 };
                 let app = app.clone();
-                let header_timeout = header_read_timeout(app.manifest.server.request_timeout_secs);
+                let mut header_timeout = header_read_timeout(app.manifest.server.request_timeout_secs);
+                if app.manifest.server.tools_only {
+                    header_timeout = header_timeout.min(std::time::Duration::from_secs(TOOL_SERVER_HEADER_READ_SECS));
+                }
                 let mut stop = stop_rx.clone();
                 tokio::spawn(async move {
                     let _slot = slot;
@@ -1472,6 +1503,13 @@ async fn control_plane(
     // HEAD is GET without the body; hyper drops the body.
     let method = if method == "HEAD" { "GET" } else { method };
     match (method, rest) {
+        // A tool server tells an unauthenticated caller it is alive, nothing
+        // more (review round 1: name, version, tool count and pending approvals
+        // went to anyone who asked). A web app keeps its documented health
+        // detail, which `doctor` and load balancers read.
+        ("GET", "/health") if principal.is_anonymous() && app.manifest.server.tools_only => {
+            WebCortexResponse::json(200, &serde_json::json!({"ok": true}))
+        }
         ("GET", "/health") => WebCortexResponse::json(
             200,
             &serde_json::json!({

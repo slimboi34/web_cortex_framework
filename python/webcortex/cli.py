@@ -886,6 +886,8 @@ def _mcp_parser(sub: Any) -> None:
         p.add_argument("--token-env", default=None, metavar="VAR",
                        help="read a bearer token from this environment variable")
         p.add_argument("--scopes", default=None, help="in-process: scopes to grant when no key is set")
+        p.add_argument("--insecure-http", action="store_true",
+                       help="with --url: allow sending the key over plain http to another machine")
 
     mlist = msub.add_parser("list", help="list tools, resources, templates and prompts over MCP")
     remote(mlist)
@@ -1025,7 +1027,11 @@ def _mcp_channel(args: argparse.Namespace) -> Any:
     if args.url:
         key = args.key or (None if token else os.environ.get(mcptools.KEY_ENV)) or None
         token = token or (None if key else os.environ.get(mcptools.TOKEN_ENV)) or None
-        return mcptools.RemoteMCP(mcptools.endpoint(args.url), key=key, token=token)
+        try:
+            return mcptools.RemoteMCP(mcptools.endpoint(args.url), key=key, token=token,
+                                      insecure_http=True if getattr(args, "insecure_http", False) else None)
+        except mcptools.MCPTransportError as e:
+            raise CLIError(e.code, e.message, e.hint) from None
     app = _load_app(args.target)
     local = LocalApp(app)
     try:

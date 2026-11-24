@@ -11,8 +11,8 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 /// The cloud metadata addresses (AWS, GCP, Azure, Alibaba, Oracle and the IPv6 forms).
-const METADATA: [&str; 8] = ["169.254.169.254", "169.254.170.2", "169.254.169.253", "100.100.100.200",
-                             "168.63.129.16", "192.0.0.192", "fd00:ec2::254", "fd00:ec2::23"];
+const METADATA: [&str; 9] = ["169.254.169.254", "169.254.170.2", "169.254.170.23", "169.254.169.253",
+                             "100.100.100.200", "168.63.129.16", "192.0.0.192", "fd00:ec2::254", "fd00:ec2::23"];
 
 /// Classes `allow_private` admits. Metadata, multicast and reserved never are.
 pub const PRIVATE_CLASSES: [&str; 4] = ["loopback", "private", "link_local", "cgnat"];
@@ -64,6 +64,11 @@ pub fn ip_class(ip: IpAddr) -> &'static str {
             }
             if v6.is_loopback() {
                 "loopback"
+            } else if (s[0] & 0xff00) == 0 {
+                // ::/8 (IETF reserved): the IPv4-compatible ::a.b.c.d and the IPv4-translated
+                // ::ffff:0:a.b.c.d forms included, as Python's ipaddress has them (review round 1:
+                // Rust called ::7f00:1 public).
+                "reserved"
             } else if v6.is_multicast() {
                 "multicast"
             } else if (s[0] & 0xffc0) == 0xfe80 {
@@ -116,6 +121,18 @@ impl reqwest::dns::Resolve for VettedResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipv4_compatible_and_translated_forms_are_reserved() {
+        // Review round 1: these were public in Rust and reserved in Python.
+        for a in ["::7f00:1", "::a00:1", "::808:808", "::ffff:0:7f00:1", "::ffff:0:a00:1", "::ffff:0:808:808"] {
+            assert_eq!(ip_class(a.parse().unwrap()), "reserved", "{a}");
+        }
+        assert_eq!(ip_class("::1".parse().unwrap()), "loopback");
+        assert_eq!(ip_class("::ffff:127.0.0.1".parse().unwrap()), "loopback");
+        assert_eq!(ip_class("169.254.170.23".parse().unwrap()), "metadata");
+        assert!(!allowed("::7f00:1".parse().unwrap(), true));
+    }
 
     #[test]
     fn the_classes_of_the_shared_vectors() {

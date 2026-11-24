@@ -101,13 +101,15 @@ class ToolServer(WebCortex):
         tool_max_concurrent: int = 8,
         audit: str | None = None,
         allowed_hosts: Sequence[str] | None = None,
+        max_connections: int = 64,
         **kw: Any,
     ) -> None:
         caller = sys._getframe(1).f_globals.get("__name__")
         dist, found = owning_distribution(package, caller)
         super().__init__(name, description=description or instructions or "", version=version or found,
                          request_timeout=request_timeout, tool_max_output=tool_max_output,
-                         tool_max_concurrent=tool_max_concurrent, audit=audit, allowed_hosts=allowed_hosts, **kw)
+                         tool_max_concurrent=tool_max_concurrent, audit=audit, allowed_hosts=allowed_hosts,
+                         max_connections=max_connections, **kw)
         self.mcp(builtins=False, instructions=instructions)
         self._tools_only = True
         self._module = caller

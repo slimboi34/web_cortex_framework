@@ -1021,8 +1021,9 @@ class WebCortex:
         As a tool (``tool=True``), each ``{name}`` in the path is a required
         string argument (``get_issue --id 7``), sent to the upstream as one
         percent-encoded segment: ``../admin`` or ``@evil.example`` cannot
-        change the upstream path or host. Pass ``input_schema=`` to describe
-        query parameters as well.
+        change the upstream path or host, and ``.``/``..`` are refused. Any
+        other argument is refused (WC206): pass ``input_schema=`` to declare
+        query parameters (or ``"additionalProperties": true`` to forward any).
         """
         if kw.get("input_schema") is None:
             params = [p.lstrip("*") for p in _path_params(path)]
@@ -1031,6 +1032,8 @@ class WebCortex:
                     "type": "object",
                     "properties": {p: {"type": "string", "description": f"the {{{p}}} path segment"} for p in params},
                     "required": params,
+                    # Anything else is refused (WC206), never forwarded as a query parameter.
+                    "additionalProperties": False,
                 }
         return self._add_route(
             method, path, {"kind": "proxy", "upstream": upstream, "rewrite": rewrite}, **kw

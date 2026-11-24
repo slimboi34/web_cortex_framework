@@ -209,6 +209,17 @@ Changed comes first: items 18 to 22 change what an existing app's tools return o
 
 ### Security
 
+- **Review round 1, network.** `--host [::1]` no longer turns the Host check off (and `::1`,
+  `localhost` start); a tool server bound beyond loopback without a token refuses to start
+  (WC730) however it is started (`webcortex run`, `app.run()`, `WEBCORTEX_HOST`, not only
+  `mcp serve --http`); proxy tools refuse undeclared arguments (WC206) instead of forwarding them
+  as query parameters with the server's credential; `.` path values are refused; a tool server caps
+  connections at 64, closes refused ones at once and allows 10 s for headers; remote `--url`
+  ignores proxy variables, refuses plain http to another machine with a credential unless
+  `--insecure-http`, never echoes the URL's password or query, and caps answers at 64 MiB;
+  a tool server's unauthenticated health is `{"ok": true}`; the Rust address classifier treats `::a.b.c.d` and
+  `::ffff:0:a.b.c.d` as reserved and 169.254.170.23 as metadata. SECURITY.md lists each with its
+  repro.
 - **Log output cannot stop a server.** Every log line was written on the thread that produced
   it, and a refused request writes one: a server whose stdout or stderr was a pipe nobody read
   stopped answering anyone after a few hundred unauthenticated requests (found by the raw-socket

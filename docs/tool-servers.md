@@ -72,9 +72,12 @@ needs `allow_http` or `allow_private` without saying so is a declaration error.
 
 A **proxy tool** (`app.proxy(..., tool=True)`) has no code: Rust calls the upstream, injects its
 credentials, never follows a redirect, caps the response, and sends each `{name}` of the path as
-one encoded segment (`list_issues`, or `get_issue --id 7` for `/issues/{id}`). On a tool server
-each upstream resolves through a resolver that refuses loopback, private and metadata addresses
-unless the upstream says `allow_private=True` (WC702).
+one encoded segment (`list_issues`, or `get_issue --id 7` for `/issues/{id}`); `.` and `..` are
+refused, raw or percent-encoded. It takes the arguments it declares and nothing else: any other is
+WC206, never an upstream query parameter (declare query parameters with `input_schema=`). On a
+tool server each upstream resolves through a resolver that refuses loopback, private, reserved
+and metadata addresses unless the upstream says `allow_private=True` (WC702; metadata and reserved
+never).
 
 A **handler tool** is a Python function that calls the declared helpers. Use one when the tool
 shapes the answer, combines calls or reads files.
@@ -172,7 +175,13 @@ Over HTTP the server serves only the MCP endpoint (and health): no tool routes, 
 It needs a token (`--token-env VAR`; clients send `Authorization: Bearer <token>`) or `--no-token`
 on a loopback bind; a non-loopback bind without a token is WC730, exit 8. On a loopback bind the
 `Host` header must name this machine (WC731): a page that rebinds its own name to 127.0.0.1 is
-refused, and so is a cross-origin browser request, with or without the token. All flags:
+refused, and so is a cross-origin browser request, with or without the token. `--host` takes
+`127.0.0.1`, `::1`, `[::1]` or `localhost` for a loopback bind. The same rule holds however the
+server is started (`mcp serve --http`, `webcortex run`, `app.run()`, `WEBCORTEX_HOST`): a tool
+server bound beyond this machine without a token or the app's own keys refuses to start (WC730).
+A tool server accepts at most 64 connections at once (`ToolServer(max_connections=...)`), closes a
+refused one at once, and gives a connection 10 seconds to send its headers; its unauthenticated
+`/_webcortex/health` answers `{"ok": true}` and nothing else. All flags:
 [Agent CLI](agent-cli.md#mcp-serve-config-install-pin-verify).
 
 Log output never holds up a request. Lines go to a writer thread through a bounded queue; when

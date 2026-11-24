@@ -651,6 +651,32 @@ the audit log does not yet list the requests a tool made through its upstream ha
 record's optional `upstream` list), only that the tool ran and how it ended. Run untrusted servers
 in a container or an OS sandbox.
 
+**Review round 1 (2.11): network.** Four adversarial reviewers attacked the tool-server work;
+every finding below had a working repro, now a regression test (`test_review_net.py`, Rust unit
+tests in `middleware.rs`, `netguard.rs`, `app.rs`):
+
+- `mcp serve --http --host [::1] --no-token` turned the Host check off (Rust read `[::1]` as no
+  address), so a DNS-rebinding page could call every tool. Loopback is now recognised bracketed or
+  not, and `::1` and `localhost` start.
+- `webcortex run --host 0.0.0.0`, or `app.run()` with `WEBCORTEX_HOST=0.0.0.0`, served a tool
+  server's tools to the network with no token: WC730 was only checked by `mcp serve --http`. It is
+  now checked where the socket is bound, for every entry point.
+- A proxy tool sent undeclared arguments to the upstream as query parameters, with the server's
+  credential (`user_id=someone-else`). They are refused (WC206) and the derived schema says
+  `additionalProperties: false`.
+- The path value `.` reached the upstream as a dot segment (`/items/.` is `/items/`); `.` and its
+  encodings are now refused like `..`.
+- Partial-header connections ran a 256-descriptor process out and refused authenticated clients.
+  A tool server caps connections at 64, closes refused ones at once and allows 10 s for headers.
+- Remote `--url` honoured `HTTP_PROXY` (the bearer token went to the proxy, even for 127.0.0.1),
+  sent the token over plain http to other machines, echoed a URL password in errors, and read any
+  size of answer (400 MiB took 1.6 GB). Fixed as described in docs/agent-cli.md.
+- A tool server's unauthenticated `/_webcortex/health` named the app, its version, its tool count
+  and pending approvals; it now answers `{"ok": true}`. (A web app's health keeps its documented
+  detail, which `doctor` and load balancers read.)
+- The Rust address classifier called `::a.b.c.d` and `::ffff:0:a.b.c.d` public (Python: reserved);
+  169.254.170.23 is now a metadata address.
+
 **Log output cannot stop a server (2.11).** The raw-socket fuzz of `mcp serve --http` found that
 every log line was written on the request's own thread, so once stdout or stderr was a pipe nobody
 read (a harness that never drains it), a few hundred unauthenticated requests (one refusal line

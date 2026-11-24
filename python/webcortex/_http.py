@@ -7,6 +7,12 @@ anything on the path to it, could send the credential to a third party with a
 ``Location`` header. Through 2.11.0's development that is what happened to
 ``--url`` and ``--token-env``. Here a redirect is an error that names the
 origin it pointed at; nothing is sent there.
+
+Review round 1 added: proxy environment variables (``HTTP_PROXY``...) are
+ignored, so a bearer token never goes to a proxy, even for 127.0.0.1; a
+credential is not sent over plain http to another machine without
+``--insecure-http``; errors name the URL without its user information or query
+(:func:`display`); and a response is read up to :data:`MAX_RESPONSE` bytes.
 """
 
 from __future__ import annotations
@@ -15,6 +21,61 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
+
+
+#: The most a response to the command line's own requests may hold (64 MiB).
+MAX_RESPONSE = 64 * 1024 * 1024
+
+
+class ResponseTooLarge(Exception):
+    """A response over :data:`MAX_RESPONSE`."""
+
+
+def display(url: str) -> str:
+    """``url`` for a message: scheme, host, port and path; never user information
+    (a password), a query (``?token=``) or a fragment."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "an unparsable address"
+    return origin(url) + (parts.path or "")
+
+
+def is_loopback_url(url: str) -> bool:
+    import ipaddress
+
+    try:
+        host = urllib.parse.urlsplit(url).hostname or ""
+    except ValueError:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def plain_http_refusal(url: str, *, credentials: bool, insecure: bool) -> str | None:
+    """Why a credential must not go to ``url`` (plain http to another machine), or ``None``."""
+    try:
+        scheme = urllib.parse.urlsplit(url).scheme.lower()
+    except ValueError:
+        return None
+    if scheme != "http" or not credentials or insecure or is_loopback_url(url):
+        return None
+    return (f"refusing to send a credential over plain http to {origin(url)}: anyone on the path could read it. "
+            "Use https, or pass --insecure-http (WEBCORTEX_INSECURE_HTTP=1) if this network is yours")
+
+
+def read_capped(res: Any, limit: int | None = None) -> bytes:
+    """The body of ``res``, refusing one over ``limit`` bytes (default :data:`MAX_RESPONSE`;
+    read at most ``limit + 1``)."""
+    limit = MAX_RESPONSE if limit is None else limit
+    data = res.read(limit + 1)
+    if len(data) > limit:
+        raise ResponseTooLarge(f"the response is over {limit // (1024 * 1024)} MiB; not read")
+    return data
 
 
 def origin(url: str) -> str:
@@ -52,7 +113,9 @@ class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
         raise RedirectRefused(newurl, code)
 
 
-_OPENER = urllib.request.build_opener(_RefuseRedirect)
+# ProxyHandler({}): HTTP_PROXY / HTTPS_PROXY / ALL_PROXY are not consulted (the
+# credential would go to the proxy); the URL given is the only place it goes.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RefuseRedirect)
 
 
 def urlopen(req: urllib.request.Request | str, *, timeout: float) -> Any:
