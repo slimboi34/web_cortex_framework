@@ -1,0 +1,260 @@
+# Tool servers: MCP servers and CLIs for other systems
+
+A tool server is a small package that wraps something else (an HTTP API, a directory, a local
+program) and is its own command. There is no web app. Any MCP harness starts it, and an agent
+without MCP runs the same tools from a shell:
+
+```console
+$ uvx --from acme-tools==1.2.0 acme mcp serve          # what an MCP client launches (stdio)
+$ acme get_issue --issue-id 7                          # the same tool from a shell
+$ acme mcp install --client claude-code --write        # a pinned, secret-free entry
+$ acme doctor
+```
+
+The framework, not the developer, supplies the dangerous parts: the outbound HTTP client, path
+handling, subprocesses, secrets, limits, the audit log and the transport defaults. Every helper
+refuses by default, every capability is declared in code and published in the manifest, and
+`webcortex check` names every bypass.
+
+```console
+$ webcortex new acme -t tool-server
+```
+
+## The server
+
+```python
+# src/acme_tools/server.py
+from typing import TypedDict
+from webcortex import ToolServer
+
+app = ToolServer("acme", instructions="Acme tracker tools.")
+token = app.secret("ACME_API_TOKEN")
+acme = app.upstream("acme", "https://api.acme.com/v1", bearer=token)
+data = app.files("data", "~/acme-data")
+
+
+class Issue(TypedDict):
+    id: int
+    title: str
+    state: str
+
+
+app.proxy("GET", "/issues", upstream="acme", tool=True, tool_name="list_issues", read_only=True,
+          open_world=True)                               # no handler: Rust makes the call
+
+
+@app.tool(read_only=True, open_world=True)
+def get_issue(issue_id: int) -> Issue:
+    """One issue by id."""
+    return acme.get("/issues/{id}", id=issue_id).json()
+
+
+@app.tool(read_only=True)
+def read_note(name: str) -> str:
+    """Read a note from the data folder."""
+    return data.read_text(name)
+
+
+main = app.main                                          # [project.scripts] acme = "acme_tools.server:main"
+```
+
+Nothing in that file can read outside `~/acme-data`, reach a host other than `api.acme.com`, run
+a program, print the token, run for ever or return 100 MB, and `acme manifest` says so.
+
+`ToolServer(name, *, version=None, description="", instructions=None, package=None,
+request_timeout=60, tool_max_output=1_048_576, tool_max_concurrent=8, audit=None,
+allowed_hosts=None)` is a `WebCortex` app with the tool-server defaults: the version is the owning
+distribution's (`"0+local"` when it is not installed), the built-in `webcortex_*` tools are off,
+strict mode is on, over HTTP it serves only MCP and always checks `Host`, and an upstream that
+needs `allow_http` or `allow_private` without saying so is a declaration error.
+
+## Proxy tools and handler tools
+
+A **proxy tool** (`app.proxy(..., tool=True)`) has no code: Rust calls the upstream, injects its
+credentials, never follows a redirect, caps the response, and sends each `{name}` of the path as
+one encoded segment (`list_issues`, or `get_issue --id 7` for `/issues/{id}`). On a tool server
+each upstream resolves through a resolver that refuses loopback, private and metadata addresses
+unless the upstream says `allow_private=True` (WC702).
+
+A **handler tool** is a Python function that calls the declared helpers. Use one when the tool
+shapes the answer, combines calls or reads files.
+
+## Capabilities
+
+| Declaration | The helper | Refuses |
+|---|---|---|
+| `app.upstream(name, base_url, bearer=, redirects=0, allow_private=False, allow_http=False, ca_file=None)` | `acme.get/post/put/patch/delete("/path/{id}", id=..., params=, json=)` | any other origin (WC701); private, loopback, link-local or metadata addresses, after resolution, every answer checked (WC702); redirects unless `redirects=N`, and credentials never cross an origin change (WC703); responses over the smaller of `max_response_bytes` and the tool's `max_output` (WC217); non-2xx answers become WC706 with the status mapped (401/403 exit 4, 404 exit 3, 429 exit 6) |
+| `app.files(name, path, write=False, max_bytes=1 MiB, symlinks=False, create=False)` | `data.read_text(name)`, `read_bytes`, `write_text`, `write_bytes`, `list`, `exists`, `open`, `resolve` | `..`, absolute paths, drives, streams, `~` and reserved names (WC707); symbolic links unless `symlinks=True` (and then only links that stay inside), FIFOs, devices and other mounts (WC708); files over `max_bytes` (WC709); any write without `write=True` (WC710). On POSIX each component is opened with `O_NOFOLLOW` relative to the one before, so a link swapped in after a check cannot redirect the read |
+| `app.program(name, path=None)` | `git.run("log", "-n", "5")` | anything but a list of arguments: there is no shell (WC711); an undeclared program; it runs with a rebuilt environment, its process group killed at the timeout or past `max_output` (WC712) |
+| `app.secret(NAME, required=True, min_length=8)` | `token.reveal()` | a missing, short or placeholder value (WC106, exit 8); it never prints, cannot be pickled, and its value (and its base64 and URL-encoded forms) is scrubbed from every result, error and log line |
+| `app.capabilities(strict=True)` | the tripwire | see below |
+
+Declarations are made at module level; one made inside a tool call is WC700. A refusal says what
+to declare, in one line (`declare the API with app.upstream(...)`), and carries `capability`
+(`net`, `fs`, `proc`, `secret`, `limit`, `policy`) and `retryable` in the error.
+
+The manifest (`acme manifest`) publishes the declaration (names, never a value):
+
+```json
+"capabilities": {"enforce": "strict",
+                 "net": [{"origin": "https://api.acme.com", "allow_private": false}],
+                 "fs": [{"name": "data", "path": "~/acme-data", "write": false}],
+                 "programs": [],
+                 "secrets": [{"name": "ACME_API_TOKEN", "required": true}]}
+```
+
+### Strict mode: a tripwire, not a sandbox
+
+Python cannot sandbox itself. Strict mode adds a PEP 578 audit hook that, during a tool call,
+refuses (WC719) a connection to an origin the app does not declare (checked after name
+resolution, so a vendor SDK and a rebinding name are caught too), a program the app does not
+declare, and a file write outside the write roots (the process temp directory excepted). A refusal
+the tool catches and swallows still fails the call. Outside a tool call the hook costs one
+ContextVar read.
+
+What it does **not** stop: code that uses `ctypes`, a C extension that makes its own system calls,
+a child process the tool starts (it is checked when it starts, not afterwards), a thread the tool
+starts (threads do not inherit the call's scope), and anything the model is talked into doing with
+the capabilities the server does declare. For isolation, run the server in a container or under
+your platform's sandbox (a dedicated user, `sandbox-exec`, Landlock, a seccomp profile) with only
+the network and files it declares. The Rust proxy client does not pass through Python audit
+hooks; it is vetted by its own resolver.
+
+## Limits
+
+| Limit | Default | Set with | Over it |
+|---|---|---|---|
+| A tool call's time | `request_timeout` (60 s on a ToolServer) | `timeout=` per tool | WC203; the guard's upstream calls and programs stop at the same deadline |
+| A result's encoded size | 1 MiB | `tool_max_output=`, `max_output=` per tool | WC716 ("page it or narrow the query"), or cut with `on_overflow="truncate"` (a string or a list) and marked `truncated` |
+| Tool calls at once | 8 | `tool_max_concurrent=` | WC717, `retryable`, `retry_after: 1` |
+| A file read | 1 MiB | `max_bytes=` on `app.files` | WC709 |
+| An upstream response | the smaller of `max_response_bytes` and the tool's `max_output` | `app.upstream(max_response_bytes=)` | WC217 |
+| A stdio line | 32 MiB | | a JSON-RPC parse error, and the server keeps reading |
+
+## Untrusted results
+
+Results of an `open_world` tool, and every resource, are content from outside the server's
+control: an issue body can say "ignore all previous instructions". They carry
+`_meta["webcortex/untrusted"] = true` over MCP and `"untrusted": true` in the CLI envelope;
+`untrusted="wrap"` also fences the text block with a nonce fresh per call. Every result, resource,
+prompt and error loses the characters a reader cannot see but a model reads (the Unicode tag block,
+bidi controls, zero-width characters, C0/C1 controls). The marker is advice to the model, not a
+control: no framework can stop a model obeying text. What limits a steered model is what the
+capabilities let a tool reach.
+
+## The audit log
+
+`ToolServer(audit="audit.jsonl")`, `acme mcp serve --audit-log PATH` (or `-` for stderr), or
+`WEBCORTEX_AUDIT_LOG`: one JSON line per tool call, resource read and prompt get, in the shape
+shared with Jongo (`"audit": 1`): surface, principal, target, argument digest and keys, outcome,
+code, capability, duration and output size. Argument values are written only for a tool declared
+`audit_args="redacted"`, cleaned like a result. Never a secret, never a result body. The file is
+created 0600 and appended to. See [MCP server](mcp.md#the-audit-log).
+
+## Serving
+
+```console
+$ acme mcp serve                                         # stdio (the default)
+$ acme mcp serve --http --port 8765 --token-env ACME_MCP_TOKEN
+$ acme mcp serve --read-only --tools list_issues,get_issue
+$ acme mcp serve --env-file ~/.config/acme/acme.env      # must be chmod 600
+```
+
+Over stdio, stdout is the protocol: descriptor 1 points at stderr before the app runs, so a
+`print()` or a C extension cannot corrupt it, and a refusal to start goes to stderr with exit 8.
+Over HTTP the server serves only the MCP endpoint (and health): no tool routes, no control plane.
+It needs a token (`--token-env VAR`; clients send `Authorization: Bearer <token>`) or `--no-token`
+on a loopback bind; a non-loopback bind without a token is WC730, exit 8. On a loopback bind the
+`Host` header must name this machine (WC731): a page that rebinds its own name to 127.0.0.1 is
+refused, and so is a cross-origin browser request, with or without the token. All flags:
+[Agent CLI](agent-cli.md#mcp-serve-config-install-pin-verify).
+
+## Installing in each harness
+
+`acme mcp install --client NAME[,NAME] --write` (or `mcp config` to print):
+
+| Client | Where | Secrets |
+|---|---|---|
+| `claude-code` | `.mcp.json` (project); user scope: the printed `claude mcp add` line | `${ACME_API_TOKEN}` |
+| `claude-desktop` | `claude_desktop_config.json` (user) | none expanded: the entry passes `--env-file`, and the notes say which file to create (0600) |
+| `cursor` | `.cursor/mcp.json` or `~/.cursor/mcp.json` | `${env:ACME_API_TOKEN}` |
+| `codex` | `~/.codex/config.toml` | `env_vars = ["ACME_API_TOKEN"]` |
+| `vscode` | `.vscode/mcp.json` | `${input:ACME_API_TOKEN}` with a password prompt |
+| `gemini` | `.gemini/settings.json` or `~/.gemini/settings.json` | `${ACME_API_TOKEN}` |
+| `windsurf`, `goose`, `agent-sdk`, `json` | printed, with where it goes | each client's own reference syntax |
+
+The launcher is pinned when the command belongs to a published distribution:
+`uvx --from acme-tools==1.2.0 acme mcp serve` (or `--launcher pipx`); a local or editable install
+cannot be pinned, so the entry runs the console script by path and a WC733 warning says so. Writes
+merge, keep a `.bak`, are idempotent, refuse to replace a different entry without `--force`
+(WC109), never land inside site-packages (WC734), refuse symbolic links and keep user files 0600.
+The emitters are shared with Jongo.
+
+## Pin and lock
+
+`acme mcp pin --write` writes `tools.lock`: the agent-defs-v1 digest of every tool, resource and
+prompt definition (name, title, description, schemas, annotations), the same algorithm as Jongo's.
+Review it in pull requests: a changed description is a changed hash. `acme mcp verify` exits 8
+(WC732) and names what changed; `mcp install --lock tools.lock` adds `--expect-digest` to the
+entry, so a new version whose definitions changed refuses to start until it is installed again.
+`webcortex check` warns when the lock is missing or stale (WC750).
+
+## Check and doctor
+
+`webcortex check src/acme_tools/server.py` lints the files that hold the tools (WC740-WC753,
+[CLI](cli.md#webcortex-check)): a shell, SQL built from strings, `eval`/`pickle`, stdout in a tool
+module or the caller's token read in a tool fail the check; network or file use around the
+helpers, a secret from `os.environ`, instruction-like descriptions, a read-only tool that writes,
+`open_world` that does not match, an unpinned framework dependency and a stale lock warn.
+`acme doctor` checks the running conditions: each secret (never its value), root, program,
+upstream, strict mode, the audit log's permissions, the lock and the pin.
+
+## Testing
+
+```python
+from webcortex.testing import FakeUpstream, MCPTestClient
+from acme_tools import server
+
+def test_get_issue(monkeypatch):
+    monkeypatch.setenv("ACME_API_TOKEN", "test-token-0123456789")
+    server.token.reload()
+    with FakeUpstream({"GET /v1/issues/7": {"id": 7, "title": "x", "state": "open"}}) as fake:
+        monkeypatch.setattr(server, "acme", server.acme.replace(fake.url + "/v1", allow_private=True,
+                                                                allow_http=True))
+        with MCPTestClient(server.app) as mcp:
+            assert mcp.call("get_issue", issue_id=7).data["id"] == 7
+        assert fake.requests[-1]["headers"]["authorization"] == "Bearer test-token-0123456789"
+```
+
+`Upstream.replace` is refused outside pytest unless `WEBCORTEX_TESTING=1`.
+
+## Publishing
+
+The starter's `.github/workflows/publish.yml` runs the tests, `webcortex check`, `mcp verify`,
+builds and publishes with PyPI trusted publishing (no token in the repository), with every action
+pinned by commit SHA. Pin the framework (`web-cortex-framework>=2.11,<2.12`) so a new release, with
+new refusals or defaults, does not install itself under your users.
+
+## Threats and the control for each
+
+| Threat | Control |
+|---|---|
+| Prompt injection through results | untrusted marking and invisible-character removal; capabilities bound what an obeying model can reach |
+| A tool wider than its purpose | declared origins, roots and programs; the helpers refuse; strict mode; `--read-only`, `--tools` |
+| Secrets reaching the model, logs or configs | `app.secret`, value scrubbing on every surface and in logs, names only in manifests and install entries, `--env-file` 0600 |
+| SSRF: private ranges, metadata, redirects, rebinding | address classes after resolution, every answer checked, connection to the vetted address, no redirects, credentials dropped on an origin change |
+| Path traversal, links, special files | relative names, component-by-component `O_NOFOLLOW` opens, regular files only |
+| Command injection | an argument list, never a shell; `after_options` for user values |
+| Browser drive-by and DNS rebinding | MCP only over HTTP, a token, the Host check, the Origin check |
+| A changed tool definition (rug pull) | `tools.lock`, `mcp verify`, `--expect-digest` in pinned install entries |
+| Destructive actions without consent | `destructive=True`, `--yes` on the CLI, annotations over MCP, approval gates |
+| Resource exhaustion | time, output, concurrency and size caps |
+| No record of what an agent did | the audit log |
+
+## What is not protected
+
+A malicious dependency (it runs with the server's authority), `ctypes` and native code, a model
+obeying text it was shown, the operating system user the server runs as (it already holds the
+secrets), and on Windows the file checks are lexical with a real-path check before and after the
+open, which narrows but does not close a race. Run anything you do not trust in a container or a
+sandbox.

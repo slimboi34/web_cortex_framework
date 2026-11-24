@@ -26,7 +26,7 @@ from typing import Any
 
 from .local import HANDSHAKE_VERSIONS, MODERN, LocalApp, envelope
 
-__all__ = ["MCPTestClient", "MCPError", "ToolResult", "ResourceResult", "PromptResult"]
+__all__ = ["MCPTestClient", "MCPError", "ToolResult", "ResourceResult", "PromptResult", "FakeUpstream"]
 
 
 class MCPError(Exception):
@@ -208,3 +208,74 @@ class MCPTestClient:
     def get_prompt(self, name: str, /, **arguments: str) -> PromptResult:
         result = self.rpc("prompts/get", {"name": name, "arguments": arguments})
         return PromptResult(result["messages"], result.get("description"))
+
+
+class FakeUpstream:
+    """A fake HTTP API on 127.0.0.1 for testing a tool server (2.11), with canned answers and a
+    request log. Point a declared upstream at it with ``Upstream.replace`` (tests only)::
+
+        with FakeUpstream({"GET /v1/issues/7": {"id": 7}}) as fake:
+            monkeypatch.setattr(server, "api", server.api.replace(fake.url + "/v1",
+                                                                  allow_private=True, allow_http=True))
+            ...
+            assert fake.requests[-1]["headers"]["authorization"] == "Bearer test-token-..."
+
+    A route's answer is a JSON value (200), ``(status, value)``, ``(status, value, headers)``
+    or a callable taking the request dict and returning one of those. Unknown routes answer
+    404. ``requests`` holds ``{method, path, query, headers (lower-case), body}``.
+    """
+
+    def __init__(self, routes: dict | None = None) -> None:
+        self.routes = dict(routes or {})
+        self.requests: list[dict] = []
+        self.url = ""
+        self._server: Any = None
+
+    def __enter__(self) -> "FakeUpstream":
+        import json as _json
+        import threading
+        import urllib.parse
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a: Any) -> None:
+                pass
+
+            def _answer(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                parts = urllib.parse.urlsplit(self.path)
+                request = {"method": self.command, "path": parts.path, "query": urllib.parse.parse_qs(parts.query),
+                           "headers": {k.lower(): v for k, v in self.headers.items()},
+                           "body": body.decode("utf-8", "replace")}
+                fake.requests.append(request)
+                answer = fake.routes.get(f"{self.command} {parts.path}", (404, {"error": "no such fake route"}))
+                if callable(answer):
+                    answer = answer(request)
+                status, value, headers = 200, answer, {}
+                if isinstance(answer, tuple):
+                    status, value = answer[0], answer[1]
+                    headers = answer[2] if len(answer) > 2 else {}
+                raw = value if isinstance(value, bytes) else _json.dumps(value).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                for k, v in headers.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(raw)
+
+            do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = _answer
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server.daemon_threads = True
+        threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()

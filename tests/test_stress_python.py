@@ -1120,7 +1120,9 @@ def test_every_starter_survives_a_name_and_description_with_quotes(template, tmp
     name = 'my "best" app\\'
     description = 'It\'s "great"\nand """triple""" quoted'
     files = starters.files_for(template, name, description)
-    ast.parse(files["api.py"])  # a SyntaxError in a fresh project is the worst first impression
+    # The tool-server starter is a src-layout package (its command is its name).
+    module = next((f for f in files if f.endswith("/server.py")), "api.py")
+    ast.parse(files[module])  # a SyntaxError in a fresh project is the worst first impression
     for relative, contents in files.items():
         path = tmp_path / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1130,7 +1132,14 @@ def test_every_starter_survives_a_name_and_description_with_quotes(template, tmp
         monkeypatch.setenv(var, "test-key-abcdefghijklmnop")
     from webcortex.cli import _load_app
 
-    app = _load_app("api.py")
+    app = _load_app(module)
+    if template == "tool-server":
+        import tomllib
+
+        assert tomllib.loads(files["pyproject.toml"])["project"]["description"] == description
+        assert app.name == "my-best-app"
+        app.check()
+        return
     assert app.name == name and app.description == description
     app.check()
     if app.database:

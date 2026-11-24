@@ -52,7 +52,14 @@ Built on 2.10.0, whose bridge and hot path are unchanged.
   `agents-md --write`, and `--url` with the same output and exit codes. The conventions are shared
   with Jongo's generated CLIs. [docs/agent-cli.md](docs/agent-cli.md).
 - **`webcortex.testing.MCPTestClient`**, in-process MCP for tests, on `_core.LocalApp`.
-- **`webcortex new -t mcp`** and **`-t cli`** starters.
+- **`webcortex new -t mcp`** and **`-t cli`** starters, and **`-t tool-server`**: a src-layout
+  package that is its own command (`[project.scripts]`, `web-cortex-framework>=2.11,<2.12`), an
+  upstream, a secret and a file root through the guard, tests against
+  **`webcortex.testing.FakeUpstream`** (a fake API on 127.0.0.1 with a request log; point an
+  upstream at it with `Upstream.replace`, tests only), `tools.lock`, README and AGENTS.md rules,
+  and a publish workflow with commit-pinned actions and trusted publishing. No model key needed.
+  The `mcp` and `cli` starters now pin the framework (`>=2.11,<2.12`), the `mcp` starter has a
+  `pyproject.toml`, and its librarian agent became a commented next step. [Tool servers](docs/tool-servers.md).
 - **`webcortex check`** reports `agent_surface` problems (undescribed or undeclared-destructive
   tools, destructive tools callable with no credential, schemas that are not objects or whose
   `$ref` does not resolve, CLI flag collisions, an MCP endpoint no key can reach); **`doctor`**

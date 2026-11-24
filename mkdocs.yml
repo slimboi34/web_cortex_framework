@@ -74,6 +74,7 @@ nav:
   - Getting started:
       - Installation: installation.md
       - Tutorial: tutorial.md
+      - Tool servers: tool-servers.md
       - How it works: concepts.md
   - Building:
       - Routing: routing.md

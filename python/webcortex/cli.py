@@ -506,9 +506,22 @@ def _cmd_new(args: argparse.Namespace) -> int:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(contents)
 
+    if args.template == "tool-server":
+        # The definitions lock, so the first change to a tool shows up in review.
+        server = next(target / r for r in files if r.endswith("/server.py"))
+        try:
+            files["tools.lock"] = _write_lock_for(server, target / "tools.lock")
+        except Exception as e:  # noqa: BLE001 - the project is usable without it
+            print(f"webcortex: tools.lock not written ({type(e).__name__}: {e}); run `mcp pin --write`",
+                  file=sys.stderr)
     print(f"Created {target}/ from the '{args.template}' starter:\n")
     for relative in sorted(files):
         print(f"  {target}/{relative}")
+    if args.template == "tool-server":
+        script = starters._script_name(name)
+        print(f"\nNext:\n  cd {target}\n  pip install -e \".[dev]\"\n  pytest\n  {script} doctor\n"
+              f"  {script} mcp install --client claude-code --write\n")
+        return 0
     print(
         f"\nNext:\n"
         f"  cd {target}\n"
@@ -517,6 +530,25 @@ def _cmd_new(args: argparse.Namespace) -> int:
         f"  webcortex dev\n"
     )
     return 0
+
+
+def _write_lock_for(server: Path, lock: Path) -> str:
+    """Load a starter's server module from its file and write its definitions lock."""
+    import importlib.util
+    import json as _json
+
+    from .standalone import lock_document
+
+    sys.path.insert(0, str(server.parent.parent))
+    try:
+        spec = importlib.util.spec_from_file_location(f"_webcortex_new_{server.parent.name}", server)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        text = _json.dumps(lock_document(module.app), indent=2, sort_keys=True) + "\n"
+    finally:
+        sys.path.remove(str(server.parent.parent))
+    lock.write_text(text, encoding="utf-8")
+    return text
 
 
 def main(argv: list[str] | None = None) -> int:

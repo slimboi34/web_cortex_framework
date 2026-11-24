@@ -467,6 +467,9 @@ def test_env_example_ships_no_usable_secret():
         env = starters.files_for(template, "demo", "a demo")[".env.example"]
         assert "replace-me" not in env
         values = dict(line.split("=", 1) for line in env.splitlines() if line and not line.startswith("#"))
+        if template == "tool-server":  # its own secret, by name, with no value
+            assert values == {"DEMO_API_TOKEN": ""} and "chmod 600" in env
+            continue
         assert values == {"WEBCORTEX_API_KEY": "", "WEBCORTEX_JWT_SECRET": ""}
         assert "webcortex keygen" in env
 
