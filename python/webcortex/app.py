@@ -3244,6 +3244,11 @@ class _CallContext:
         self._deadline.__enter__()
         self._scope = self._state = None
         if app._policy.enforce == "strict":
+            # The tripwire (a PEP 578 audit hook, installed once per process) watches
+            # this call: a connection, program or file write the app does not declare
+            # is refused, WC719. A tripwire, not a sandbox.
+            if not _guard._core.tripwire_installed():
+                _guard._core.install_tripwire()
             self._scope = _guard.scope(app._policy)
             self._state = self._scope.__enter__()
         return self

@@ -93,6 +93,12 @@ Built on 2.10.0, whose bridge and hot path are unchanged.
   tool module, token passthrough) fail the check; the rest warn; `# guard: allow WC741 <reason>` is
   listed, not hidden. **`doctor` for a tool server** (and the `<prog> doctor` built-in): secrets,
   roots, programs, upstreams, strict mode, the audit log (WC754), the lock and the pin.
+- **Strict mode** (`app.capabilities(strict=True)`, the default on a `ToolServer`): during each tool
+  call a PEP 578 audit hook refuses a connection, a program or a file write the app does not declare,
+  even when the code bypasses the helpers (WC719); a refusal the tool swallows still fails the call.
+  It is a tripwire, not a sandbox: ctypes, a C extension or a child process can step around it, and
+  the Rust proxy client is not watched (it is vetted by its own resolver). Threads a tool starts do
+  not inherit the scope.
 - **The audit log**: `WebCortex(audit=PATH)` / `--audit-log` / `WEBCORTEX_AUDIT_LOG` writes one
   JSON line per tool call, resource read and prompt get on an agent surface (the shared contract's
   `"audit": 1` record: surface, principal, target, argument digest and keys, outcome, code,
