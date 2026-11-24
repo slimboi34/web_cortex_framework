@@ -159,6 +159,20 @@ pub struct PeerCount {
     open: Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
 }
 
+impl PeerCount {
+    /// A place for one more connection from `ip`, or `None` when that peer holds `cap`.
+    pub fn admit(self: &Arc<Self>, ip: std::net::IpAddr) -> Option<PeerSlot> {
+        let ip = peer_key(ip);
+        let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
+        let n = open.entry(ip).or_insert(0);
+        if *n >= self.cap {
+            return None;
+        }
+        *n += 1;
+        Some(PeerSlot(Some((self.clone(), ip))))
+    }
+}
+
 /// One connection's place in its peer's count; given back when dropped.
 pub struct PeerSlot(Option<(Arc<PeerCount>, std::net::IpAddr)>);
 
@@ -496,15 +510,10 @@ impl App {
     /// A place for one more connection from `ip`, or `None` when that peer
     /// already holds `max_connections_per_peer`. Always granted when uncapped.
     pub fn admit_peer(&self, ip: std::net::IpAddr) -> Option<PeerSlot> {
-        let Some(count) = &self.peers else { return Some(PeerSlot(None)) };
-        let ip = peer_key(ip);
-        let mut open = count.open.lock().unwrap_or_else(|p| p.into_inner());
-        let n = open.entry(ip).or_insert(0);
-        if *n >= count.cap {
-            return None;
+        match &self.peers {
+            None => Some(PeerSlot(None)),
+            Some(count) => count.admit(ip),
         }
-        *n += 1;
-        Some(PeerSlot(Some((count.clone(), ip))))
     }
 
     pub fn admit_connection(&self) -> Option<ConnectionSlot> {
@@ -2269,18 +2278,7 @@ mod tests {
     fn a_peer_holds_at_most_its_cap_and_gets_places_back() {
         // Review round 2 (J1): one peer's connections can't take another's.
         let count = Arc::new(PeerCount { cap: 2, open: Default::default() });
-        let app_peers = Some(count.clone());
-        let admit = |ip: &str| -> Option<PeerSlot> {
-            let count = app_peers.as_ref().unwrap();
-            let ip = peer_key(ip.parse().unwrap());
-            let mut open = count.open.lock().unwrap();
-            let n = open.entry(ip).or_insert(0);
-            if *n >= count.cap {
-                return None;
-            }
-            *n += 1;
-            Some(PeerSlot(Some((count.clone(), ip))))
-        };
+        let admit = |ip: &str| count.admit(ip.parse().unwrap());
         let a = admit("127.0.0.1").unwrap();
         let _b = admit("::ffff:127.0.0.1").expect("the same peer, written as IPv6");
         assert!(admit("127.0.0.1").is_none(), "the third from one peer is refused");
