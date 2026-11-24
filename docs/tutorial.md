@@ -156,13 +156,20 @@ also sees. This excerpt keeps only the new one:
   "result": {
     "tools": [
       {
+        "_meta": {
+          "webcortex/actuator": false,
+          "webcortex/approval": "never",
+          "webcortex/destructive": false,
+          "webcortex/op": "python"
+        },
         "annotations": {
           "actuator": false,
           "destructiveHint": false,
           "idempotentHint": true,
           "openWorldHint": false,
           "readOnlyHint": true,
-          "requiresApproval": false
+          "requiresApproval": false,
+          "title": "Summarise a ticket for a human or an agent."
         },
         "description": "Summarise a ticket for a human or an agent.",
         "inputSchema": {
@@ -174,7 +181,9 @@ also sees. This excerpt keeps only the new one:
           "required": ["id"],
           "type": "object"
         },
-        "name": "get_tickets_by_id_summary"
+        "name": "get_tickets_by_id_summary",
+        "outputSchema": {"type": "object"},
+        "title": "Summarise a ticket for a human or an agent."
       }
     ]
   }

@@ -75,7 +75,15 @@ pub struct App {
     /// Flipped once at shutdown. Every WebSocket holds a receiver, so "no
     /// receivers left" is "every socket has said goodbye".
     shutdown: tokio::sync::watch::Sender<bool>,
+    /// Built for an in-process surface (stdio MCP, the agent CLI, the test
+    /// client): no control plane, so nobody could halt it. Permanently
+    /// halted, and actuators are left out of its tool lists.
+    in_process: bool,
 }
+
+/// Why an in-process app refuses actuators: the emergency stop that governs
+/// them lives in the served app, in another process.
+pub const IN_PROCESS_HALT: &str = "actuators run only in the served app";
 
 /// Load the app's templates and check every page's template parses — what a
 /// boot does, and what `webcortex check` does too, so a typo or a missing
@@ -290,7 +298,23 @@ impl App {
             devices,
             recorder,
             tracer,
+            in_process: false,
         })
+    }
+
+    /// This app, for an in-process surface: halted for good (a release does
+    /// nothing), so actuators refuse everywhere in it, nested calls included.
+    pub fn into_in_process(mut self) -> Self {
+        self.in_process = true;
+        *self.halt.lock().unwrap_or_else(|p| p.into_inner()) = Some(serde_json::json!({
+            "reason": IN_PROCESS_HALT, "by": "in-process", "since_unix": 0, "permanent": true,
+        }));
+        self
+    }
+
+    /// Whether this app was built for an in-process surface.
+    pub fn is_in_process(&self) -> bool {
+        self.in_process
     }
 
     /// Claim a place for a new connection, or `None` when `max_connections`
@@ -503,6 +527,11 @@ impl App {
 
     /// Release the emergency stop. Returns whether it was engaged.
     pub fn release(&self, by: &Principal) -> bool {
+        if self.in_process {
+            // Nobody in this process could halt it again.
+            tracing::warn!(by = %by.id, "refused to release an in-process app: {IN_PROCESS_HALT}");
+            return false;
+        }
         let was = self.halt.lock().unwrap_or_else(|p| p.into_inner()).take();
         if was.is_some() {
             tracing::warn!(by = %by.id, "actuators released");
@@ -1908,7 +1937,7 @@ const PATH_SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
 
 /// Fill a route template's `{name}` segments with values, each encoded so it
 /// stays exactly one path segment.
-fn substitute_path(
+pub(crate) fn substitute_path(
     template: &str,
     params: &std::collections::BTreeMap<String, String>,
 ) -> String {

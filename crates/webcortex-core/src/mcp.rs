@@ -374,44 +374,72 @@ fn tool_descriptors(app: &App, caller: &Principal) -> Vec<Value> {
 }
 
 fn app_tool_descriptors(app: &App, caller: &Principal) -> Vec<Value> {
-    app.exposed_tools()
-        .into_iter()
-        .filter(|r| {
-            let mut required = r.scopes.clone();
-            required.extend(r.tool.scopes.iter().cloned());
-            caller.missing_scopes(&required).is_empty()
-        })
-        .map(|r| {
-            let description = if r.description.is_empty() {
-                if r.summary.is_empty() {
-                    format!("{} {}", r.method, r.path)
-                } else {
-                    r.summary.clone()
-                }
-            } else {
-                r.description.clone()
-            };
-            json!({
-                "name": r.tool_name(),
-                "description": description,
-                "inputSchema": r.input_schema.clone().unwrap_or_else(|| json!({
-                    "type": "object", "properties": {}
-                })),
-                "annotations": {
-                    "readOnlyHint": r.tool.read_only,
-                    "idempotentHint": r.tool.idempotent,
-                    // Surfaced so a client can warn a user before a call that
-                    // will block on human approval.
-                    "requiresApproval": r.approval == crate::manifest::Approval::Required,
-                    // A tool that moves hardware acts on the world outside the
-                    // app; clients use these hints to decide when to confirm.
-                    "destructiveHint": r.actuator,
-                    "openWorldHint": r.actuator,
-                    "actuator": r.actuator,
-                },
-            })
-        })
-        .collect()
+    crate::surface::list_tools(app, caller).iter().map(tool_descriptor).collect()
+}
+
+/// One tool as MCP describes it. `destructiveHint` is left out when the tool
+/// does not say, so the spec's default (`true`) applies: saying `false` for a
+/// tool nobody vouched for is the unsafe direction.
+pub(crate) fn tool_descriptor(t: &crate::surface::ToolView) -> Value {
+    let r = t.route;
+    let mut annotations = json!({
+        "readOnlyHint": r.tool.read_only,
+        "idempotentHint": r.tool.idempotent,
+        "openWorldHint": t.open_world,
+        // Deprecated in 2.11 (use _meta): kept inside annotations this release.
+        "requiresApproval": t.approval_required,
+        "actuator": r.actuator,
+    });
+    if let Some(title) = &t.title {
+        annotations["title"] = json!(title);
+    }
+    if let Some(d) = t.destructive {
+        annotations["destructiveHint"] = json!(d);
+    }
+    let mut meta = json!({
+        "webcortex/approval": if t.approval_required { "required" } else { "never" },
+        "webcortex/actuator": r.actuator,
+        "webcortex/op": r.op.kind(),
+        "webcortex/destructive": t.destructive,
+    });
+    if !r.tool.examples.is_empty() {
+        meta["webcortex/examples"] = json!(r.tool.examples);
+    }
+    let mut d = json!({
+        "name": t.name,
+        "description": t.description,
+        "inputSchema": t.input_schema,
+        "annotations": annotations,
+        "_meta": meta,
+    });
+    if let Some(title) = &t.title {
+        d["title"] = json!(title);
+    }
+    if let Some(schema) = t.output_schema {
+        d["outputSchema"] = object_output_schema(schema);
+    }
+    d
+}
+
+/// An output schema with an object at its root, as MCP before 2026-07-28
+/// requires: a non-object result is sent as `{"result": value}`, so its
+/// schema is wrapped the same way, with `$defs` kept at the root where its
+/// `$ref`s point.
+pub(crate) fn object_output_schema(schema: &Value) -> Value {
+    if schema.get("type").and_then(|t| t.as_str()) == Some("object") {
+        return schema.clone();
+    }
+    let mut inner = schema.clone();
+    let mut wrapper = json!({"type": "object", "properties": {}, "required": ["result"]});
+    if let Some(obj) = inner.as_object_mut() {
+        for key in ["$defs", "definitions"] {
+            if let Some(defs) = obj.remove(key) {
+                wrapper[key] = defs;
+            }
+        }
+    }
+    wrapper["properties"]["result"] = inner;
+    wrapper
 }
 
 async fn call_tool(app: &App, params: &Value, caller: &Principal, request_id: &str) -> Result<Value, (i64, String)> {
@@ -440,63 +468,35 @@ async fn call_tool(app: &App, params: &Value, caller: &Principal, request_id: &s
         return Err((-32602, format!("unknown tool {name:?}")));
     }
 
-    // A gated tool is not callable straight off the MCP surface: approval gates
-    // exist so a human sees the call first, and honouring them only inside the
-    // agent loop would leave an obvious way around them. Nor is a flow that
-    // would run one as a step.
-    if let Some(gated) = app.gated_tool_behind(name) {
-        let message = if gated == name {
-            format!("tool {name:?} requires human approval and cannot be invoked directly over MCP")
-        } else {
-            format!("tool {name:?} runs the approval-gated tool {gated:?} and cannot be invoked directly over MCP")
-        };
-        app.recorder().record_failure("mcp", &format!("tools/call {name}"), "WC309", request_id);
-        return Ok(tool_error(&message, "WC309"));
-    }
-
-    // The MCP caller's own principal is used — no scope substitution. This is
-    // the same authority the caller would have over plain HTTP.
-    match app.call_tool_as(name, &args, caller).await {
-        Ok(value) => {
-            // An image a tool returned becomes an MCP image item beside the text, so
-            // the client's model sees the frame; the text and the structured copy
-            // keep a placeholder and the size, not megabytes of base64.
-            let (shown, images) = crate::agent::vision::extract(&value, crate::agent::vision::MAX_IMAGES);
-            let text = serde_json::to_string_pretty(&shown).unwrap_or_else(|_| shown.to_string());
-            let value = crate::agent::vision::redact(&value);
-            // MCP requires `structuredContent` to be a JSON object. A tool whose result is a
-            // list or a scalar — every `list_*` resource route, for one — is wrapped as
-            // `{"result": …}`; an object passes through unchanged. Strict clients (Claude
-            // Code among them) reject the bare value as malformed, which turned a working
-            // list route into a tool the model could not use.
-            let structured = if value.is_object() { value.clone() } else { json!({"result": value}) };
-            let mut content = vec![json!({"type": "text", "text": text})];
-            content.extend(images.iter().filter_map(mcp_image));
-            Ok(json!({
-                "content": content,
-                "structuredContent": structured,
-                "isError": false,
-            }))
-        }
-        // A failing tool is a successful protocol exchange reporting an error,
-        // so the model can read it and adapt rather than seeing a transport fault.
-        Err(e) => {
-            let code = crate::errors::code_in(&e).unwrap_or(if e.starts_with("unknown tool") { "WC314" } else { "WC308" });
-            app.recorder().record_failure("mcp", &format!("tools/call {name}"), code, request_id);
-            Ok(tool_error(&e, code))
-        }
-    }
+    // The caller's own principal, no scope substitution; the approval gate,
+    // the actuator rule, the timeout and output validation are surface's.
+    let mut ctx = crate::surface::CallCtx::new(crate::surface::Surface::McpHttp);
+    ctx.request_id = request_id.to_string();
+    let outcome = crate::surface::call(app, name, &args, caller, ctx).await;
+    Ok(call_result(outcome))
 }
 
-/// An MCP tool error: the message as text for the model, and the code and hint
-/// as structured content for a client that branches on them.
-fn tool_error(message: &str, code: &str) -> Value {
-    let hint = crate::errors::hint(code);
-    json!({
-        "content": [{"type": "text", "text": format!("{message}\n\n[{code}] {hint}")}],
-        "structuredContent": {"error": {"code": code, "message": message, "hint": hint}},
-        "isError": true,
-    })
+/// A tool call's outcome as an MCP `CallToolResult`. A failing tool is a
+/// successful protocol exchange reporting an error, so the model can read it
+/// and adapt rather than seeing a transport fault.
+pub(crate) fn call_result(outcome: crate::surface::Outcome) -> Value {
+    match outcome.result {
+        Ok(value) => {
+            // MCP before 2026-07-28 requires `structuredContent` to be an
+            // object. A list or scalar result (every `list_*` resource route,
+            // for one) is wrapped as `{"result": …}`; strict clients (Claude
+            // Code among them) reject the bare value as malformed.
+            let structured = if value.is_object() { value } else { json!({"result": value}) };
+            let mut content = vec![json!({"type": "text", "text": outcome.text})];
+            content.extend(outcome.images.iter().filter_map(mcp_image));
+            json!({"content": content, "structuredContent": structured, "isError": false})
+        }
+        Err(e) => json!({
+            "content": [{"type": "text", "text": outcome.text}],
+            "structuredContent": {"error": e.to_json()},
+            "isError": true,
+        }),
+    }
 }
 
 /// A canonical base64 image block as an MCP image content item. URL images

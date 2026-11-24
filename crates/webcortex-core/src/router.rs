@@ -217,7 +217,7 @@ fn unit_at(bytes: &[u8], i: usize) -> (usize, Unit) {
 /// decoded, once, after the match. `/books/by-author/Frank%20Herbert` therefore
 /// binds `author = "Frank Herbert"` and `/books/%31/blurb` binds `id = "1"`,
 /// which is what the query, the Python handler and the tool schema all expect.
-fn decode_param(captured: &str) -> Option<String> {
+pub(crate) fn decode_param(captured: &str) -> Option<String> {
     if !captured.contains('%') {
         return Some(captured.to_string());
     }

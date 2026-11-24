@@ -25,6 +25,7 @@ pub mod router;
 pub mod schema;
 pub mod server;
 pub mod status;
+pub mod surface;
 pub mod templates;
 pub mod trace;
 pub mod typegen;

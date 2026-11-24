@@ -98,6 +98,18 @@ A configured directory or database path does not exist. Create it or correct the
 
 Nothing answered at the app's address. Start it with `webcortex dev`, or point the command at it with --url or WEBCORTEX_HOST/WEBCORTEX_PORT.
 
+### WC109 — Client config not written {#wc109}
+
+*config*
+
+`webcortex mcp install` could not write the MCP client's config file. The message names the file; check it is writable and valid JSON or TOML, or run `webcortex mcp config` and add the entry by hand.
+
+### WC110 — Command-line usage {#wc110}
+
+*config*
+
+The command, a flag or an argument was not understood. `<prog> --help` lists the commands and `<prog> <tool> --help` a tool's flags; the message suggests the closest match.
+
 ## Routing, HTTP and request input (WC2xx)
 
 ### WC200 — Request failed {#wc200}
@@ -219,6 +231,18 @@ The server already holds max_connections open connections (10,000 by default), W
 *http · HTTP 404*
 
 No trace with that id is held. Traces are kept in memory, newest first, up to app.tracing(keep=...) and not across a restart; GET /_webcortex/traces (or `webcortex trace`) lists the ones there are, and "latest" names the newest.
+
+### WC220 — Unsupported MCP protocol version {#wc220}
+
+*http · HTTP 400*
+
+The client asked for an MCP revision this server does not speak. The error's data lists the supported revisions: 2026-07-28 per request, or the initialize handshake for 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05.
+
+### WC221 — MCP header mismatch {#wc221}
+
+*http · HTTP 400*
+
+An MCP 2026-07-28 request over HTTP must send MCP-Protocol-Version, Mcp-Method and (for tools/call, resources/read and prompts/get) Mcp-Name headers equal to the body's values. Use an MCP client library, or send the headers it would.
 
 ## Agents, behaviours, flows and providers (WC3xx)
 
@@ -348,6 +372,18 @@ A run replayed from a cassette asked for a model response the cassette does not 
 
 An eval could not be run: its cassette file is not valid JSON or not a cassette this version reads, or the eval names a target that is not a tool. Delete the cassette and record again with `webcortex eval --record`, or fix the target in app.eval(...).
 
+### WC321 — Tool result does not match its output schema {#wc321}
+
+*agent · HTTP 500*
+
+The tool returned a value its declared output schema does not allow, so the value was not sent (MCP requires structured results to conform). Fix the handler or its return annotation, or turn checking off with app.mcp(output_schemas=False).
+
+### WC322 — Confirmation required {#wc322}
+
+*agent*
+
+The tool may destroy something and this run cannot ask (no terminal). Pass --yes to run it, or --dry-run to see what it would do. Declare destructive=False on a tool that only adds or reads.
+
 ## Budgets and limits (WC4xx)
 
 ### WC401 — Rate limited {#wc401}
@@ -423,6 +459,12 @@ The frame is not a PNG/JPEG/GIF/WebP, is over max_frame_bytes, or the telemetry 
 *devices · HTTP 502*
 
 A pulled IP camera did not answer with a snapshot. Check its URL, its bearer_env, and that it is reachable from the server.
+
+### WC507 — Actuators run only in the served app {#wc507}
+
+*devices · HTTP 423*
+
+This process (stdio MCP, the in-process CLI or a test client) has no emergency stop anyone could reach, so actuator tools are refused here. Call the served app instead: --url, or MCP over HTTP.
 
 ## Authentication and security (WC6xx)
 

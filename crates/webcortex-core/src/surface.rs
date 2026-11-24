@@ -1,0 +1,917 @@
+//! Agent surfaces: the one place that turns "tool name + JSON arguments +
+//! principal" into a call.
+//!
+//! MCP over HTTP, MCP over stdio, the in-process agent CLI and the test client
+//! all come through here, so the approval gate, the scope filter, the
+//! in-process actuator rule, the per-op timeout, output validation (WC321),
+//! image extraction and the audit record are each written once. Nothing else
+//! may dispatch a tool by name for a surface: a second path is a second place
+//! for a check to be forgotten.
+//!
+//! Resources and prompts are ordinary routes underneath; [`read_resource`] and
+//! [`get_prompt`] dispatch them through [`App::dispatch`] like any request.
+
+use crate::app::App;
+use crate::auth::Principal;
+use crate::http::{WebCortexRequest, WebCortexResponse};
+use crate::manifest::{Approval, Op, PromptDef, ResourceDef, Route};
+use serde_json::{Value, json};
+
+/// Which door a call came through, recorded in the audit trail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Surface {
+    McpHttp,
+    McpStdio,
+    /// The in-process agent CLI and the test client.
+    Local,
+}
+
+impl Surface {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Surface::McpHttp => "mcp-http",
+            Surface::McpStdio => "mcp-stdio",
+            Surface::Local => "cli",
+        }
+    }
+}
+
+/// A progress update from a running call: agent steps, `ctx.progress(...)`
+/// in a behaviour, flow steps. Carries step numbers and tool names only.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Progress {
+    pub progress: f64,
+    pub total: Option<f64>,
+    pub message: String,
+}
+
+/// Where a call's progress goes, when its caller asked for it.
+#[derive(Debug, Clone)]
+pub struct ProgressSink(tokio::sync::mpsc::UnboundedSender<Progress>);
+
+impl ProgressSink {
+    pub fn channel() -> (Self, tokio::sync::mpsc::UnboundedReceiver<Progress>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (Self(tx), rx)
+    }
+
+    pub fn send(&self, progress: f64, total: Option<f64>, message: impl Into<String>) {
+        let _ = self.0.send(Progress { progress, total, message: message.into() });
+    }
+}
+
+tokio::task_local! {
+    static PROGRESS: ProgressSink;
+}
+
+/// The progress sink of the surface call this task is running, if its caller
+/// asked for progress. Read by the agent loop, behaviours and flows at the
+/// edge of the call (depth 0), never by nested calls.
+pub fn current_progress() -> Option<ProgressSink> {
+    PROGRESS.try_with(|p| p.clone()).ok()
+}
+
+/// How a call is being made.
+#[derive(Debug, Clone)]
+pub struct CallCtx {
+    pub surface: Surface,
+    /// The HTTP request id, so a failure can be found in the status view.
+    pub request_id: String,
+    /// Charge this rate-limit key before running (stdio calls, and the second
+    /// and later `tools/call` of a legacy batch). `None`: already charged.
+    pub rate_key: Option<String>,
+    pub progress: Option<ProgressSink>,
+}
+
+impl CallCtx {
+    pub fn new(surface: Surface) -> Self {
+        Self { surface, request_id: String::new(), rate_key: None, progress: None }
+    }
+}
+
+/// A failure, shaped once for every surface: `{code, message, hint}` from the
+/// catalogue, plus the HTTP status the route answered with (the agent CLI maps
+/// exit codes from it), `retry_after` for a rate limit and the run's trace id.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SurfaceError {
+    pub code: String,
+    pub message: String,
+    pub hint: String,
+    pub status: Option<u16>,
+    pub retry_after: Option<u64>,
+    pub trace_id: Option<String>,
+}
+
+impl SurfaceError {
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_string(),
+            message: message.into(),
+            hint: crate::errors::hint(code).to_string(),
+            status: crate::errors::lookup(code).and_then(|e| e.status),
+            retry_after: None,
+            trace_id: None,
+        }
+    }
+
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = hint.into();
+        self
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut e = json!({"code": self.code, "message": self.message, "hint": self.hint});
+        if let Some(s) = self.status {
+            e["status"] = json!(s);
+        }
+        if let Some(r) = self.retry_after {
+            e["retry_after"] = json!(r);
+        }
+        if let Some(t) = &self.trace_id {
+            e["trace_id"] = json!(t);
+        }
+        e
+    }
+}
+
+/// What a tool call produced.
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub tool: String,
+    pub result: Result<Value, SurfaceError>,
+    /// MCP image items for images the result carried (the value itself holds
+    /// a placeholder instead of the base64).
+    pub images: Vec<Value>,
+    /// The result as text for a model to read.
+    pub text: String,
+    pub trace_id: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Tools
+// ---------------------------------------------------------------------------
+
+/// A tool as every surface describes it.
+#[derive(Debug, Clone)]
+pub struct ToolView<'a> {
+    pub route: &'a Route,
+    pub name: String,
+    pub title: Option<String>,
+    pub description: String,
+    pub input_schema: Value,
+    /// The schema results are held to, when one is declared and the app has
+    /// not turned output schemas off.
+    pub output_schema: Option<&'a Value>,
+    pub destructive: Option<bool>,
+    pub open_world: bool,
+    pub approval_required: bool,
+}
+
+impl ToolView<'_> {
+    /// The CLI asks for `--yes` unless the tool is known not to destroy anything.
+    pub fn needs_confirmation(&self) -> bool {
+        self.destructive != Some(false)
+    }
+}
+
+/// Whether `caller` holds every scope `route` demands.
+pub fn may_call(route: &Route, caller: &Principal) -> bool {
+    caller.missing_scopes(&App::scopes_of(route)).is_empty()
+}
+
+/// A tool's description for a model: its docstring, else its summary, else
+/// `METHOD /path`, with control characters other than newline and tab
+/// stripped (descriptions come from source code only; see SECURITY.md).
+pub fn describe(route: &Route) -> String {
+    let text = if !route.description.is_empty() {
+        route.description.clone()
+    } else if !route.summary.is_empty() {
+        route.summary.clone()
+    } else {
+        format!("{} {}", route.method, route.path)
+    };
+    clean(&text)
+}
+
+/// `text` without control characters other than `\n` and `\t`.
+pub fn clean(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
+}
+
+pub fn view<'a>(app: &'a App, route: &'a Route) -> ToolView<'a> {
+    let title = route
+        .tool
+        .title
+        .clone()
+        .or_else(|| (!route.summary.is_empty()).then(|| route.summary.clone()))
+        .map(|t| clean(&t));
+    ToolView {
+        route,
+        name: route.tool_name(),
+        title,
+        description: describe(route),
+        input_schema: input_schema_of(route),
+        output_schema: route.output_schema.as_ref().filter(|_| app.manifest.mcp.output_schemas),
+        destructive: app.manifest.destructive_of(route),
+        open_world: route
+            .tool
+            .open_world
+            .unwrap_or(route.actuator || matches!(route.op, Op::Proxy { .. })),
+        approval_required: route.approval == Approval::Required,
+    }
+}
+
+/// The input schema, always an object at the root.
+fn input_schema_of(route: &Route) -> Value {
+    match &route.input_schema {
+        Some(s) if s.get("type").and_then(|t| t.as_str()) == Some("object") => s.clone(),
+        _ => json!({"type": "object", "properties": {}}),
+    }
+}
+
+/// Every app tool `caller` could call through this app, in manifest order.
+/// In an in-process app, actuators are left out: they run only in the served
+/// app, where the emergency stop is.
+pub fn list_tools<'a>(app: &'a App, caller: &Principal) -> Vec<ToolView<'a>> {
+    app.exposed_tools()
+        .into_iter()
+        .filter(|r| may_call(r, caller))
+        .filter(|r| !(app.is_in_process() && r.actuator))
+        .map(|r| view(app, r))
+        .collect()
+}
+
+/// What calling `name` with `args` would do, without calling it.
+#[derive(Debug, Clone)]
+pub struct Preflight {
+    pub tool: String,
+    pub method: String,
+    pub path: String,
+    pub arguments: Value,
+    pub destructive: Option<bool>,
+    pub refusal: Option<SurfaceError>,
+}
+
+impl Preflight {
+    pub fn would_run(&self) -> bool {
+        self.refusal.is_none()
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut v = json!({
+            "tool": self.tool, "method": self.method, "path": self.path,
+            "arguments": self.arguments, "destructive": self.destructive,
+            "would_run": self.would_run(),
+        });
+        if let Some(r) = &self.refusal {
+            v["refusal"] = r.to_json();
+        }
+        v
+    }
+}
+
+/// Resolve the tool, check the caller's scopes, the approval gate, the
+/// in-process actuator rule, the emergency stop and the required arguments,
+/// and say whether a call would run. The handler is never called.
+pub fn preflight(app: &App, name: &str, args: &Value, caller: &Principal) -> Preflight {
+    let mut out = Preflight {
+        tool: name.to_string(),
+        method: String::new(),
+        path: String::new(),
+        arguments: args.clone(),
+        destructive: None,
+        refusal: None,
+    };
+    let Some(route) = app.route_for_tool(name) else {
+        out.refusal = Some(unknown_tool(app, name, caller));
+        return out;
+    };
+    out.method = route.method.clone();
+    out.path = route.path.clone();
+    out.destructive = app.manifest.destructive_of(route);
+    out.refusal = refusal(app, route, name, caller).or_else(|| missing_arguments(route, args));
+    if out.refusal.is_none() {
+        out.path = concrete_path(&route.path, args);
+    }
+    out
+}
+
+/// The refusal every surface gives before dispatch, or `None`.
+fn refusal(app: &App, route: &Route, name: &str, caller: &Principal) -> Option<SurfaceError> {
+    let missing = caller.missing_scopes(&App::scopes_of(route));
+    if !missing.is_empty() {
+        let res = crate::app::scope_refusal_for(caller, &missing);
+        return Some(error_from_response(&res));
+    }
+    if let Some(gated) = app.gated_tool_behind(name) {
+        let message = if gated == name {
+            format!("tool {name:?} requires human approval and cannot be invoked directly")
+        } else {
+            format!("tool {name:?} runs the approval-gated tool {gated:?} and cannot be invoked directly")
+        };
+        return Some(SurfaceError::new("WC309", message).with_hint(
+            "An approval-gated tool runs only when an agent calls it and a human approves the suspended run \
+             (POST /_webcortex/approvals/{id} on the served app). No MCP call or CLI flag approves it.",
+        ));
+    }
+    if route.actuator && app.is_in_process() {
+        return Some(SurfaceError::new(
+            "WC507",
+            format!("tool {name:?} moves hardware, and actuators run only in the served app"),
+        ));
+    }
+    if route.actuator
+        && let Some(reason) = app.halt_gate().refusal()
+    {
+        return Some(SurfaceError::new("WC502", reason));
+    }
+    None
+}
+
+fn missing_arguments(route: &Route, args: &Value) -> Option<SurfaceError> {
+    let obj = args.as_object();
+    let present = |k: &str| obj.and_then(|o| o.get(k)).is_some_and(|v| !v.is_null());
+    let mut missing: Vec<String> = route
+        .path
+        .split('/')
+        .filter_map(|s| s.strip_prefix('{').and_then(|s| s.strip_suffix('}')))
+        .map(|s| s.trim_start_matches('*').to_string())
+        .filter(|p| !present(p))
+        .collect();
+    if let Some(req) = route.input_schema.as_ref().and_then(|s| s.get("required")).and_then(|r| r.as_array()) {
+        for r in req.iter().filter_map(|r| r.as_str()) {
+            if !present(r) && !missing.iter().any(|m| m == r) {
+                missing.push(r.to_string());
+            }
+        }
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    let names = missing.iter().map(|m| format!("{m:?}")).collect::<Vec<_>>().join(", ");
+    Some(SurfaceError::new("WC206", format!("missing required argument(s) {names}")))
+}
+
+fn concrete_path(template: &str, args: &Value) -> String {
+    template
+        .split('/')
+        .map(|seg| match seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            Some(name) => args
+                .get(name.trim_start_matches('*'))
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_else(|| seg.to_string()),
+            None => seg.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// An unknown tool, with a did-you-mean among the tools this caller can see.
+fn unknown_tool(app: &App, name: &str, caller: &Principal) -> SurfaceError {
+    let names: Vec<String> = list_tools(app, caller).into_iter().map(|t| t.name).collect();
+    let hint = match nearest(name, &names) {
+        Some(n) => format!("Did you mean {n:?}? tools/list (MCP) or `list` (CLI) shows the tools this caller can use."),
+        None => crate::errors::hint("WC314").to_string(),
+    };
+    let mut e = SurfaceError::new("WC314", format!("unknown tool {name:?}")).with_hint(hint);
+    e.status = Some(404);
+    e
+}
+
+fn nearest(needle: &str, names: &[String]) -> Option<String> {
+    names
+        .iter()
+        .map(|n| (strsim(needle, n), n))
+        .filter(|(d, n)| *d <= 2.max(n.len() / 4))
+        .min_by_key(|(d, n)| (*d, n.len()))
+        .map(|(_, n)| n.clone())
+}
+
+/// Levenshtein distance, for did-you-mean hints.
+pub fn strsim(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for i in 1..=a.len() {
+        cur[0] = i;
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+/// The time a call to `route` may take: `agent_timeout` for an agent,
+/// behaviour or flow, else `request_timeout`.
+pub fn time_limit(app: &App, route: &Route) -> std::time::Duration {
+    let s = &app.manifest.server;
+    let secs = if runs_a_model_loop(route) { s.agent_timeout_secs.max(s.request_timeout_secs) } else { s.request_timeout_secs };
+    std::time::Duration::from_secs(secs.max(1))
+}
+
+pub fn runs_a_model_loop(route: &Route) -> bool {
+    matches!(route.op, Op::Agent { .. } | Op::Flow { .. } | Op::Behaviour { .. })
+}
+
+/// Call an app tool for a surface. Built-in tools (`webcortex_*`) are the MCP
+/// layer's own and do not come here.
+pub async fn call(app: &App, name: &str, args: &Value, caller: &Principal, ctx: CallCtx) -> Outcome {
+    let fail = |e: SurfaceError| Outcome {
+        tool: name.to_string(),
+        text: format!("{}\n\n[{}] {}", e.message, e.code, e.hint),
+        trace_id: e.trace_id.clone(),
+        result: Err(e),
+        images: vec![],
+    };
+    let Some(route) = app.route_for_tool(name) else {
+        let e = unknown_tool(app, name, caller);
+        record(app, &ctx, caller, name, Some(&e));
+        return fail(e);
+    };
+    if let Some(e) = refusal(app, route, name, caller) {
+        record(app, &ctx, caller, name, Some(&e));
+        return fail(e);
+    }
+    if let (Some(key), Some(limiter)) = (&ctx.rate_key, &app.rate_limiter) {
+        let decision = limiter.check(key);
+        if !decision.allowed {
+            let mut e = SurfaceError::new("WC401", "rate limit exceeded");
+            e.retry_after = Some(decision.retry_after_secs);
+            record(app, &ctx, caller, name, Some(&e));
+            return fail(e);
+        }
+    }
+
+    let limit = time_limit(app, route);
+    let edge_trace = crate::app::EdgeTrace::default();
+    let dispatch = crate::app::with_edge_trace(edge_trace.clone(), app.tool_response(name, args, caller, 0, None, None));
+    let run = async {
+        match &ctx.progress {
+            Some(sink) => PROGRESS.scope(sink.clone(), dispatch).await,
+            None => dispatch.await,
+        }
+    };
+    let res = match tokio::time::timeout(limit, run).await {
+        Ok(Ok(res)) => res,
+        // The call could not be made: a missing path argument and the like.
+        Ok(Err(message)) => {
+            let e = match crate::errors::code_in(&message) {
+                Some(code) => SurfaceError::new(code, message),
+                None => SurfaceError::new("WC308", message),
+            };
+            record(app, &ctx, caller, name, Some(&e));
+            return fail(e);
+        }
+        Err(_) => {
+            let mut e = SurfaceError::new(
+                "WC203",
+                format!("the tool did not finish within {} s", limit.as_secs()),
+            );
+            e.trace_id = edge_trace.lock().unwrap_or_else(|p| p.into_inner()).take();
+            record(app, &ctx, caller, name, Some(&e));
+            return fail(e);
+        }
+    };
+    let trace_id = res
+        .headers
+        .iter()
+        .find(|(k, _)| k == "x-webcortex-trace")
+        .map(|(_, v)| v.clone());
+
+    if res.status >= 400 {
+        let mut e = error_from_response(&res);
+        e.trace_id = e.trace_id.or(trace_id);
+        record(app, &ctx, caller, name, Some(&e));
+        // The model reads the status as well as the message, as before 2.11.
+        let text = format!("tool {name} failed with {}: {}\n\n[{}] {}", res.status, e.message, e.code, e.hint);
+        return Outcome { text, ..fail(e) };
+    }
+
+    let mut value = res.json_value();
+    if app.is_in_process() && value.get("status").and_then(|s| s.as_str()) == Some("awaiting_approval") {
+        value["resume"] = json!(
+            "This process has no control plane, so the suspended run cannot be approved or resumed here. \
+             Serve the app and make the call over HTTP (--url) to approve it."
+        );
+    }
+    if let Some(schema) = route.output_schema.as_ref().filter(|_| app.manifest.mcp.output_schemas) {
+        let (schema, checked) = (schema.clone(), value.clone());
+        // Off the async worker, with the validator's own step budget.
+        let problems = tokio::task::spawn_blocking(move || crate::schema::validate(&schema, &checked))
+            .await
+            .unwrap_or_else(|_| vec!["$: the output validator failed".into()]);
+        if !problems.is_empty() {
+            let shown = problems.iter().take(5).cloned().collect::<Vec<_>>().join("; ");
+            let mut e = SurfaceError::new(
+                "WC321",
+                format!("tool {name:?} returned a result that does not match its output schema: {shown}"),
+            );
+            e.status = Some(500);
+            e.trace_id = trace_id;
+            record(app, &ctx, caller, name, Some(&e));
+            return fail(e);
+        }
+    }
+    record(app, &ctx, caller, name, None);
+    // An image the tool returned becomes an MCP image item beside the text, so
+    // the client's model sees the frame; the text and the structured copy keep
+    // a placeholder and the size, not megabytes of base64.
+    let (shown, images) = crate::agent::vision::extract(&value, crate::agent::vision::MAX_IMAGES);
+    let text = serde_json::to_string_pretty(&shown).unwrap_or_else(|_| shown.to_string());
+    let value = crate::agent::vision::redact(&value);
+    Outcome { tool: name.to_string(), result: Ok(value), images, text, trace_id }
+}
+
+/// The catalogued error a failed response carries.
+pub fn error_from_response(res: &WebCortexResponse) -> SurfaceError {
+    let body = if res.body.len() <= 1024 * 1024 { res.json_value() } else { Value::Null };
+    let err = body.get("error").filter(|e| e.is_object());
+    let code = res
+        .error_code()
+        .or_else(|| body.get("code").and_then(|c| c.as_str()).map(str::to_string))
+        .unwrap_or_else(|| crate::errors::code_for_status(res.status).to_string());
+    let message = err
+        .and_then(|e| e.get("message"))
+        .and_then(|m| m.as_str())
+        .map(str::to_string)
+        // A failed agent run: the run result, whose output says what happened.
+        .or_else(|| body.get("output").and_then(|m| m.as_str()).filter(|s| !s.is_empty()).map(str::to_string))
+        .unwrap_or_else(|| match &body {
+            Value::String(s) if !s.is_empty() => s.chars().take(2000).collect(),
+            _ => format!("the tool answered {}", res.status),
+        });
+    let hint = err
+        .and_then(|e| e.get("hint"))
+        .or_else(|| body.get("hint"))
+        .and_then(|h| h.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| crate::errors::hint(&code).to_string());
+    let retry_after = res
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+        .and_then(|(_, v)| v.trim().parse().ok());
+    let trace_id = err
+        .and_then(|e| e.get("trace_id"))
+        .or_else(|| body.get("trace_id"))
+        .and_then(|t| t.as_str())
+        .map(str::to_string);
+    SurfaceError { code, message, hint, status: Some(res.status), retry_after, trace_id }
+}
+
+/// `tool_called` / `tool_refused` in the audit trail, with the door the call
+/// came through; a failure also lands in the status view's recent errors.
+fn record(app: &App, ctx: &CallCtx, caller: &Principal, name: &str, error: Option<&SurfaceError>) {
+    let (kind, detail) = match error {
+        None => ("tool_called", json!({"surface": ctx.surface.as_str()})),
+        Some(e) => {
+            // The status view's source stays "mcp" for both transports, as before 2.11.
+            let source = if ctx.surface == Surface::Local { "cli" } else { "mcp" };
+            app.recorder().record_failure(source, &format!("tools/call {name}"), &e.code, &ctx.request_id);
+            ("tool_refused", json!({"surface": ctx.surface.as_str(), "code": e.code}))
+        }
+    };
+    app.audit.record(crate::audit::AuditEvent {
+        kind: kind.into(),
+        run_id: String::new(),
+        actor: Some(caller.id.clone()),
+        tool: Some(name.to_string()),
+        detail,
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Resources
+// ---------------------------------------------------------------------------
+
+/// Fixed-URI resources `caller` may read, in manifest order.
+pub fn list_resources<'a>(app: &'a App, caller: &Principal) -> Vec<&'a ResourceDef> {
+    visible_resources(app, caller).filter(|r| !r.is_template()).collect()
+}
+
+/// Templated resources `caller` may read, in manifest order.
+pub fn list_templates<'a>(app: &'a App, caller: &Principal) -> Vec<&'a ResourceDef> {
+    visible_resources(app, caller).filter(|r| r.is_template()).collect()
+}
+
+fn visible_resources<'a>(app: &'a App, caller: &Principal) -> impl Iterator<Item = &'a ResourceDef> + use<'a> {
+    let visible: Vec<&'a ResourceDef> = app
+        .manifest
+        .mcp_resources
+        .iter()
+        .filter(|r| app.route(r.route_id).is_some_and(|route| may_call(route, caller)))
+        .collect();
+    visible.into_iter()
+}
+
+/// One resource's contents.
+#[derive(Debug, Clone)]
+pub struct ResourceContents {
+    pub uri: String,
+    pub mime_type: String,
+    /// `Ok(text)` or `Err(base64 blob)`.
+    pub body: Result<String, String>,
+}
+
+/// Why a resource could not be read: `NotFound` (unknown URI, or one the
+/// caller may not read: the same answer), or the backing route's failure.
+#[derive(Debug, Clone)]
+pub enum ReadError {
+    NotFound,
+    Failed(SurfaceError),
+}
+
+/// Match `uri` against the fixed URIs, then the templates (a variable is one
+/// segment, percent-decoded exactly once), and read it with the caller's own
+/// authority by dispatching the backing GET route.
+pub async fn read_resource(app: &App, uri: &str, caller: &Principal) -> Result<ResourceContents, ReadError> {
+    let visible: Vec<&ResourceDef> = visible_resources(app, caller).collect();
+    let (def, params) = match visible.iter().find(|r| !r.is_template() && r.uri == uri) {
+        Some(r) => (*r, Vec::new()),
+        None => {
+            let mut found = None;
+            for r in visible.iter().filter(|r| r.is_template()) {
+                if let Some(vars) = crate::manifest::template_matches(&r.uri, uri) {
+                    found = Some((*r, vars));
+                    break;
+                }
+            }
+            found.ok_or(ReadError::NotFound)?
+        }
+    };
+    let route = app.route(def.route_id).ok_or(ReadError::NotFound)?;
+    if app.gated_tool_behind(&route.tool_name()).is_some() || route.approval == Approval::Required {
+        return Err(ReadError::Failed(SurfaceError::new("WC309", "this resource is behind an approval gate")));
+    }
+    let mut path_params = std::collections::BTreeMap::new();
+    for (name, raw) in params {
+        let value = crate::router::decode_param(raw)
+            .ok_or_else(|| ReadError::Failed(SurfaceError::new("WC209", format!("{{{name}}} is not a usable value"))))?;
+        path_params.insert(name, value);
+    }
+    let concrete = crate::app::substitute_path(&route.path, &path_params);
+    let mut req = WebCortexRequest::synthetic("GET", &concrete);
+    req.principal = caller.clone();
+    req.route_id = Some(route.id);
+    req.path_params = path_params;
+    let res = match tokio::time::timeout(time_limit(app, route), app.dispatch(req)).await {
+        Ok(res) => res,
+        Err(_) => return Err(ReadError::Failed(SurfaceError::new("WC203", "reading the resource timed out"))),
+    };
+    if res.status >= 400 {
+        return Err(ReadError::Failed(error_from_response(&res)));
+    }
+    let content_type = res
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_json = content_type == "application/json" || content_type.ends_with("+json");
+    let mime_type = if is_json || content_type.is_empty() { def.mime_type.clone() } else { content_type.clone() };
+    let textual = is_json
+        || mime_type.starts_with("text/")
+        || ["json", "xml", "yaml", "javascript", "csv"].iter().any(|t| mime_type.contains(t));
+    let body = match (textual, std::str::from_utf8(&res.body)) {
+        (true, Ok(text)) => Ok(text.to_string()),
+        _ => Err(base64(&res.body)),
+    };
+    Ok(ResourceContents { uri: uri.to_string(), mime_type, body })
+}
+
+fn base64(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Prompts
+// ---------------------------------------------------------------------------
+
+/// Prompts `caller` may get, in manifest order.
+pub fn list_prompts<'a>(app: &'a App, caller: &Principal) -> Vec<&'a PromptDef> {
+    app.manifest
+        .mcp_prompts
+        .iter()
+        .filter(|p| app.route(p.route_id).is_some_and(|r| may_call(r, caller)))
+        .collect()
+}
+
+/// Render a prompt: dispatch its route with the arguments as the JSON body,
+/// then a `str` is one user message and a list is the messages.
+/// `Err(None)`: no such prompt for this caller.
+pub async fn get_prompt(
+    app: &App,
+    name: &str,
+    args: &Value,
+    caller: &Principal,
+) -> Result<(Option<String>, Vec<Value>), Option<SurfaceError>> {
+    let def = list_prompts(app, caller).into_iter().find(|p| p.name == name).ok_or(None)?;
+    let route = app.route(def.route_id).ok_or(None)?;
+    if route.approval == Approval::Required || app.gated_tool_behind(&route.tool_name()).is_some() {
+        return Err(Some(SurfaceError::new("WC309", "this prompt is behind an approval gate")));
+    }
+    if let Some(obj) = args.as_object()
+        && let Some((k, _)) = obj.iter().find(|(_, v)| !v.is_string())
+    {
+        return Err(Some(SurfaceError::new("WC206", format!("prompt argument {k:?} must be a string"))));
+    }
+    if let Some(e) = missing_arguments(route, args) {
+        return Err(Some(e));
+    }
+    let mut req = WebCortexRequest::synthetic(&route.method, &route.path);
+    req.principal = caller.clone();
+    req.route_id = Some(route.id);
+    req.headers.insert("content-type".into(), "application/json".into());
+    req.body = bytes::Bytes::from(serde_json::to_vec(args).unwrap_or_default());
+    let res = match tokio::time::timeout(time_limit(app, route), app.dispatch(req)).await {
+        Ok(res) => res,
+        Err(_) => return Err(Some(SurfaceError::new("WC203", "rendering the prompt timed out"))),
+    };
+    if res.status >= 400 {
+        return Err(Some(error_from_response(&res)));
+    }
+    let text = |role: &str, content: &str| json!({"role": role, "content": {"type": "text", "text": content}});
+    let messages = match res.json_value() {
+        Value::String(s) => vec![text("user", &s)],
+        Value::Array(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                let role = item.get("role").and_then(|r| r.as_str());
+                let content = item.get("content").and_then(|c| c.as_str());
+                match (role, content) {
+                    (Some(role @ ("user" | "assistant")), Some(content)) => out.push(text(role, content)),
+                    _ => {
+                        return Err(Some(SurfaceError::new(
+                            "WC308",
+                            format!(
+                                "prompt {name:?} returned a message that is not {{\"role\": \"user\"|\"assistant\", \
+                                 \"content\": str}}"
+                            ),
+                        )));
+                    }
+                }
+            }
+            out
+        }
+        _ => {
+            return Err(Some(SurfaceError::new(
+                "WC308",
+                format!("prompt {name:?} must return a str or a list of messages"),
+            )));
+        }
+    };
+    let description = (!def.description.is_empty()).then(|| clean(&def.description));
+    Ok((description, messages))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::Manifest;
+
+    async fn app(extra_routes: Value, flows: Value) -> std::sync::Arc<App> {
+        let mut routes = json!([
+            {"id": 0, "method": "GET", "path": "/notes/{id}", "op": {"kind": "static", "body": {"id": 1}},
+             "tool": {"expose": true, "name": "get_note", "read_only": true, "title": "Get a note"},
+             "output_schema": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}},
+            {"id": 1, "method": "POST", "path": "/edit", "op": {"kind": "static", "body": [1, 2]},
+             "tool": {"expose": true, "name": "edit"}, "summary": "Edit things",
+             "output_schema": {"type": "array", "items": {"type": "integer"}}},
+            {"id": 2, "method": "DELETE", "path": "/notes/{id}", "op": {"kind": "static", "body": {}},
+             "tool": {"expose": true, "name": "delete_note", "examples": [{"id": 3}]}},
+            {"id": 3, "method": "POST", "path": "/purge", "op": {"kind": "static", "body": {}},
+             "tool": {"expose": true, "name": "purge"}, "approval": "required"},
+            {"id": 4, "method": "POST", "path": "/arm", "op": {"kind": "static", "body": {}},
+             "tool": {"expose": true, "name": "arm"}, "actuator": true},
+            {"id": 5, "method": "POST", "path": "/liar", "op": {"kind": "static", "body": {"id": "seven"}},
+             "tool": {"expose": true, "name": "liar", "destructive": false},
+             "output_schema": {"type": "object", "properties": {"id": {"type": "integer"}}}},
+            {"id": 6, "method": "POST", "path": "/secret", "op": {"kind": "static", "body": {}},
+             "tool": {"expose": true, "name": "secret"}, "scopes": ["vault"]}
+        ]);
+        if let (Some(r), Some(more)) = (routes.as_array_mut(), extra_routes.as_array()) {
+            r.extend(more.iter().cloned());
+        }
+        let m: Manifest = serde_json::from_value(json!({"name": "s", "routes": routes, "flows": flows})).unwrap();
+        App::build_without_python(m).await.expect("app").into_arc()
+    }
+
+    fn anyone() -> Principal {
+        Principal::anonymous()
+    }
+
+    #[tokio::test]
+    async fn descriptors_carry_title_output_schema_meta_and_honest_destructive_hints() {
+        let app = app(json!([]), json!([])).await;
+        let tools: Vec<Value> = list_tools(&app, &anyone()).iter().map(crate::mcp::tool_descriptor).collect();
+        let by = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap().clone();
+        let get = by("get_note");
+        assert_eq!(get["title"], "Get a note");
+        assert_eq!(get["annotations"]["destructiveHint"], false);
+        assert_eq!(get["outputSchema"]["required"], json!(["id"]));
+        assert_eq!(get["_meta"]["webcortex/op"], "static");
+        let edit = by("edit");
+        assert_eq!(edit["title"], "Edit things", "summary is the fallback title");
+        assert!(edit["annotations"].get("destructiveHint").is_none(), "undeclared is omitted: {edit}");
+        // A non-object schema is wrapped as {"result": ...} like the value is.
+        assert_eq!(edit["outputSchema"]["properties"]["result"]["type"], "array");
+        let del = by("delete_note");
+        assert_eq!(del["annotations"]["destructiveHint"], true, "DELETE was advertised non-destructive through 2.10");
+        assert_eq!(del["_meta"]["webcortex/examples"], json!([{"id": 3}]));
+        assert!(del["description"].as_str().unwrap().contains("DELETE /notes/{id}"));
+        assert_eq!(by("purge")["_meta"]["webcortex/approval"], "required");
+        assert_eq!(by("arm")["annotations"]["openWorldHint"], true);
+        assert!(tools.iter().all(|t| t["name"] != "secret"), "a tool the caller cannot call is not listed");
+    }
+
+    #[tokio::test]
+    async fn the_gate_holds_for_a_tool_a_flow_and_a_nested_flow() {
+        // Flows with a gated step are refused at boot, so the matrix rows that
+        // can exist are the gated tool itself (a flow is covered by validation).
+        let app = app(json!([]), json!([])).await;
+        let out = call(&app, "purge", &json!({}), &anyone(), CallCtx::new(Surface::McpHttp)).await;
+        assert_eq!(out.result.unwrap_err().code, "WC309");
+        let pre = preflight(&app, "purge", &json!({}), &anyone());
+        assert!(!pre.would_run() && pre.refusal.unwrap().code == "WC309");
+    }
+
+    #[tokio::test]
+    async fn output_that_breaks_its_schema_is_not_sent() {
+        let app = app(json!([]), json!([])).await;
+        let out = call(&app, "liar", &json!({}), &anyone(), CallCtx::new(Surface::McpHttp)).await;
+        let e = out.result.unwrap_err();
+        assert_eq!(e.code, "WC321");
+        assert!(e.message.contains("$.id"), "{}", e.message);
+        assert!(!out.text.contains("seven"), "the value is not sent");
+        // Opted out, the value goes through as before.
+        let mut m = app.manifest.clone();
+        m.mcp.output_schemas = false;
+        let relaxed = App::build_without_python(m).await.unwrap().into_arc();
+        let out = call(&relaxed, "liar", &json!({}), &anyone(), CallCtx::new(Surface::McpHttp)).await;
+        assert_eq!(out.result.unwrap(), json!({"id": "seven"}));
+        // And a conforming result passes.
+        let out = call(&app, "get_note", &json!({"id": 1}), &anyone(), CallCtx::new(Surface::McpHttp)).await;
+        assert_eq!(out.result.unwrap(), json!({"id": 1}));
+    }
+
+    #[tokio::test]
+    async fn in_process_apps_refuse_and_hide_actuators() {
+        let m = app(json!([]), json!([])).await.manifest.clone();
+        let local = App::build_without_python(m).await.unwrap().into_in_process().into_arc();
+        assert!(list_tools(&local, &anyone()).iter().all(|t| t.name != "arm"));
+        let out = call(&local, "arm", &json!({}), &anyone(), CallCtx::new(Surface::Local)).await;
+        assert_eq!(out.result.unwrap_err().code, "WC507");
+        // Nobody can release it, and nested dispatch is halted too.
+        assert!(!local.release(&anyone()));
+        assert!(local.halted().is_some());
+        let res = local.tool_response("arm", &json!({}), &anyone(), 1, None, None).await.unwrap();
+        assert_eq!((res.status, res.error_code().as_deref()), (423, Some("WC502")));
+    }
+
+    #[tokio::test]
+    async fn preflight_reports_without_running() {
+        let app = app(json!([]), json!([])).await;
+        let p = preflight(&app, "delete_note", &json!({"id": 3}), &anyone());
+        assert!(p.would_run());
+        assert_eq!((p.method.as_str(), p.path.as_str(), p.destructive), ("DELETE", "/notes/3", Some(true)));
+        let p = preflight(&app, "delete_note", &json!({}), &anyone());
+        assert_eq!(p.refusal.unwrap().code, "WC206");
+        let p = preflight(&app, "secret", &json!({}), &anyone());
+        assert_eq!(p.refusal.unwrap().code, "WC601");
+        let p = preflight(&app, "delte_note", &json!({}), &anyone());
+        let r = p.refusal.unwrap();
+        assert_eq!(r.code, "WC314");
+        assert!(r.hint.contains("delete_note"), "{}", r.hint);
+        // The emergency stop.
+        app.halt("test", &anyone());
+        assert_eq!(preflight(&app, "arm", &json!({}), &anyone()).refusal.unwrap().code, "WC502");
+    }
+
+    #[tokio::test]
+    async fn model_loops_get_the_agent_timeout() {
+        let app = app(json!([]), json!([])).await;
+        let route = app.route_for_tool("edit").unwrap().clone();
+        assert_eq!(time_limit(&app, &route).as_secs(), app.manifest.server.request_timeout_secs);
+        let mut agent = route;
+        agent.op = Op::Agent { agent: "x".into() };
+        assert_eq!(time_limit(&app, &agent).as_secs(), app.manifest.server.agent_timeout_secs);
+    }
+
+    #[tokio::test]
+    async fn every_call_is_audited_with_its_surface() {
+        let app = app(json!([]), json!([])).await;
+        call(&app, "get_note", &json!({"id": 1}), &anyone(), CallCtx::new(Surface::McpStdio)).await;
+        call(&app, "purge", &json!({}), &anyone(), CallCtx::new(Surface::Local)).await;
+        let events = serde_json::to_value(app.audit.recent(10)).unwrap();
+        let events = events.as_array().unwrap();
+        assert!(events.iter().any(|e| e["kind"] == "tool_called" && e["detail"]["surface"] == "mcp-stdio"));
+        assert!(events.iter().any(|e| e["kind"] == "tool_refused" && e["detail"]["surface"] == "cli"
+                                     && e["detail"]["code"] == "WC309"));
+    }
+}
