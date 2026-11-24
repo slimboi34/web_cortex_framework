@@ -40,7 +40,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-RESERVED = ("list", "describe", "schema", "manifest", "call", "resource", "prompt", "mcp", "agents-md",
+RESERVED = ("list", "describe", "schema", "manifest", "call", "resource", "prompt", "mcp", "doctor", "agents-md",
             "help", "version")
 
 #: Stable exit codes (shared with Jongo). Listed in ``manifest`` and docs/agent-cli.md.
@@ -531,6 +531,8 @@ class Program:
             return self.prompt(rest)
         if cmd == "mcp":
             return self.mcp(rest)
+        if cmd == "doctor":
+            return self.doctor()
         if cmd == "call":
             if not rest:
                 raise CLIFailure("WC110", "call needs a tool name", f"`{self.prog} list` shows them.")
@@ -889,6 +891,17 @@ class Program:
             return 0
         except standalone.Failure as e:
             raise CLIFailure(e.code, e.message, e.hint, exit=e.exit) from None
+
+    def doctor(self) -> int:
+        """``<prog> doctor``: is this server ready to run? Secrets (never a value), roots,
+        programs, upstreams, strict mode, the audit log, the lock and the pin."""
+        if self.app is None:
+            raise CLIFailure("WC102", "doctor needs the app, not --url", exit=8)
+        from .diagnostics import doctor, render_doctor
+
+        report = doctor(self.app)
+        self.emit({"ok": True, "result": report}, text=render_doctor(report))
+        return 0 if report["ok"] else 1
 
     def mcp_config(self, sub: str, opts: dict) -> int:
         from . import standalone

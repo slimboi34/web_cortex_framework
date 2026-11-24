@@ -46,11 +46,12 @@ same expectations.
 | `mcp serve [--stdio \| --http ...]` | The app as an MCP server, stdio by default ([below](#mcp-serve-config-install-pin-verify)) |
 | `mcp config \| install --client a,b` | Client entries, pinned and secret-free; `install --write` merges them into each client's file |
 | `mcp pin [--write]` · `mcp verify` | The definitions digest in `tools.lock`; verify exits 8 (WC732) when a definition changed |
+| `doctor` | Is the server ready: secrets (never a value), roots, programs, upstreams, strict mode, the audit log, the lock ([Diagnostics](diagnostics.md#webcortex-doctor)) |
 | `agents-md [--write] [--file AGENTS.md]` | The AGENTS.md block for this CLI and MCP server |
 | `--help` · `<tool> --help` · `--version` | |
 
 Reserved words: `list`, `describe`, `schema`, `manifest`, `call`, `resource`, `prompt`, `mcp`,
-`agents-md`, `help`, `version`. A tool with one of those names is reached with `call <name>`;
+`doctor`, `agents-md`, `help`, `version`. A tool with one of those names is reached with `call <name>`;
 `webcortex check` says so.
 
 ## Arguments

@@ -88,6 +88,11 @@ Built on 2.10.0, whose bridge and hot path are unchanged.
   json) with a pinned `uvx`/`pipx` launcher; `pin`/`verify` keep `tools.lock`. The manifest gains
   `package`, `capabilities`, `limits`, per-command `untrusted`/`timeout`/`max_output` and
   `mcp.launchers`.
+- **Security lints in `webcortex check`** (WC740-WC753), from the guard's rule engine shared with
+  Jongo, over the files that hold tools: problems (shell, SQL from strings, eval/pickle, stdout in a
+  tool module, token passthrough) fail the check; the rest warn; `# guard: allow WC741 <reason>` is
+  listed, not hidden. **`doctor` for a tool server** (and the `<prog> doctor` built-in): secrets,
+  roots, programs, upstreams, strict mode, the audit log (WC754), the lock and the pin.
 - **The audit log**: `WebCortex(audit=PATH)` / `--audit-log` / `WEBCORTEX_AUDIT_LOG` writes one
   JSON line per tool call, resource read and prompt get on an agent surface (the shared contract's
   `"audit": 1` record: surface, principal, target, argument digest and keys, outcome, code,

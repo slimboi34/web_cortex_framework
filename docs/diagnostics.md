@@ -120,6 +120,14 @@ What it checks:
 | `tracing` | (since 2.9) an OTLP endpoint, declared or in `OTEL_EXPORTER_OTLP_*`, that has no `http://` or `https://` scheme or does not parse, so nothing would be exported (warns) |
 | `database`, `templates` | a SQLite directory or templates directory that does not exist (`WC107`) |
 | `port` / `running` | the port is taken by something that is not this app (`WC104`); when this app is already running, it reports its version and live e-stop state |
+| `secret:<NAME>` | (2.11) a declared `app.secret` is missing, shorter than its `min_length` or a placeholder (`WC106`; a warning for an optional one). Never its value |
+| `files:<name>`, `program:<name>`, `upstream:<name>` | (2.11) a root that does not exist or is `/` or your home, a write root that is not writable, a program that is missing (`WC721`) or world-writable (`WC754`), an upstream with `allow_http`/`allow_private` |
+| `strict`, `audit`, `lock`, `pin` | (2.11) strict mode off on a tool server with nothing declared (`WC753`); an audit log others can read (`WC754`); `tools.lock` missing or stale (`WC750`); an unpinned framework dependency (`WC751`) |
+| `security.host` | (2.11) tools, no authentication and no `allowed_hosts`: the Host check that stops DNS rebinding is off (`WC754`) |
+
+On a `ToolServer` the web checks that do not apply (no rate limit, "every route is public") are
+replaced by `security.auth`: it is served over HTTP only by `<prog> mcp serve --http`, which needs a
+token. `<prog> doctor` (the generated CLI's built-in) runs the same checks.
 
 `webcortex doctor --json` prints the report as JSON; `app.doctor()` and
 `webcortex.doctor(app)` return it.

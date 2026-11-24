@@ -306,6 +306,8 @@ class WebCortex:
         self._package: dict | None = None
         self._upstream_handles: dict[str, Any] = {}
         self._guard_notes: list[dict] = []
+        # The functions behind tools, resources and prompts: what `check` lints.
+        self._surface_functions: list[Callable] = []
         self._allowed_hosts = _allowed_hosts(allowed_hosts)
         self._tool_max_output = _positive_int("WebCortex", "tool_max_output", tool_max_output)
         self._tool_max_concurrent = _positive_int("WebCortex", "tool_max_concurrent", tool_max_concurrent)
@@ -480,6 +482,8 @@ class WebCortex:
             # strict-mode scope. functools.wraps keeps the signature the
             # binder reads; the native dispatcher calls the wrapper.
             target = _in_call_context(self, fn, timeout, max_output) if tool or resource is not None else fn
+            if tool or resource is not None:
+                self._surface_functions.append(fn)
             self._handlers.append(_bind_handler(target, wants_request))
 
             doc = description or inspect.getdoc(fn) or ""
@@ -616,6 +620,7 @@ class WebCortex:
         variables = re.findall(r"\{([^{}]*)\}", checked_uri)
 
         def decorator(fn: Callable) -> Callable:
+            self._surface_functions.append(fn)
             res_name = name or fn.__name__
             if not re.fullmatch(r"[A-Za-z0-9_-]+", res_name or ""):
                 raise ValueError(f"mcp_resource({uri!r}): name {res_name!r} may contain only letters, "
@@ -669,6 +674,7 @@ class WebCortex:
         """
 
         def decorator(fn: Callable) -> Callable:
+            self._surface_functions.append(fn)
             prompt_name = name if isinstance(name, str) else fn.__name__
             if not re.fullmatch(r"[A-Za-z0-9_-]+", prompt_name or ""):
                 raise ValueError(f"mcp_prompt: name {prompt_name!r} may contain only letters, digits, '_' and '-'")

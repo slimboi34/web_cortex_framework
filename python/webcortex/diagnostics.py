@@ -16,6 +16,7 @@ import json
 import os
 import re
 import socket
+import stat
 import sys
 import urllib.error
 import urllib.request
@@ -336,17 +337,33 @@ def doctor(app: Any, *, online: bool = False, url: str | None = None, key: str |
         if export is not None:
             add(export)
 
+    # -- tool server: what its tools may reach (2.11) ------------------------------
+    tool_server = bool(getattr(app, "_tools_only", False))
+    if tool_server or _declares_capabilities(app):
+        for c in _tool_server_checks(app):
+            add(c)
+
     # -- security posture --------------------------------------------------------
     sec = app.security_report()
-    if not sec["auth_configured"]:
+    if tool_server:
+        add(_check("security.auth", "ok", "a tool server is served over HTTP only by `mcp serve --http`, which "
+                                          "needs a token (--token-env) or an explicit --no-token on loopback"))
+    elif not sec["auth_configured"]:
         add(_check("security.auth", "warn", "no authentication is configured: every route is public",
                    code="WC608"))
+        if app._mcp_settings() and (manifest["server"].get("allowed_hosts") or []) == [] and \
+                any(r["tool"].get("expose") for r in app._routes):
+            add(_check("security.host", "warn",
+                       "tools, no authentication and no allowed_hosts: a page that rebinds its name to "
+                       "127.0.0.1 could call them through a browser",
+                       "WebCortex(allowed_hosts=[...]) turns the Host check on, or add app.api_key(...).",
+                       code="WC754"))
     else:
         add(_check("security.auth", "ok", f"auth configured; {len(sec['public_routes'])} public route(s)"))
     if "*" in (sec.get("cors_origins") or []):
         add(_check("security.cors", "warn", "app.cors allows every origin ('*')",
                    "List the origins that need access instead of '*'.", code=None))
-    if not sec["rate_limited"]:
+    if not sec["rate_limited"] and not tool_server:
         add(_check("security.rate_limit", "warn", "no rate limit: one caller can use every worker",
                    "app.rate_limit(per_second=50, burst=100)"))
     for w in sec.get("actuator_warnings", []):
@@ -447,6 +464,111 @@ def doctor(app: Any, *, online: bool = False, url: str | None = None, key: str |
         add(_check("port", "ok", f"{probe_host}:{port} is free"))
 
     return _summarise(checks)
+
+
+def _declares_capabilities(app: Any) -> bool:
+    policy = getattr(app, "_policy", None)
+    return bool(policy is not None and (policy.net or policy.roots or policy.programs or policy.secrets))
+
+
+def _tool_server_checks(app: Any) -> list[dict]:
+    """Secrets (present, plausible; never a value), file roots, programs, upstreams, strict mode,
+    the audit log, the definitions lock and the framework pin."""
+    out: list[dict] = []
+    add = out.append
+    policy = app._policy
+    for secret in policy.secrets.values():
+        problem = secret.problem()
+        where = f"from {secret.source}" if secret.source in ("env", "file") else ""
+        if problem is None:
+            add(_check(f"secret:{secret.name}", "ok", f"{secret.name} is set {where}".rstrip()))
+        else:
+            words = {"missing": "is not set", "too_short": f"is shorter than {secret.min_length} characters",
+                     "placeholder": "holds a placeholder value"}[problem]
+            add(_check(f"secret:{secret.name}", "fail" if secret.required else "warn",
+                       f"{secret.name} {words}{'' if secret.required else ' (optional)'}",
+                       f"Set {secret.name} (or {secret.name}_FILE, a file holding it) where the client starts the "
+                       "server, or pass --env-file.", code="WC106"))
+    home = os.path.realpath(os.path.expanduser("~"))
+    for root in policy.roots.values():
+        if not os.path.isdir(root.path):
+            add(_check(f"files:{root.name}", "fail", f"the root {root.name} ({root.display}) does not exist",
+                       "Create it, or declare it with create=True.", code="WC107"))
+        elif root.path in ("/", home):
+            add(_check(f"files:{root.name}", "warn", f"the root {root.name} is {root.path}: every file there is in "
+                                                     "reach", "Declare the narrowest directory the tools need."))
+        elif root.write and not os.access(root.path, os.W_OK):
+            add(_check(f"files:{root.name}", "fail", f"the write root {root.name} ({root.path}) is not writable",
+                       code="WC107"))
+        else:
+            add(_check(f"files:{root.name}", "ok", f"{root.name}: {root.path} ({'read-write' if root.write else 'read-only'}"
+                                                  f"{', follows links inside' if root.symlinks else ''})"))
+    for program in policy.programs.values():
+        problem = program.problem()
+        if problem:
+            add(_check(f"program:{program.name}", "fail", f"the program {program.name} is not installed or not "
+                                                         "executable", code="WC721"))
+            continue
+        mode = os.stat(program.path).st_mode
+        if mode & 0o002:
+            add(_check(f"program:{program.name}", "warn", f"{program.path} is world-writable: anyone could "
+                                                         "replace what the tools run", code="WC754"))
+        else:
+            add(_check(f"program:{program.name}", "ok", f"{program.name}: {program.path}"))
+    for name, up in sorted(app._upstreams.items()):
+        flags = [f for f in ("allow_http", "allow_private") if up.get(f)]
+        add(_check(f"upstream:{name}", "warn" if flags else "ok",
+                   f"{name}: {up['base_url']}" + (f" ({', '.join(f + '=True' for f in flags)})" if flags else ""),
+                   "Fine for a local service; an API on the internet wants https and neither flag." if flags else ""))
+    declared = bool(policy.net or policy.roots or policy.programs)
+    if policy.enforce == "strict":
+        add(_check("strict", "ok", "strict mode is on (the tripwire watches each tool call; not a sandbox)"))
+    else:
+        add(_check("strict", "warn" if getattr(app, "_tools_only", False) else "ok",
+                   "strict mode is off: the guard helpers refuse, nothing watches code that bypasses them",
+                   "app.capabilities(strict=True)", code="WC753" if not declared else None))
+    path = getattr(app, "_audit_path", None) or os.environ.get("WEBCORTEX_AUDIT_LOG")
+    if path and path != "-":
+        if os.path.exists(path):
+            mode = stat.S_IMODE(os.stat(path).st_mode)
+            if os.name != "nt" and mode & 0o077:
+                add(_check("audit", "warn", f"the audit log {path} is readable by others (mode {mode:o})",
+                           f"chmod 600 {path}", code="WC754"))
+            else:
+                add(_check("audit", "ok", f"audit log: {path}"))
+        elif not os.access(os.path.dirname(os.path.abspath(path)) or ".", os.W_OK):
+            add(_check("audit", "fail", f"the audit log's directory is not writable ({path})", code="WC754"))
+        else:
+            add(_check("audit", "ok", f"audit log: {path} (created 0600 at the first call)"))
+    elif path == "-":
+        add(_check("audit", "ok", "audit log: stderr"))
+    from .lint import find_pyproject, lock_path
+
+    lock = lock_path(app)
+    if lock is not None and getattr(app, "_tools_only", False):
+        if not lock.exists():
+            add(_check("lock", "warn", f"no definitions lock ({lock.name})", "Run `<prog> mcp pin --write` and commit "
+                                                                             "it.", code="WC750"))
+        else:
+            try:
+                from .standalone import digest
+
+                recorded = json.loads(lock.read_text(encoding="utf-8")).get("sha256")
+                current = digest(app)["sha256"]
+                add(_check("lock", "ok" if recorded == current else "warn",
+                           f"{lock.name} {'matches' if recorded == current else 'is stale: the definitions changed'}",
+                           "" if recorded == current else "Review the change, then `<prog> mcp pin --write`.",
+                           code=None if recorded == current else "WC750"))
+            except Exception as e:  # noqa: BLE001
+                add(_check("lock", "warn", f"{lock.name} could not be checked: {e}", code="WC750"))
+    pyproject = find_pyproject(app)
+    if pyproject is not None:
+        from .guard._lint import pin_problem
+
+        problem = pin_problem(str(pyproject), "web-cortex-framework")
+        add(_check("pin", "warn" if problem else "ok", problem or "the web-cortex-framework dependency is pinned",
+                   code="WC751" if problem else None))
+    return out
 
 
 def _mcp_online(app: Any, base: str, key: str | None, timeout: float) -> dict:

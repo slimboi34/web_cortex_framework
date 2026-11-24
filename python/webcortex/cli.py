@@ -1161,13 +1161,26 @@ def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             table = route_table(app)
         except ValueError as e:
             raise _boot_failure(app, str(e)) from None
-        print(json.dumps({**report, "route_table": table, "security": app.security_report()}, indent=2))
+        from .lint import lint_app
+
+        lints = lint_app(app)
+        print(json.dumps({**report, "route_table": table, "security": app.security_report(),
+                          "security_lints": lints}, indent=2))
         problems = (report.get("agent_surface") or {}).get("problems") or []
         for p in problems:
             if p["level"] in ("error", "warn"):
                 print(f"{p['level']}: [{p['id']}] {p['message']}. {p['hint']}", file=sys.stderr)
-        # An error in what MCP and the agent CLI would show fails the check.
-        return 1 if any(p["level"] == "error" for p in problems) else 0
+        # 2.11: the guard's lints over the files that hold tools (WC740-WC753).
+        for level, items in (("error", lints["problems"]), ("warn", lints["warnings"])):
+            for item in items:
+                where = f"{item['file']}:{item['line']}: " if item.get("file") else ""
+                print(f"{level}: [{item['code']}] {where}{item['message']}. {item.get('hint') or ''}".rstrip(),
+                      file=sys.stderr)
+        for item in lints["allowed"]:
+            print(f"allowed: [{item['code']}] {item.get('file')}:{item.get('line')}: {item.get('reason') or ''}",
+                  file=sys.stderr)
+        # An error in what MCP and the agent CLI would show fails the check; so does a lint problem.
+        return 1 if any(p["level"] == "error" for p in problems) or lints["problems"] else 0
 
     if args.command == "openapi":
         print(json.dumps(app.openapi(), indent=2))

@@ -107,6 +107,20 @@ off to an agent listing a `final_answer` route, a malformed output schema,
 queries without a database, page templates that are missing or do not parse,
 and invalid CORS.
 
+**Security lints (2.11).** `security_lints` reads (never imports) the files that hold the app's
+tools, resources and prompts, and the module that declares the app, with the guard's rule engine
+(shared with Jongo): `{"problems", "warnings", "allowed", "files"}`, each finding with its code,
+file, line and hint. Problems fail the check (exit 1): WC740 a shell (`shell=True`, `os.system`),
+WC743 SQL built from strings, WC744 `eval`/`exec`/`pickle`/`yaml.load`, WC746 stdout in a tool
+module, WC752 the caller's `Authorization` read in a tool. Warnings: WC741 network calls around
+`app.upstream`, WC742 a parameter reaching a file path without `app.files`, WC745 a secret from
+`os.environ` or a literal credential, WC747 instruction-like or invisible text in a description,
+WC748 a read-only tool that writes, WC749 `open_world` that does not match what the tool does,
+WC750 `tools.lock` missing or stale, WC751 an unpinned `web-cortex-framework`, WC753 a tool server
+with nothing declared and strict mode off; plus upstreams that set `allow_http`/`allow_private`.
+A line may carry `# guard: allow WC741 <reason>` (or the rule id, `net_bypass`): it is listed under
+`allowed`, with the reason, not hidden.
+
 ## `webcortex security`
 
 Report the public attack surface.
