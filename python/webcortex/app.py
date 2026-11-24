@@ -471,7 +471,12 @@ class WebCortex:
             input_schema, output_schema = _schema.schema_from_signature(fn, path_params, skip)
 
             handler_index = len(self._handlers)
-            self._handlers.append(_bind_handler(fn, wants_request))
+            # A tool's (or resource's) handler runs inside the guard's call
+            # context: the deadline and output cap its helpers obey, and the
+            # strict-mode scope. functools.wraps keeps the signature the
+            # binder reads; the native dispatcher calls the wrapper.
+            target = _in_call_context(self, fn, timeout, max_output) if tool or resource is not None else fn
+            self._handlers.append(_bind_handler(target, wants_request))
 
             doc = description or inspect.getdoc(fn) or ""
             self._add_route(
@@ -621,7 +626,8 @@ class WebCortex:
                                  + "".join(f"/{{{v}}}" for v in variables))
             self.route("GET", path, scopes=scopes, description=description, title=title or None,
                        read_only=True, untrusted=untrusted, max_output=max_output,
-                       timeout=timeout)(_resource_handler(fn, mime_type))
+                       timeout=timeout)(_resource_handler(_in_call_context(self, fn, timeout, max_output),
+                                                          mime_type))
             route = self._routes[-1]
             self._mcp_resources.append({
                 "uri": checked_uri,
@@ -675,7 +681,7 @@ class WebCortex:
                                   "required": p.default is inspect.Parameter.empty})
             path = expose_at or f"/prompts/{prompt_name.replace('_', '-')}"
             self.route("POST", path, scopes=scopes, description=description, title=title or None,
-                       read_only=True)(fn)
+                       read_only=True)(_in_call_context(self, fn, None, None))
             route = self._routes[-1]
             self._mcp_prompts.append({
                 "name": prompt_name,
@@ -3189,6 +3195,79 @@ def _bind_handler(fn: Callable, request_param: str | None) -> Callable:
     # `binder` and calls `fn` itself, positional-only parameters first.
     sync_handler.__webcortex_native__ = (fn, binder, tuple(positional))
     return sync_handler
+
+
+class _CallContext:
+    """What a tool call runs inside (2.11): the guard's deadline (the tool's
+    timeout, so an upstream or a program stops with the call), the tool's
+    output cap for upstream reads, and, when the app is strict, the
+    tripwire's scope. A tripwire refusal the tool caught and swallowed still
+    fails the call."""
+
+    __slots__ = ("app", "timeout", "max_output", "_tokens", "_deadline", "_scope", "_state")
+
+    def __init__(self, app: "WebCortex", timeout: float | None, max_output: int | None) -> None:
+        self.app, self.timeout, self.max_output = app, timeout, max_output
+
+    def __enter__(self) -> "_CallContext":
+        import time
+
+        app = self.app
+        seconds = self.timeout if self.timeout is not None else app.request_timeout
+        self._tokens = _guard.TOOL_MAX_OUTPUT.set(self.max_output or app._tool_max_output)
+        self._deadline = _guard.deadline_scope(time.monotonic() + float(seconds))
+        self._deadline.__enter__()
+        self._scope = self._state = None
+        if app._policy.enforce == "strict":
+            self._scope = _guard.scope(app._policy)
+            self._state = self._scope.__enter__()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        try:
+            if self._scope is not None:
+                self._scope.__exit__(exc_type, exc, tb)
+        finally:
+            self._deadline.__exit__(exc_type, exc, tb)
+            _guard.TOOL_MAX_OUTPUT.reset(self._tokens)
+        violation = self._state.violation if self._state is not None else None
+        if violation is not None and not isinstance(exc, _guard.GuardError):
+            raise violation
+        return False
+
+
+def _in_call_context(app: "WebCortex", fn: Callable, timeout: float | None, max_output: int | None) -> Callable:
+    """``fn`` wrapped to run inside :class:`_CallContext`, keeping its
+    signature (``functools.wraps``), sync or async as it was."""
+    if getattr(fn, "__webcortex_call_context__", False):
+        return fn
+    if inspect.isasyncgenfunction(fn) or inspect.isasyncgenfunction(getattr(fn, "__call__", None)):
+
+        @functools.wraps(fn)
+        async def agen(*args: Any, **kwargs: Any) -> Any:
+            with _CallContext(app, timeout, max_output):
+                async for item in fn(*args, **kwargs):
+                    yield item
+
+        wrapper: Any = agen
+    elif _is_async_callable(fn):
+
+        @functools.wraps(fn)
+        async def acall(*args: Any, **kwargs: Any) -> Any:
+            with _CallContext(app, timeout, max_output):
+                return await fn(*args, **kwargs)
+
+        wrapper = acall
+    else:
+
+        @functools.wraps(fn)
+        def call(*args: Any, **kwargs: Any) -> Any:
+            with _CallContext(app, timeout, max_output):
+                return fn(*args, **kwargs)
+
+        wrapper = call
+    wrapper.__webcortex_call_context__ = True
+    return wrapper
 
 
 def _is_async_callable(fn: Any) -> bool:
