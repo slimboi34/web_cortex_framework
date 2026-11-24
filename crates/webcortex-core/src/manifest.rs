@@ -763,6 +763,10 @@ pub struct AuthConfig {
     /// default: unauthenticated means unprivileged.
     #[serde(default)]
     pub anonymous_scopes: Vec<String>,
+    /// Also accept an API key sent as `Authorization: Bearer <key>` (the form
+    /// MCP clients send). Set by `<prog> mcp serve --http --token-env VAR`.
+    #[serde(default)]
+    pub bearer_api_keys: bool,
 }
 
 fn default_api_key_header() -> String {
@@ -1167,6 +1171,14 @@ pub struct Upstream {
     /// response held that much memory per request.
     #[serde(default = "default_max_response_bytes")]
     pub max_response_bytes: usize,
+    /// Header name -> the secret (environment variable, or `NAME_FILE`) whose
+    /// value it carries, resolved at startup like `bearer_env`.
+    #[serde(default)]
+    pub secret_headers: BTreeMap<String, String>,
+    /// On a tool server, the upstream may resolve to loopback, private,
+    /// link-local or CGNAT addresses (never metadata). See [`crate::netguard`].
+    #[serde(default)]
+    pub allow_private: bool,
 }
 
 fn default_timeout_ms() -> u64 {

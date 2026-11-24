@@ -79,6 +79,14 @@ Built on 2.10.0, whose bridge and hot path are unchanged.
   Guard refusals are WC700–WC722 (plus WC106, WC203, WC204, WC210 and WC217 where they already
   meant the same thing), with `capability` and `retryable` in the error and the shared contract's
   exit statuses.
+- **The audit log**: `WebCortex(audit=PATH)` / `--audit-log` / `WEBCORTEX_AUDIT_LOG` writes one
+  JSON line per tool call, resource read and prompt get on an agent surface (the shared contract's
+  `"audit": 1` record: surface, principal, target, argument digest and keys, outcome, code,
+  capability, duration, output size; values only with `audit_args="redacted"`), 0600, append-only;
+  results carry `_meta["webcortex/audit_id"]`.
+- **Proxy tools take their path parameters** (`get_issue --id 7`), each one encoded segment; on a
+  `ToolServer` each upstream resolves through a resolver that refuses private and metadata addresses
+  (WC702) unless `allow_private=True`, and upstream headers may carry secrets.
 - **Boot refusals**: a resource or prompt over an approval-gated route, a bad or overlapping
   resource URI, the reserved `webcortex://` scheme, a prompt argument that is not `str`, a mount
   that collides with a route.

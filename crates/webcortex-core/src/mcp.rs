@@ -383,9 +383,19 @@ async fn one(app: &App, req: Value, conn: &Conn<'_>, calls: &mut usize) -> Optio
             paged(resources::templates(app, conn.caller), "resourceTemplates").map(|v| (v, list_cache))
         }
         // Resource contents are live data: immediately stale.
-        "resources/read" => resources::read(app, &params, conn.caller, era).await.map(|v| (v, Some((0, scope)))),
+        "resources/read" => {
+            let started = std::time::Instant::now();
+            let answer = resources::read(app, &params, conn.caller, era).await;
+            audit_read(app, conn, "resource", params.get("uri"), None, &answer, started);
+            answer.map(|v| (v, Some((0, scope))))
+        }
         "prompts/list" => paged(prompts::list(app, conn.caller), "prompts").map(|v| (v, list_cache)),
-        "prompts/get" => prompts::get(app, &params, conn.caller).await.map(|v| (v, None)),
+        "prompts/get" => {
+            let started = std::time::Instant::now();
+            let answer = prompts::get(app, &params, conn.caller).await;
+            audit_read(app, conn, "prompt", params.get("name"), params.get("arguments"), &answer, started);
+            answer.map(|v| (v, None))
+        }
         // The agent CLI's --dry-run: what a call would do, never running it.
         "webcortex/preflight" => {
             let name = params.get("name").and_then(|n| n.as_str()).unwrap_or_default();
@@ -448,6 +458,35 @@ fn valid_id(id: Option<&Value>) -> Value {
 
 fn error_obj(id: Value, e: &RpcError) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": e.code, "message": e.message, "data": e.data}})
+}
+
+/// The audit record of a resource read or a prompt get (tool calls are recorded in
+/// `surface::call`).
+fn audit_read(app: &App, conn: &Conn<'_>, kind: &'static str, target: Option<&Value>, arguments: Option<&Value>,
+              answer: &Result<Value, RpcError>, started: std::time::Instant) {
+    if !app.call_log().enabled() {
+        return;
+    }
+    let target = target.and_then(|t| t.as_str()).unwrap_or_default();
+    let error = answer.as_ref().err().map(|e| {
+        let code = e.data.get("code").and_then(|c| c.as_str()).unwrap_or("WC200");
+        let mut se = crate::surface::SurfaceError::new(code, e.message.clone());
+        if e.code == -32002 || code == "WC207" || code == "WC314" {
+            se.status = Some(404);
+        }
+        se
+    });
+    let output_bytes = answer.as_ref().map(|v| serde_json::to_vec(v).map(|b| b.len()).unwrap_or(0)).unwrap_or(0);
+    crate::surface::audit(app, conn.surface, conn.caller, crate::surface::AuditFacts {
+        kind,
+        target,
+        arguments,
+        destructive: false,
+        record_values: false,
+        error: error.as_ref(),
+        output_bytes,
+        started,
+    });
 }
 
 #[cfg(test)]
@@ -581,3 +620,4 @@ mod tests {
         assert_eq!(out[1]["result"]["structuredContent"], json!({"result": [1, 2, 3]}));
     }
 }
+

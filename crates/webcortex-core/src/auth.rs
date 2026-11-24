@@ -188,6 +188,8 @@ pub struct Authenticator {
     /// token may not claim one as its subject: identity-keyed state (memory
     /// rows, sessions, the rate-limit bucket) would otherwise be shared.
     key_ids: std::collections::HashSet<String>,
+    /// An API key may also arrive as `Authorization: Bearer <key>`.
+    bearer_api_keys: bool,
 }
 
 struct JwtDecoder {
@@ -239,6 +241,7 @@ impl Authenticator {
             jwt,
             anonymous_scopes: cfg.anonymous_scopes.clone(),
             key_ids,
+            bearer_api_keys: cfg.bearer_api_keys,
         })
     }
 
@@ -287,6 +290,12 @@ impl Authenticator {
 
         if let Some(auth) = headers.get("authorization") {
             if let Some(token) = bearer_token(auth) {
+                // An MCP client sends its key as a bearer token; when the app
+                // says so (`mcp serve --http --token-env`), a token that is not a
+                // JWT is checked as an API key, in constant time like any other.
+                if self.bearer_api_keys && (self.jwt.is_none() || !looks_like_jwt(token)) {
+                    return self.authenticate_api_key(token);
+                }
                 return self.authenticate_jwt(token);
             }
             return Err(AuthError::Malformed(

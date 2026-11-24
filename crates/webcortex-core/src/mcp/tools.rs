@@ -166,6 +166,9 @@ pub fn result(outcome: Outcome, era: Era) -> Value {
             if outcome.truncated {
                 meta.insert("webcortex/truncated".into(), json!(true));
             }
+            if let Some(id) = &outcome.audit_id {
+                meta.insert("webcortex/audit_id".into(), json!(id));
+            }
             if !meta.is_empty() {
                 result["_meta"] = Value::Object(meta);
             }

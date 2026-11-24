@@ -308,3 +308,164 @@ mod tests {
         assert_eq!(ev.detail["granted_scopes"], json!(["read"]));
     }
 }
+
+// ---------------------------------------------------------------------------
+// The JSONL audit log of agent-surface calls (2.11, tool servers)
+// ---------------------------------------------------------------------------
+
+/// One JSON object per line, per tool call, resource read and prompt get on an agent surface,
+/// in the shape of the shared agent-CLI contract (10.6, `"audit": 1`): who, what, through which
+/// door, the digest and keys of the arguments (values only when the tool says
+/// `audit_args="redacted"`, redacted), the outcome, its code, the time and the output size.
+/// Never a result body, never a secret value.
+///
+/// The file is created 0600 and opened for appending; each record is one `write_all`. A sink
+/// that fails is reported once (a warning) and never fails a call. `"-"` writes to stderr.
+pub struct CallLog {
+    sink: Option<Mutex<Box<dyn std::io::Write + Send>>>,
+    path: Option<String>,
+    warned: std::sync::atomic::AtomicBool,
+}
+
+impl CallLog {
+    /// A log at `path` (`None`: disabled; `"-"`: stderr). A path that cannot be opened (or is a
+    /// symbolic link) disables the log with a warning.
+    pub fn open(path: Option<String>) -> Self {
+        let Some(path) = path else {
+            return Self { sink: None, path: None, warned: Default::default() };
+        };
+        let sink: Option<Box<dyn std::io::Write + Send>> = if path == "-" {
+            Some(Box::new(std::io::stderr()))
+        } else {
+            match open_private_append(&path) {
+                Ok(f) => Some(Box::new(f)),
+                Err(e) => {
+                    tracing::warn!(path = %path, error = %e, "audit log cannot be opened; calls are not recorded");
+                    None
+                }
+            }
+        };
+        Self { sink: sink.map(Mutex::new), path: Some(path), warned: Default::default() }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.sink.is_some()
+    }
+
+    pub fn path(&self) -> Option<&str> {
+        self.path.as_deref()
+    }
+
+    /// Append one record. Infallible from the caller's side.
+    pub fn write(&self, record: &Value) {
+        let Some(sink) = &self.sink else { return };
+        let mut line = serde_json::to_vec(record).unwrap_or_default();
+        line.push(b'\n');
+        let mut w = match sink.lock() {
+            Ok(w) => w,
+            Err(p) => p.into_inner(),
+        };
+        if let Err(e) = w.write_all(&line).and_then(|_| w.flush())
+            && !self.warned.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            tracing::warn!(error = %e, "audit log write failed; calls are still served (reported once)");
+        }
+    }
+}
+
+fn open_private_append(path: &str) -> std::io::Result<std::fs::File> {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(std::io::Error::other("the audit log path is a symbolic link"));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// `now` as RFC 3339 UTC with milliseconds (`2026-11-24T17:02:03.456Z`).
+pub fn rfc3339_now() -> String {
+    let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let secs = d.as_secs() as i64;
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z", rem / 3600, rem % 3600 / 60, rem % 60,
+            d.subsec_millis())
+}
+
+/// `value` with object entries whose value is null removed, recursively (the canonical form
+/// the shared core digests).
+pub fn without_nulls(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), without_nulls(v))).collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(without_nulls).collect()),
+        other => other.clone(),
+    }
+}
+
+/// The hex sha256 of `value`'s canonical JSON (sorted keys, no spaces, nulls dropped).
+pub fn digest(value: &Value) -> String {
+    use sha2::Digest as _;
+    let bytes = serde_json::to_vec(&without_nulls(value)).unwrap_or_default();
+    sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod call_log_tests {
+    use super::*;
+
+    #[test]
+    fn rfc3339_is_well_formed() {
+        let ts = rfc3339_now();
+        assert_eq!(ts.len(), 24, "{ts}");
+        assert!(ts.ends_with('Z') && ts.as_bytes()[10] == b'T' && ts.starts_with("20"), "{ts}");
+    }
+
+    #[test]
+    fn digests_ignore_key_order_and_nulls() {
+        let a = serde_json::json!({"b": 1, "a": [1, {"y": null, "x": "é"}], "n": null});
+        let b = serde_json::json!({"a": [1, {"x": "é"}], "b": 1});
+        assert_eq!(digest(&a), digest(&b));
+        assert_eq!(digest(&serde_json::json!({})), "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a");
+    }
+
+    #[test]
+    fn the_log_is_private_and_appends_one_line_per_record() {
+        let dir = std::env::temp_dir().join(format!("wc-calllog-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+        let log = CallLog::open(Some(path.to_string_lossy().into_owned()));
+        assert!(log.enabled());
+        log.write(&serde_json::json!({"audit": 1, "id": "a"}));
+        log.write(&serde_json::json!({"audit": 1, "id": "b"}));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.jsonl");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(!CallLog::open(Some(link.to_string_lossy().into_owned())).enabled(), "a symlink is refused");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

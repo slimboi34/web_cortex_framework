@@ -654,6 +654,9 @@ so MCP over HTTP and stdio, the CLI and the test client are held to the same rul
 | Terminal escapes | `--text`/`--raw` on a terminal show ESC and C0/C1 controls as `\xNN` | `test_untrusted.py` |
 | Host check, MCP only | see "DNS rebinding" above; a `ToolServer` answers 404 for its tool routes and the control plane | `test_host_check.py` (the Host matrix, WebSocket upgrade and preflight from a rebinding page, every non-MCP path), `middleware.rs` unit tests and a property |
 
+| Audit trail | one JSONL record per call on every agent surface (`audit.rs` `CallLog`): 0600, appended, a symlink refused, values digested unless `audit_args="redacted"` (then cleaned); never a secret or a result | `test_audit.py` (records validate against the shared schema, a planted secret absent, the digest equals the shared canonical form, mode, a failing sink) |
+| Proxy upstreams of a tool server | per-upstream clients whose resolver refuses non-public answers (`netguard.rs`, the shared core's address classes, every answer checked); a private literal is a boot error; path values one segment, dot segments encoded | `test_proxy_tools.py`, `netguard.rs` against the shared `classify_ip` vectors, a property (`proxy_path_values_stay_one_segment`, which found the dot-segment case) |
+
 The scanners in `hygiene.rs` are hand-written with bounded runs: cleaning is linear in the text
 (a test cleans 200 KB of each hostile pattern within the time budget).
 

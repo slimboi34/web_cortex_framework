@@ -41,7 +41,12 @@ pub struct App {
     /// sends a Referer, so an upstream's 3xx reaches the caller instead of
     /// being fetched — with the upstream's credentials — from wherever it points.
     proxy_client: reqwest::Client,
+    /// On a tool server, one proxy client per upstream whose resolver refuses
+    /// addresses the upstream may not reach (WC702; see [`crate::netguard`]).
+    proxy_clients: HashMap<String, reqwest::Client>,
     upstream_tokens: HashMap<String, String>,
+    /// Upstream header values resolved from declared secrets (`secret_headers`).
+    upstream_secret_headers: HashMap<String, Vec<(String, String)>>,
 
     pub authenticator: Authenticator,
     pub cors: Cors,
@@ -89,6 +94,9 @@ pub struct App {
     /// The `Host` check is on: a loopback bind of a tool server, or of an app
     /// with `allowed_hosts` (see [`crate::middleware::host_allowed`]).
     host_check: bool,
+    /// The JSONL audit log of agent-surface calls (`audit=`, `--audit-log`,
+    /// `WEBCORTEX_AUDIT_LOG`); records the shared contract's 10.6 shape.
+    call_log: crate::audit::CallLog,
 }
 
 /// Why an in-process app refuses actuators: the emergency stop that governs
@@ -209,6 +217,21 @@ impl App {
             }
         }
 
+        let mut upstream_secret_headers = HashMap::new();
+        for (name, up) in &manifest.upstreams {
+            let mut pairs = Vec::new();
+            for (header, secret) in &up.secret_headers {
+                match crate::hygiene::resolve_secret(secret, &|k: &str| std::env::var(k).ok()) {
+                    Some(value) => pairs.push((header.clone(), value)),
+                    None => tracing::warn!(upstream = %name, header = %header, env = %secret,
+                                           "secret for an upstream header is not set; the header is not sent"),
+                }
+            }
+            if !pairs.is_empty() {
+                upstream_secret_headers.insert(name.clone(), pairs);
+            }
+        }
+
         let templates = load_templates(&manifest)?;
 
         let mut file_servers = HashMap::new();
@@ -267,6 +290,37 @@ impl App {
             .referer(false)
             .build()
             .map_err(|e| format!("http client build failed: {e}"))?;
+        // A tool server's upstreams: an address literal outside the class it may
+        // reach is a boot error, and a name is vetted by the resolver at each call.
+        let mut proxy_clients = HashMap::new();
+        if manifest.server.tools_only {
+            for (name, up) in &manifest.upstreams {
+                if let Ok(url) = reqwest::Url::parse(&up.base_url) {
+                    let literal = url
+                        .host_str()
+                        .and_then(|h| h.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().ok());
+                    if let Some(ip) = literal.filter(|ip| !crate::netguard::allowed(*ip, up.allow_private)) {
+                        return Err(format!(
+                            "WC702: upstream {name:?} points at {ip}, a {} address; declare it with allow_private=True \
+                             for a local service (metadata addresses are never allowed)",
+                            crate::netguard::ip_class(ip).replace('_', "-")
+                        ));
+                    }
+                }
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(60))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .referer(false)
+                    .no_proxy()
+                    .dns_resolver(Arc::new(crate::netguard::VettedResolver { allow_private: up.allow_private }))
+                    .build()
+                    .map_err(|e| format!("http client build failed: {e}"))?;
+                proxy_clients.insert(name.clone(), client);
+            }
+        }
+        let call_log = crate::audit::CallLog::open(
+            manifest.audit.path.clone().or_else(|| std::env::var("WEBCORTEX_AUDIT_LOG").ok().filter(|p| !p.is_empty())),
+        );
         let manifest_start_halted = manifest.server.start_halted;
         let manifest_max_connections = manifest.server.max_connections;
         let devices = crate::devices::DeviceHub::new(&manifest.devices, client.clone());
@@ -299,7 +353,9 @@ impl App {
             bridge,
             client,
             proxy_client,
+            proxy_clients,
             upstream_tokens,
+            upstream_secret_headers,
             authenticator,
             cors,
             rate_limiter,
@@ -335,7 +391,13 @@ impl App {
             hygiene,
             tool_slots,
             host_check,
+            call_log,
         })
+    }
+
+    /// The JSONL audit log of agent-surface calls (disabled when no path is set).
+    pub fn call_log(&self) -> &crate::audit::CallLog {
+        &self.call_log
     }
 
     /// Whether the server checks `Host` (a loopback bind of a tool server, or
@@ -1357,12 +1419,13 @@ impl App {
 
         let method = reqwest::Method::from_bytes(req.method.as_bytes())
             .map_err(|e| format!("bad method: {e}"))?;
-        let mut builder = self
-            .proxy_client
-            .request(method, &url)
-            .timeout(Duration::from_millis(up.timeout_ms));
+        let client = self.proxy_clients.get(upstream_name).unwrap_or(&self.proxy_client);
+        let mut builder = client.request(method, &url).timeout(Duration::from_millis(up.timeout_ms));
 
         for (k, v) in &up.headers {
+            builder = builder.header(k, v);
+        }
+        for (k, v) in self.upstream_secret_headers.get(upstream_name).into_iter().flatten() {
             builder = builder.header(k, v);
         }
         if let Some(tok) = self.upstream_tokens.get(upstream_name) {
@@ -1384,14 +1447,24 @@ impl App {
             builder = builder.body(req.body.clone());
         }
 
-        let res = builder
-            .send()
-            .await
-            .map_err(|e| {
+        let res = match builder.send().await {
+            Ok(res) => res,
+            Err(e) => {
                 // The error names the upstream URL; that stays in the log.
                 tracing::warn!(upstream = %upstream_name, error = %e, "upstream request failed");
-                format!("upstream {upstream_name} failed: {}", e.without_url())
-            })?;
+                // A tool server's resolver refused the address (WC702): a
+                // refusal, answered as one, not an upstream failure.
+                let mut source = std::error::Error::source(&e);
+                while let Some(s) = source {
+                    let text = s.to_string();
+                    if let Some(at) = text.find("WC702: ") {
+                        return Ok(WebCortexResponse::coded(403, "WC702", text[at + 7..].to_string()));
+                    }
+                    source = s.source();
+                }
+                return Err(format!("upstream {upstream_name} failed: {}", e.without_url()));
+            }
+        };
 
         let status = res.status().as_u16();
         let content_type = res
@@ -2007,8 +2080,8 @@ const PATH_SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
     .add(b'}');
 
 /// Fill a route template's `{name}` segments with values, each encoded so it
-/// stays exactly one path segment.
-pub(crate) fn substitute_path(
+/// stays exactly one path segment (a value of "." or ".." too).
+pub fn substitute_path(
     template: &str,
     params: &std::collections::BTreeMap<String, String>,
 ) -> String {
@@ -2025,7 +2098,13 @@ pub(crate) fn substitute_path(
         {
             Some(name) => {
                 let value = params.get(name).map(|s| s.as_str()).unwrap_or("");
-                out.extend(percent_encoding::utf8_percent_encode(value, PATH_SEGMENT));
+                // "." and ".." are dot segments a URL resolver would collapse
+                // (2.11: found by the proxy-segment property): encode them.
+                match value {
+                    "." => out.push_str("%2E"),
+                    ".." => out.push_str("%2E%2E"),
+                    _ => out.extend(percent_encoding::utf8_percent_encode(value, PATH_SEGMENT)),
+                }
             }
             None => out.push_str(seg),
         }

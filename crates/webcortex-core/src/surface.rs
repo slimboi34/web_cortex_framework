@@ -208,6 +208,8 @@ pub struct Outcome {
     /// The tool opted in to truncation (`on_overflow="truncate"`) and its
     /// result was cut to its `max_output`.
     pub truncated: bool,
+    /// The id of this call's record in the audit log, when auditing is on.
+    pub audit_id: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -487,6 +489,30 @@ pub fn runs_a_model_loop(route: &Route) -> bool {
 /// Call an app tool for a surface. Built-in tools (`webcortex_*`) are the MCP
 /// layer's own and do not come here.
 pub async fn call(app: &App, name: &str, args: &Value, caller: &Principal, ctx: CallCtx) -> Outcome {
+    let started = std::time::Instant::now();
+    let surface = ctx.surface;
+    let mut out = Box::pin(call_unaudited(app, name, args, caller, ctx)).await;
+    if app.call_log().enabled() {
+        let route = app.route_for_tool(name);
+        let output_bytes = match &out.result {
+            Ok(v) => serde_json::to_vec(v).map(|b| b.len()).unwrap_or(0),
+            Err(_) => 0,
+        };
+        out.audit_id = audit(app, surface, caller, AuditFacts {
+            kind: "tool",
+            target: name,
+            arguments: Some(args),
+            destructive: route.is_none_or(|r| app.manifest.destructive_of(r) != Some(false)),
+            record_values: route.and_then(|r| r.audit_args.as_deref()) == Some("redacted"),
+            error: out.result.as_ref().err(),
+            output_bytes,
+            started,
+        });
+    }
+    out
+}
+
+async fn call_unaudited(app: &App, name: &str, args: &Value, caller: &Principal, ctx: CallCtx) -> Outcome {
     let fail = |e: SurfaceError| {
         let e = clean_error(app, e);
         Outcome {
@@ -497,6 +523,7 @@ pub async fn call(app: &App, name: &str, args: &Value, caller: &Principal, ctx: 
             images: vec![],
             untrusted: Untrusted::No,
             truncated: false,
+            audit_id: None,
         }
     };
     let Some(route) = app.route_for_tool(name) else {
@@ -642,7 +669,90 @@ pub async fn call(app: &App, name: &str, args: &Value, caller: &Principal, ctx: 
     if untrusted == Untrusted::Wrap {
         text = wrap_untrusted(name, &text);
     }
-    Outcome { tool: name.to_string(), result: Ok(value), images, text, trace_id, untrusted, truncated }
+    Outcome { tool: name.to_string(), result: Ok(value), images, text, trace_id, untrusted, truncated, audit_id: None }
+}
+
+/// What the audit log records about one call (contract 10.6).
+pub struct AuditFacts<'a> {
+    /// `"tool"`, `"resource"` or `"prompt"`.
+    pub kind: &'static str,
+    pub target: &'a str,
+    pub arguments: Option<&'a Value>,
+    pub destructive: bool,
+    /// Argument values (redacted) as well as their digest: `audit_args="redacted"`.
+    pub record_values: bool,
+    pub error: Option<&'a SurfaceError>,
+    pub output_bytes: usize,
+    pub started: std::time::Instant,
+}
+
+/// The outcome word of a failed call: `refused` (not allowed to run: scopes, the gate, an
+/// unknown name, a rate or concurrency limit, a guard refusal), `timeout`, or `error`.
+pub fn outcome_of(e: &SurfaceError) -> &'static str {
+    if e.code == "WC203" {
+        "timeout"
+    } else if matches!(e.status, Some(401 | 403 | 423 | 429))
+        || matches!(e.code.as_str(), "WC309" | "WC314" | "WC401" | "WC717" | "WC502" | "WC507")
+    {
+        "refused"
+    } else {
+        "error"
+    }
+}
+
+/// Write one record to the app's audit log; its id, or `None` when auditing is off.
+pub fn audit(app: &App, surface: Surface, caller: &Principal, facts: AuditFacts<'_>) -> Option<String> {
+    let log = app.call_log();
+    if !log.enabled() {
+        return None;
+    }
+    let id = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
+    let empty = json!({});
+    let args = facts.arguments.unwrap_or(&empty);
+    let keys: Vec<String> = args.as_object().map(|m| m.keys().take(100).cloned().collect()).unwrap_or_default();
+    let surface_name = match surface {
+        Surface::McpHttp => "mcp-http",
+        Surface::McpStdio => "mcp-stdio",
+        Surface::Local => "cli",
+    };
+    let mut record = json!({
+        "audit": 1,
+        "id": id,
+        "ts": crate::audit::rfc3339_now(),
+        "server": {"name": app.manifest.name, "version": app.manifest.version},
+        "surface": surface_name,
+        "principal": caller.id,
+        "arguments_sha256": crate::audit::digest(args),
+        "argument_keys": keys,
+        "destructive": facts.destructive,
+        "dry_run": false,
+        "outcome": facts.error.map(outcome_of).unwrap_or("ok"),
+        "duration_ms": (facts.started.elapsed().as_secs_f64() * 10_000.0).round() / 10.0,
+        "output_bytes": facts.output_bytes,
+    });
+    record[facts.kind] = json!(app.hygiene().clean(facts.target).chars().take(500).collect::<String>());
+    if let Some(e) = facts.error {
+        record["code"] = json!(e.code);
+        if let Some(c) = e.extra.get("capability").and_then(|c| c.as_str()) {
+            record["capability"] = json!(c);
+        }
+    }
+    if facts.record_values && let Some(obj) = args.as_object() {
+        let h = app.hygiene();
+        let values: serde_json::Map<String, Value> = obj
+            .iter()
+            .map(|(k, v)| {
+                let text = match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                (k.clone(), json!(h.clean(&text).chars().take(500).collect::<String>()))
+            })
+            .collect();
+        record["arguments"] = Value::Object(values);
+    }
+    log.write(&record);
+    Some(id)
 }
 
 /// A surface error with its message and hint cleaned like a result.

@@ -161,6 +161,37 @@ test client):
   `[end <nonce>]`, with a nonce fresh per call. The marker is advice to the model, not a control:
   what limits a steered model is what the server's capabilities let a tool reach.
 
+### The audit log
+
+`WebCortex(audit="audit.jsonl")` (or `<prog> mcp serve --audit-log PATH`, or
+`WEBCORTEX_AUDIT_LOG`; `"-"` is stderr) writes one JSON line per tool call, resource read and prompt
+get on an agent surface, in the shape the agent-CLI contract shares with Jongo (`"audit": 1`):
+
+```json
+{"audit": 1, "id": "3f2a9c1d0b7e4a65", "ts": "2026-11-24T17:02:03.456Z",
+ "server": {"name": "acme", "version": "1.2.0"}, "surface": "mcp-stdio", "principal": "stdio",
+ "tool": "get_issue", "arguments_sha256": "…", "argument_keys": ["issue_id"], "destructive": false,
+ "dry_run": false, "outcome": "ok", "duration_ms": 41.2, "output_bytes": 812}
+```
+
+`outcome` is `ok`, `error`, `refused` (scopes, the gate, a limit or a guard refusal) or `timeout`;
+a failure adds `code` and, for a guard refusal, `capability`. Argument values are written only for a
+tool declared with `audit_args="redacted"`, through the same cleaning as results and cut to 500
+characters each; otherwise only their digest and keys. Never a result body, never a secret. The file
+is created 0600 and appended to, one write per record; a symbolic link is refused; a sink that fails
+is reported once and never fails a call. The result's `_meta["webcortex/audit_id"]` (and the CLI's
+`"audit_id"`) names the record. Upstream calls made through a Python upstream handle are not yet in
+the record.
+
+### Proxy tools
+
+`app.proxy("GET", "/issues/{id}", upstream="acme", tool=True, tool_name="get_issue")` is a tool with
+no handler: each `{name}` in the path is a required string argument (`get_issue --id 7`), sent to the
+upstream as one encoded segment (`..` and a `/` are refused, WC209). On a `ToolServer` each upstream
+has its own client whose resolver refuses a name that resolves to a loopback, private, link-local or
+metadata address (WC702) unless the upstream says `allow_private=True`, and a header value may come
+from `app.secret(...)`.
+
 ## Resources and prompts
 
 `@app.mcp_resource(uri, ...)` serves a fixed URI (`notes://recent`) or an RFC 6570 level-1

@@ -1299,3 +1299,23 @@ proptest! {
         }
     }
 }
+
+proptest! {
+    #![proptest_config(cases(1.0))]
+
+    /// A proxy tool's path value is one segment: whatever it holds, the upstream path has
+    /// as many segments as the route template (W11).
+    #[test]
+    fn proxy_path_values_stay_one_segment(values in prop::collection::vec("\\PC{0,12}", 1..4)) {
+        let template = (0..values.len()).map(|i| format!("/s{i}/{{p{i}}}")).collect::<String>();
+        let params: BTreeMap<String, String> = values.iter().enumerate().map(|(i, v)| (format!("p{i}"), v.clone())).collect();
+        let path = webcortex_core::app::substitute_path(&template, &params);
+        let want = template.split('/').filter(|s| !s.is_empty()).count();
+        let got = path.split('/').filter(|s| !s.is_empty()).count();
+        // An empty value leaves an empty segment, which the split drops.
+        let empty = values.iter().filter(|v| v.is_empty()).count();
+        prop_assert_eq!(got + empty, want, "{} from {:?}", path, values);
+        prop_assert!(!path.contains('?') && !path.contains('#') && !path.contains('\\'), "{}", path);
+        prop_assert!(path.split('/').all(|s| s != ".." && s != "."), "{}", path);
+    }
+}

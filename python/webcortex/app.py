@@ -1006,7 +1006,22 @@ class WebCortex:
         return handle
 
     def proxy(self, method: str, path: str, *, upstream: str, rewrite: str | None = None, **kw: Any) -> int:
-        """Forward a route to a declared upstream. The gateway primitive."""
+        """Forward a route to a declared upstream. The gateway primitive.
+
+        As a tool (``tool=True``), each ``{name}`` in the path is a required
+        string argument (``get_issue --id 7``), sent to the upstream as one
+        percent-encoded segment: ``../admin`` or ``@evil.example`` cannot
+        change the upstream path or host. Pass ``input_schema=`` to describe
+        query parameters as well.
+        """
+        if kw.get("input_schema") is None:
+            params = [p.lstrip("*") for p in _path_params(path)]
+            if params:
+                kw["input_schema"] = {
+                    "type": "object",
+                    "properties": {p: {"type": "string", "description": f"the {{{p}}} path segment"} for p in params},
+                    "required": params,
+                }
         return self._add_route(
             method, path, {"kind": "proxy", "upstream": upstream, "rewrite": rewrite}, **kw
         )

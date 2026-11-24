@@ -66,7 +66,8 @@ _CODE_EXITS = {"WC322": 5, "WC309": 9, "WC502": 10, "WC507": 10, "WC401": 6, "WC
                # Tool servers (2.11, shared contract 10.4): too large is a failure (1), not a usage
                # error; too many calls at once is a rate limit; serving and install refusals are 8.
                "WC709": 1, "WC716": 1, "WC217": 1, "WC717": 6, "WC714": 8, "WC730": 8, "WC732": 8,
-               "WC734": 8, "WC719": 4, "WC731": 4}
+               "WC734": 8, "WC719": 4, "WC731": 4, "WC700": 4, "WC701": 4, "WC702": 4, "WC703": 4, "WC707": 4,
+               "WC708": 4, "WC710": 4, "WC711": 4}
 
 _STATUS_EXITS = {400: 2, 422: 2, 404: 3, 401: 4, 403: 4, 429: 6, 408: 7, 503: 7, 504: 7, 423: 10}
 

@@ -21,6 +21,7 @@ pub mod ledger;
 pub mod manifest;
 pub mod mcp;
 pub mod middleware;
+pub mod netguard;
 pub mod openapi;
 pub mod router;
 pub mod schema;
