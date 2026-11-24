@@ -335,7 +335,10 @@ impl CallLog {
             return Self { sink: None, path: None, warned: Default::default() };
         };
         let sink: Option<Box<dyn std::io::Write + Send>> = if path == "-" {
-            Some(Box::new(std::io::stderr()))
+            // Through the log writer thread: a stderr nobody reads must not
+            // hold up a call. A record that finds it behind is dropped and
+            // counted ("dropped N log lines"); a file path keeps every record.
+            Some(Box::new(crate::logpipe::LineSender::stderr()))
         } else {
             match open_private_append(&path) {
                 Ok(f) => Some(Box::new(f)),

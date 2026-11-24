@@ -392,6 +392,32 @@ impl ValueCompleter {
     }
 }
 
+/// Wait, at most `timeout_ms`, for log lines already produced to be written
+/// (the writer thread is a daemon; Python calls this at exit).
+#[pyfunction]
+#[pyo3(signature = (timeout_ms = 1000))]
+fn flush_logs(py: Python<'_>, timeout_ms: u64) {
+    py.detach(|| webcortex_core::logpipe::flush(std::time::Duration::from_millis(timeout_ms)));
+}
+
+/// The process-wide refusal budget (logpipe): `None` to suppress a line of
+/// `kind`, else how many of its kind were suppressed since the last one.
+#[pyfunction]
+fn log_refusal(kind: &str) -> Option<u64> {
+    webcortex_core::logpipe::refusal(kind)
+}
+
+/// Hand `text` (one or more lines) to the stderr writer thread; never waits.
+#[pyfunction]
+fn log_line(text: &str) {
+    use std::io::Write as _;
+    let mut line = text.to_string();
+    if !line.ends_with('\n') {
+        line.push('\n');
+    }
+    let _ = webcortex_core::logpipe::LineSender::stderr().write(line.as_bytes());
+}
+
 /// Build the app and serve forever. Blocks the calling thread with the GIL
 /// released, so Python worker threads run unimpeded.
 #[pyfunction]
@@ -747,6 +773,9 @@ fn _core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(encode::deliver, m)?)?;
     m.add("ENCODER_MAX_DEPTH", encode::MAX_DEPTH)?;
     m.add_function(wrap_pyfunction!(serve, m)?)?;
+    m.add_function(wrap_pyfunction!(flush_logs, m)?)?;
+    m.add_function(wrap_pyfunction!(log_refusal, m)?)?;
+    m.add_function(wrap_pyfunction!(log_line, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_manifest, m)?)?;
     m.add_function(wrap_pyfunction!(openapi_for, m)?)?;
     m.add_function(wrap_pyfunction!(typescript_client, m)?)?;

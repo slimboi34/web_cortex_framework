@@ -208,6 +208,7 @@ impl LocalApp {
                     .await
                 })
                 .map_err(|e| PyRuntimeError::new_err(format!("stdio transport failed: {e}")))?;
+            webcortex_core::logpipe::flush(std::time::Duration::from_secs(1));
             Ok(json!({"requests": summary.requests, "cancelled": summary.cancelled,
                       "abandoned": summary.abandoned})
             .to_string())

@@ -181,7 +181,10 @@ where
                 let (stream, peer) = match accepted {
                     Ok(v) => v,
                     Err(e) => {
-                        tracing::warn!(error = %e, "accept failed");
+                        // Per connection attempt (EMFILE under a flood): budgeted.
+                        if let Some(suppressed) = crate::logpipe::refusal("accept") {
+                            tracing::warn!(error = %e, suppressed, "accept failed");
+                        }
                         continue;
                     }
                 };
@@ -323,6 +326,7 @@ where
     if let Some(exporter) = exporter {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(6), exporter).await;
     }
+    crate::logpipe::flush(std::time::Duration::from_secs(1));
     Ok(())
 }
 
@@ -778,16 +782,41 @@ async fn handle(app: Arc<App>, req: Request<Incoming>, client_ip: String) -> Res
     let code = if res.status >= 400 { res.error_code() } else { None };
     app.recorder().record_request(target, &method, &path, res.status, elapsed_us, &request_id, code.as_deref());
 
-    tracing::info!(
-        request_id = %request_id,
-        method = %method,
-        path = %path,
-        status = res.status,
-        code = code.as_deref().unwrap_or("-"),
-        principal = %principal_id,
-        elapsed_us,
-        "request"
-    );
+    // An error answered to a caller with no accepted credential (refused before
+    // authentication, a failed credential, an anonymous caller) and every rate
+    // limit is a line anyone can cause: those are budgeted per code (logpipe).
+    // The recorder above still counts every one of them.
+    let unauthenticated = matches!(principal_id.as_str(), "-" | "invalid" | "anonymous");
+    let budgeted = (res.status >= 400 && unauthenticated) || res.status == 429;
+    let suppressed = if budgeted {
+        crate::logpipe::refusal(code.as_deref().unwrap_or("error"))
+    } else {
+        Some(0)
+    };
+    match suppressed {
+        Some(0) => tracing::info!(
+            request_id = %request_id,
+            method = %method,
+            path = %path,
+            status = res.status,
+            code = code.as_deref().unwrap_or("-"),
+            principal = %principal_id,
+            elapsed_us,
+            "request"
+        ),
+        Some(suppressed) => tracing::info!(
+            request_id = %request_id,
+            method = %method,
+            path = %path,
+            status = res.status,
+            code = code.as_deref().unwrap_or("-"),
+            principal = %principal_id,
+            elapsed_us,
+            suppressed,
+            "request"
+        ),
+        None => {}
+    }
     to_hyper(res, file)
 }
 
@@ -818,12 +847,15 @@ async fn route_request(
     //    allowed_hosts) a request must name this machine. A page whose own name
     //    was rebound to 127.0.0.1 is same-origin with itself and sends its name.
     if app.host_check() && !middleware::host_allowed(&headers, &app.manifest.server.allowed_hosts) {
-        tracing::warn!(
-            request_id = %request_id,
-            method = %method,
-            path = %path,
-            "refused a request whose Host does not name this machine (DNS rebinding?)"
-        );
+        if let Some(suppressed) = crate::logpipe::refusal("host") {
+            tracing::warn!(
+                request_id = %request_id,
+                method = %method,
+                path = %path,
+                suppressed,
+                "refused a request whose Host does not name this machine (DNS rebinding?)"
+            );
+        }
         return (
             Reply::Full(WebCortexResponse::coded(403, "WC731", "the Host header does not name this machine")),
             "-".into(),
@@ -867,14 +899,18 @@ async fn route_request(
             .get("host")
             .cloned()
             .or_else(|| uri.authority().map(|a| a.as_str().to_string()));
-        if !middleware::cross_origin_allowed(&headers, host.as_deref(), &app.manifest.cors) {
-            tracing::warn!(
-                request_id = %request_id,
-                method = %method,
-                path = %path,
-                origin = origin.as_deref().unwrap_or("-"),
-                "refused a cross-origin browser request; list the origin in cors() to allow it"
-            );
+        if !middleware::cross_origin_allowed(&headers, host.as_deref(), &app.manifest.cors)
+        {
+            if let Some(suppressed) = crate::logpipe::refusal("cross_origin") {
+                tracing::warn!(
+                    request_id = %request_id,
+                    method = %method,
+                    path = %path,
+                    origin = origin.as_deref().unwrap_or("-"),
+                    suppressed,
+                    "refused a cross-origin browser request; list the origin in cors() to allow it"
+                );
+            }
             let mut res = WebCortexResponse::coded(403, "WC605", "cross-origin request refused");
             finish_cors(app, &mut res, origin.as_deref());
             return (Reply::Full(res), "-".into());

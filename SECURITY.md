@@ -645,9 +645,22 @@ to build MCP servers and agent CLIs for other systems. Threats, highest first, a
 **Residual risks, stated:** the strict-mode tripwire is not a sandbox (ctypes, native code, child
 processes, threads a tool starts); a malicious dependency runs with the server's authority; no
 framework can stop a model obeying text it was shown; Windows file checks are lexical plus a
-real-path check before and after the open; a server's WARN line per refused request blocks if its
-stderr is a pipe nobody drains (run it with logs to a file or a terminal). Run untrusted servers in
-a container or an OS sandbox.
+real-path check before and after the open; under a flood, log lines about refused requests are
+budgeted and may be dropped (counted and reported), so the log is not a complete record of them.
+Run untrusted servers in a container or an OS sandbox.
+
+**Log output cannot stop a server (2.11).** The raw-socket fuzz of `mcp serve --http` found that
+every log line was written on the request's own thread, so once stdout or stderr was a pipe nobody
+read (a harness that never drains it), a few hundred unauthenticated requests (one refusal line
+each) stopped the server answering anyone. Every line now goes to a writer thread through a
+bounded queue and is dropped and counted when the queue is full (`logpipe.rs`); lines a caller
+without a credential can cause (the Host and origin refusals, failed credentials, rate limits, any
+error answered to an unauthenticated caller, a failed accept, and on the Python side an unhandled
+handler exception's traceback) have a per-kind budget (a burst of 20, then one a second), with
+what was held back reported inline and every 5 seconds. An audit log written to `-` (stderr) goes
+the same way. `test_log_backpressure.py` sends 4,000 requests to a server whose output pipes are
+never read, at info level, and an authorised request still answers within 2 s (with the old
+writer it timed out by the 700th).
 
 **Fixed before release** (found by building a standalone tool server with the 2.11 branch; each
 has a repro that failed before the fix and a regression test):

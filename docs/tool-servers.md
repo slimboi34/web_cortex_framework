@@ -169,9 +169,16 @@ on a loopback bind; a non-loopback bind without a token is WC730, exit 8. On a l
 refused, and so is a cross-origin browser request, with or without the token. All flags:
 [Agent CLI](agent-cli.md#mcp-serve-config-install-pin-verify).
 
-Every refused HTTP request is a `WARN` line on stderr. Send stderr to a terminal, a file or a log
-collector, never to a pipe nothing reads: once the pipe is full, the next log line blocks the
-server (found by the raw-socket fuzz, which sends a few hundred refused requests).
+Log output never holds up a request. Lines go to a writer thread through a bounded queue; when
+the output is a pipe nobody reads, lines are dropped and counted (`dropped N log lines`) instead
+of stopping the server. Lines a caller without a credential can cause (a refused Host or origin,
+a failed credential, a rate limit, any error answered to an unauthenticated caller, an unhandled
+handler exception over stdio) have a budget per kind: 20 at once, then one a second, with what
+was held back reported on the next line (`suppressed=N`) and every 5 seconds (`suppressed N
+similar log lines (host)`). Before this, a few hundred refused requests could stop a server whose
+output nobody read (found by the raw-socket fuzz). Point stderr at a file or a log collector if you
+need every line: an audit log written to `-` (stderr) drops records the same way; a file path
+keeps them all.
 
 ## Installing in each harness
 
@@ -260,6 +267,6 @@ new refusals or defaults, does not install itself under your users.
 A malicious dependency (it runs with the server's authority), `ctypes` and native code, a model
 obeying text it was shown, the operating system user the server runs as (it already holds the
 secrets), and on Windows the file checks are lexical with a real-path check before and after the
-open, which narrows but does not close a race. A flood of refused HTTP requests is a flood of
-log lines (one each, unauthenticated), and a server whose stderr is an undrained pipe stops
-answering. Run anything you do not trust in a container or a sandbox.
+open, which narrows but does not close a race. Under a flood, log lines are budgeted and may be
+dropped (counted and reported, never waited for), so the log is not a complete record of refused
+requests. Run anything you do not trust in a container or a sandbox.

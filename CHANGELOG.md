@@ -209,6 +209,16 @@ Changed comes first: items 18 to 22 change what an existing app's tools return o
 
 ### Security
 
+- **Log output cannot stop a server.** Every log line was written on the thread that produced
+  it, and a refused request writes one: a server whose stdout or stderr was a pipe nobody read
+  stopped answering anyone after a few hundred unauthenticated requests (found by the raw-socket
+  fuzz of `mcp serve --http`). Lines now go to a writer thread through a bounded queue, dropped
+  and counted (`dropped N log lines`) when it is full; lines a caller without a credential can
+  cause (Host and origin refusals, failed credentials, rate limits, errors answered to an
+  unauthenticated caller, failed accepts, unhandled handler exceptions logged from Python) have a
+  budget per kind, 20 at once then one a second, with what was held back reported inline
+  (`suppressed=N`) and every 5 s (`suppressed N similar log lines`). An audit log written to `-`
+  goes through the same writer; a file keeps every record.
 - **A redirect never carries a credential.** The agent CLI's `--url` mode, `webcortex mcp list |
   call | read | prompt --url`, and the operator commands that send the admin key (`webcortex
   status`, `trace`, `halt`, `release`, `doctor` against a running app) used `urllib`'s default
@@ -270,8 +280,9 @@ hyphenated command form (`get-issue` for `get_issue`), as Jongo's does.
 `test_standalone_http_fuzz.py` sends seeded raw requests to `mcp serve --http` (Host spellings,
 a duplicate Host, absolute-form targets, h2c upgrades, credential variants): the tool runs only
 with the token and a Host naming this machine, every error body has a code, and the server
-survives. It found that a server whose stderr is an undrained pipe stops answering after a few
-hundred refused requests (one log line each); documented under what is not protected.
+survives. It found that a server whose output is a pipe nobody reads stops answering after a
+few hundred refused requests (one log line each); fixed (Security), with
+`test_log_backpressure.py` as the regression test.
 `test_definitions_lock.py` covers the digest, the lock and the manifest's `definitions`.
 From Jongo with the shared files: `test_guard_redos.py` (every pattern in the shared files, and
 the traceback scrub, linear on adversarial input) and `test_mutation_killers_guard.py`; the

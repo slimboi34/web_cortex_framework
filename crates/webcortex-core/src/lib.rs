@@ -18,6 +18,7 @@ pub mod flow;
 pub mod http;
 pub mod hygiene;
 pub mod ledger;
+pub mod logpipe;
 pub mod manifest;
 pub mod mcp;
 pub mod middleware;
@@ -58,7 +59,13 @@ pub fn init_tracing(default_level: &str) {
         std::io::IsTerminal::is_terminal(&std::io::stdout()),
         std::env::var_os("NO_COLOR").as_deref(),
     );
-    let _ = fmt().with_env_filter(filter).with_target(false).with_ansi(ansi).try_init();
+    // Lines go to a writer thread (logpipe): a stdout nobody reads never holds up a request.
+    let _ = fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .with_ansi(ansi)
+        .with_writer(logpipe::MakeLogWriter(logpipe::Target::Stdout))
+        .try_init();
 }
 
 /// As [`init_tracing`], writing to stderr without colour: for the stdio MCP
@@ -70,7 +77,7 @@ pub fn init_tracing_stderr(default_level: &str) {
         .with_env_filter(filter)
         .with_target(false)
         .with_ansi(false)
-        .with_writer(std::io::stderr)
+        .with_writer(logpipe::MakeLogWriter(logpipe::Target::Stderr))
         .try_init();
 }
 

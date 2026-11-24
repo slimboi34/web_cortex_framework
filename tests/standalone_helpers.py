@@ -53,7 +53,7 @@ INIT = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}
 
 
-def make_package(root: Path, *, version: str = "1.2.0") -> dict:
+def make_package(root: Path, *, version: str = "1.2.0", extra: str = "") -> dict:
     """``acme-tools`` installed into a venv under ``root``: its site-packages holds the package
     and a dist-info (version, console script ``acme``), plus a .pth to the WebCortex build."""
     notes = root / "notes"
@@ -67,7 +67,10 @@ def make_package(root: Path, *, version: str = "1.2.0") -> dict:
     pkg = site / "acme_tools"
     pkg.mkdir()
     (pkg / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "server.py").write_text(SERVER.replace("__NOTES__", repr(str(notes))), encoding="utf-8")
+    source = SERVER.replace("__NOTES__", repr(str(notes)))
+    if extra:  # more tools, declared before `main = app.main`
+        source = source.replace("\nmain = app.main\n", "\n" + extra + "\n\nmain = app.main\n")
+    (pkg / "server.py").write_text(source, encoding="utf-8")
     info = site / f"acme_tools-{version}.dist-info"
     info.mkdir()
     (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: acme-tools\nVersion: {version}\n", encoding="utf-8")
@@ -109,9 +112,8 @@ def free_port() -> int:
 
 @contextlib.contextmanager
 def http_server(argv: list, *, cwd: Path, environ: dict, port: int):
-    """Serve in the background; its stdout and stderr go to files (``proc.log_path``), never to a
-    pipe nobody reads: a full pipe blocks the server's logging, and with it the server (a WARN per
-    refused request fills 64 KB after a few hundred requests)."""
+    """Serve in the background; its stdout and stderr go to a file (``proc.log_path``) that tests
+    can read. (A pipe nobody reads no longer stops a server: test_log_backpressure.py.)"""
     log_path = Path(cwd) / f"server-{port}.log"
     log = open(log_path, "w", encoding="utf-8")
     proc = subprocess.Popen([str(a) for a in argv], cwd=cwd, env=environ, stdout=log, stderr=subprocess.STDOUT,
