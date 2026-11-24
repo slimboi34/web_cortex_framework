@@ -689,6 +689,10 @@ class Program:
                     c["timeout"] = r.get("timeout_secs") or server_cfg["request_timeout_secs"]
                     c["max_output"] = r.get("max_output_bytes") or server_cfg["max_output_bytes"]
             launchers = standalone.launchers(self.app, self.prog)
+            try:  # contract 10.5: the agent-defs-v1 digest a lock or an install entry pins
+                extra["definitions"] = {"sha256": standalone.digest(self.app)["sha256"], "algorithm": "agent-defs-v1"}
+            except Exception:  # noqa: BLE001 - the manifest still describes the app
+                pass
         return {
             "manifest": 1,
             "name": name,
