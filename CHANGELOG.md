@@ -58,6 +58,15 @@ Built on 2.10.0, whose bridge and hot path are unchanged.
   `$ref` does not resolve, CLI flag collisions, an MCP endpoint no key can reach); **`doctor`**
   adds `mcp.surface` and `cli.surface`, and with `--online` asks the running app which revisions
   it speaks; the **context pack** gains an "Agent surfaces" section.
+- **`webcortex.guard`**, the guard core for tool servers, byte-identical with Jongo's
+  (`guard/_core.py`, stdlib only, its sha256 pinned by `tests/test_guard_sync.py`): outbound HTTP
+  to declared origins only (resolved once, every address classified, connected to the vetted
+  address, no redirects unless asked, credentials dropped on an origin change, one deadline,
+  response and inflation caps, no proxy variables, TLS always verified); file roots opened one
+  component at a time with `O_NOFOLLOW` (regular files only, size caps, read-only unless
+  declared); declared programs run from an argument list with a rebuilt environment and a
+  process-group kill; secrets by name that never print; the shared conformance vectors
+  (`tests/agent_security_vectors.json`).
 - **Boot refusals**: a resource or prompt over an approval-gated route, a bad or overlapping
   resource URI, the reserved `webcortex://` scheme, a prompt argument that is not `str`, a mount
   that collides with a route.

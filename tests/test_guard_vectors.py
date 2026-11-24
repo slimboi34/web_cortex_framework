@@ -1,0 +1,161 @@
+"""The shared conformance vectors (tests/agent_security_vectors.json), run against the guard core.
+
+The vectors file and python/webcortex/guard/_core.py are byte-identical in Jongo and WebCortex: both
+projects run the same cases, so a URL, a path, an argv or a redaction is judged the same way
+whichever framework a tool server is built on. Runtime cases that need a server or a file
+system (redirects, symlink races) live in test_guard_http.py and test_guard_fs.py; the last
+test here checks each one named in the vectors has a test there.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from webcortex.guard import _core as core
+
+VECTORS = json.loads((Path(__file__).parent / "agent_security_vectors.json").read_text(encoding="utf-8"))
+
+
+def _policy(entries) -> core.Policy:
+    policy = core.Policy()
+    for entry in entries:
+        policy.add_origin(core.Origin.parse(entry["origin"], allow_private=entry.get("allow_private", False)))
+    return policy
+
+
+URL_POLICY = _policy(VECTORS["url"]["policy"])
+
+
+@pytest.mark.parametrize("case", VECTORS["url"]["allowed"], ids=lambda c: c["url"][:60])
+def test_url_allowed(case):
+    origin, host, port, target = core.vet_url(URL_POLICY, case["url"])
+    assert (host, port, target) == (case["host"], case["port"], case["target"])
+    assert origin in URL_POLICY.net
+
+
+@pytest.mark.parametrize("case", VECTORS["url"]["refused"], ids=lambda c: repr(c["url"])[:60])
+def test_url_refused(case):
+    with pytest.raises(core.GuardError) as caught:
+        core.vet_url(URL_POLICY, case["url"])
+    assert (caught.value.kind, caught.value.reason) == ("net", case["reason"]), caught.value.message
+
+
+@pytest.mark.parametrize("case", VECTORS["origin_refused"], ids=lambda c: c["origin"])
+def test_origin_refused(case):
+    with pytest.raises(core.GuardError) as caught:
+        core.Origin.parse(case["origin"])
+    assert caught.value.reason == case["reason"]
+
+
+@pytest.mark.parametrize("addr, expected", VECTORS["classify_ip"], ids=lambda v: str(v))
+def test_classify_ip(addr, expected):
+    assert core.classify_ip(addr) == expected
+
+
+RESOLVE_POLICY = _policy(VECTORS["resolve"]["policy"])
+
+
+@pytest.mark.parametrize("case", VECTORS["resolve"]["allowed"], ids=lambda c: c["host"])
+def test_resolve_allowed(case):
+    origin, host, port, _ = core.vet_url(RESOLVE_POLICY, f"https://{case['host']}/")
+    addresses = core.resolve_vetted(origin, host, port, lambda h, p: case["answers"])
+    assert addresses[0] == case["connect"]
+
+
+@pytest.mark.parametrize("case", VECTORS["resolve"]["refused"], ids=lambda c: f"{c['host']}->{c['answers']}")
+def test_resolve_refused(case):
+    origin, host, port, _ = core.vet_url(RESOLVE_POLICY, f"https://{case['host']}/")
+    with pytest.raises(core.GuardError) as caught:
+        core.resolve_vetted(origin, host, port, lambda h, p: case["answers"])
+    assert caught.value.reason == case["reason"]
+
+
+@pytest.mark.parametrize("case", VECTORS["path_refused"], ids=lambda c: repr(c["name"])[:40])
+def test_path_refused(case):
+    with pytest.raises(core.GuardError) as caught:
+        core.check_name(case["name"])
+    assert (caught.value.kind, caught.value.reason, caught.value.detail.get("why")) == ("fs", "path_refused",
+                                                                                        case["why"])
+
+
+@pytest.mark.parametrize("case", VECTORS["path_allowed"], ids=lambda c: repr(c["name"])[:40])
+def test_path_allowed(case):
+    assert "/".join(core.check_name(case["name"])) == case["name"]
+
+
+def _argv_policy() -> core.Policy:
+    policy = core.Policy()
+    for name in VECTORS["argv"]["declared"]:
+        core.Program(policy, name, path=sys.executable)
+    return policy
+
+
+@pytest.mark.parametrize("case", VECTORS["argv"]["refused"], ids=lambda c: repr(c["argv"])[:40])
+def test_argv_refused(case):
+    with pytest.raises(core.GuardError) as caught:
+        core.run_program(_argv_policy(), case["argv"], timeout=5)
+    assert (caught.value.kind, caught.value.reason) == ("proc", case["reason"])
+
+
+@pytest.mark.parametrize("case", VECTORS["argv"]["after_options"], ids=lambda c: " ".join(c["values"]))
+def test_after_options(case):
+    assert core.after_options(case["prefix"], case["values"]) == case["expected"]
+
+
+@pytest.mark.parametrize("case", VECTORS["argv"]["options_refused"], ids=lambda c: " ".join(c["values"]))
+def test_options_refused(case):
+    with pytest.raises(core.GuardError) as caught:
+        core.refuse_options(case["values"])
+    assert caught.value.reason == "argument_invalid"
+
+
+@pytest.mark.parametrize("case", VECTORS["argv"]["options_allowed"], ids=lambda c: " ".join(c["values"]))
+def test_options_allowed(case):
+    assert core.refuse_options(case["values"]) == case["values"]
+
+
+@pytest.mark.parametrize("case", VECTORS["redaction"], ids=lambda c: c["text"][:40])
+def test_redaction(case):
+    redactor = core.Redactor()
+    for name, value in case["secrets"].items():
+        redactor.add(name, value)
+    shown = redactor.scrub(case["text"], case.get("limit"))
+    for text in case["absent"]:
+        assert text not in shown, (text, shown)
+    for text in case.get("present", []):
+        assert text in shown, (text, shown)
+    if case.get("limit"):
+        assert len(shown) <= case["limit"]
+
+
+@pytest.mark.parametrize("case", VECTORS["invisible"], ids=lambda c: c["text"].encode("unicode_escape").decode()[:40])
+def test_strip_invisible(case):
+    assert core.strip_invisible(case["text"]) == case["expected"]
+
+
+@pytest.mark.parametrize("case", VECTORS["digest"], ids=lambda c: c["expected"]["sha256"][:12])
+def test_definitions_digest(case):
+    assert core.definitions_digest(case["definitions"]) == case["expected"]
+
+
+@pytest.mark.parametrize("record", VECTORS["audit"]["valid"], ids=lambda r: r["surface"])
+def test_audit_valid(record):
+    assert core.validate_audit(record) == []
+
+
+@pytest.mark.parametrize("case", VECTORS["audit"]["invalid"], ids=lambda c: c["why"])
+def test_audit_invalid(case):
+    assert core.validate_audit(case["record"]) != []
+
+
+def test_every_runtime_vector_has_a_test():
+    here = Path(__file__).parent
+    http_tests = (here / "test_guard_http.py").read_text(encoding="utf-8")
+    fs_tests = (here / "test_guard_fs.py").read_text(encoding="utf-8")
+    for case in VECTORS["redirects"]:
+        assert f'"{case["case"]}"' in http_tests, f"no test for the redirect vector {case['case']}"
+    for case in VECTORS["path_runtime"]:
+        assert f'"{case["case"]}"' in fs_tests, f"no test for the path vector {case['case']}"
