@@ -717,7 +717,7 @@ async fn handle(app: Arc<App>, req: Request<Incoming>, client_ip: String) -> Res
     dedupe_content_type(&mut res.headers);
 
     let elapsed_us = started.elapsed().as_micros() as u64;
-    let target = if control_path(&path, &app.manifest.server.control_prefix).is_some() {
+    let target = if control_rest(&app, &path).is_some() {
         crate::status::Target::Control
     } else {
         let id = app.route_id_for(&method, &path).or_else(|| {
@@ -890,7 +890,7 @@ async fn route_request(
     //    control plane's admin scope — before reading a byte of it. Through
     //    2.8.0 up to 32 MB was buffered (and `100 Continue` sent) first, from
     //    anyone, for a request that was always going to be refused.
-    let control = control_path(&path, &app.manifest.server.control_prefix);
+    let control = control_rest(app, &path);
     let refused = match control {
         Some(rest) => control_refusal(app, rest, &principal),
         None => app.refusal(&method, &path, &principal),
@@ -1053,6 +1053,17 @@ fn control_path<'p>(path: &'p str, prefix: &str) -> Option<&'p str> {
         Some(trimmed) if !trimmed.is_empty() => trimmed,
         _ => rest,
     })
+}
+
+/// The control-plane endpoint `path` names, if any: a path under the control
+/// prefix, or `app.mcp(mount=...)`, which serves the MCP endpoint (`/mcp`).
+fn control_rest<'p>(app: &App, path: &'p str) -> Option<&'p str> {
+    if let Some(mount) = &app.manifest.mcp.mount
+        && (path == mount || path.strip_suffix('/') == Some(mount.as_str()))
+    {
+        return Some("/mcp");
+    }
+    control_path(path, &app.manifest.server.control_prefix)
 }
 
 /// Add a response header unless the response already carries one by that name.
@@ -1469,16 +1480,29 @@ async fn control_plane(
 
 /// The refusal for a control-plane request the caller may not make: every
 /// endpoint but `/health` needs `webcortex:admin` once any authentication is
-/// configured.
+/// configured, except the MCP endpoint, which `webcortex:mcp` also reaches.
+/// That scope grants reaching `/mcp` and nothing else: tools, resources and
+/// prompts are still held to their own scopes, and the built-ins to admin.
 fn control_refusal(app: &App, rest: &str, principal: &Principal) -> Option<WebCortexResponse> {
     let auth_configured = !app.manifest.auth.api_keys.is_empty() || app.manifest.auth.jwt.is_some();
     if !auth_configured || rest == "/health" || principal.has_scope("webcortex:admin") {
         return None;
     }
+    if rest == "/mcp" && principal.has_scope(MCP_SCOPE) {
+        return None;
+    }
     let status = if principal.is_anonymous() { 401 } else { 403 };
     let code = if status == 401 { "WC604" } else { "WC602" };
-    Some(WebCortexResponse::coded(status, code, "the webcortex control plane requires the 'webcortex:admin' scope"))
+    let message = if rest == "/mcp" {
+        "the MCP endpoint requires the 'webcortex:mcp' (or 'webcortex:admin') scope"
+    } else {
+        "the webcortex control plane requires the 'webcortex:admin' scope"
+    };
+    Some(WebCortexResponse::coded(status, code, message))
 }
+
+/// The scope that reaches the MCP endpoint and nothing else on the control plane.
+pub const MCP_SCOPE: &str = "webcortex:mcp";
 
 /// Best-effort extraction of a panic message for the log. Never surfaced to the
 /// client, which only ever sees "internal error".

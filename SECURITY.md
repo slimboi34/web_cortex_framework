@@ -307,8 +307,8 @@ could disclose:
   asserts 401 anonymous / 403 without the scope.
 - The MCP built-ins (`webcortex_status`, `webcortex_explain`, `webcortex://status`,
   `webcortex://errors`) are offered only to callers who may read the control plane
-  (`mcp::may_observe`); reaching `/mcp` already requires admin once auth is on, and
-  the check is repeated so another embedding of `mcp::handle` cannot leak them.
+  (`mcp::may_observe`), which needs `webcortex:admin` once auth is on. Since 2.11 a
+  `webcortex:mcp` key reaches `/mcp` without them (`tests/test_mcp_reach.py`).
 - The status view records no request or response bodies, headers, query strings or
   credentials. A failure records the matched route *pattern*; only an unmatched path
   (404) is recorded as sent, truncated to 96 bytes. Request ids are the
@@ -466,8 +466,9 @@ change content type; resource lists are newest first and clamped; a key that sti
   give each device its own scope; changing the default would break existing device keys.
 - **Approval gates govern models, not people.** A direct HTTP call by a caller holding the
   route's scopes is not gated, by design.
-- **An admin key given to an MCP client is a full admin credential**, because the MCP endpoint
-  is a control-plane route.
+- ~~**An admin key given to an MCP client is a full admin credential**~~ — no longer true
+  from 2.11: `webcortex:mcp` reaches the MCP endpoint and nothing else on the control plane
+  (`tests/test_mcp_reach.py`).
 - **Full identity namespacing** (prefixing principal ids by how they authenticated) would
   orphan stored memory and sessions without a migration. This release refuses a JWT whose
   `sub` collides with an API key's id or the `watcher:` prefix instead.
