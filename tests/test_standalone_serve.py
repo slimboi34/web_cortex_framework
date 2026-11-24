@@ -145,7 +145,8 @@ def test_no_token_on_loopback_serves_with_a_warning(pkg):
         assert status == 200 and b"hello from" in body
         assert raw(port, "POST", "/_webcortex/mcp", [("Host", "evil.example")] + JSON, CALL)[0] == 403
         proc.terminate()
-        _, err = proc.communicate(timeout=10)
+        proc.wait(10)
+        err = proc.log_path.read_text(encoding="utf-8")
     assert "WARNING" in err and "no token" in err
 
 

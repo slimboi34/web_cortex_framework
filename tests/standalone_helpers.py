@@ -109,14 +109,19 @@ def free_port() -> int:
 
 @contextlib.contextmanager
 def http_server(argv: list, *, cwd: Path, environ: dict, port: int):
-    proc = subprocess.Popen([str(a) for a in argv], cwd=cwd, env=environ, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True)
+    """Serve in the background; its stdout and stderr go to files (``proc.log_path``), never to a
+    pipe nobody reads: a full pipe blocks the server's logging, and with it the server (a WARN per
+    refused request fills 64 KB after a few hundred requests)."""
+    log_path = Path(cwd) / f"server-{port}.log"
+    log = open(log_path, "w", encoding="utf-8")
+    proc = subprocess.Popen([str(a) for a in argv], cwd=cwd, env=environ, stdout=log, stderr=subprocess.STDOUT,
+                            text=True)
+    proc.log_path = log_path
     deadline = time.time() + 40
     try:
         while True:
             if proc.poll() is not None:
-                out, err = proc.communicate()
-                raise RuntimeError(f"server exited {proc.returncode}: {out} {err}")
+                raise RuntimeError(f"server exited {proc.returncode}: {log_path.read_text(encoding='utf-8')}")
             try:
                 with socket.create_connection(("127.0.0.1", port), timeout=0.3):
                     break
@@ -131,6 +136,7 @@ def http_server(argv: list, *, cwd: Path, environ: dict, port: int):
             proc.wait(10)
         except subprocess.TimeoutExpired:
             proc.kill()
+        log.close()
 
 
 def raw(port: int, method: str, path: str, headers: list, body: bytes = b"") -> tuple[int, bytes]:
