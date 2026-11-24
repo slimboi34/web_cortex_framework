@@ -472,10 +472,15 @@ class Program:
 
     def emit_result(self, result: Any, **extra: Any) -> None:
         if self.args.opt("raw"):
-            _write((result if isinstance(result, str) else _line(result)) + "\n")
+            text = result if isinstance(result, str) else _line(result)
+            _write((_tty_safe(text) if sys.stdout.isatty() else text) + "\n")
             return
-        self.emit({"ok": True, **extra, "result": result},
-                  text=result if isinstance(result, str) else json.dumps(result, indent=2, ensure_ascii=False))
+        text = result if isinstance(result, str) else json.dumps(result, indent=2, ensure_ascii=False)
+        if not self.json and sys.stdout.isatty():
+            # Tool output may carry content from outside the server; a terminal
+            # must not run escape sequences hidden in it.
+            text = _tty_safe(text)
+        self.emit({"ok": True, **extra, "result": result}, text=text)
 
     # -- commands ----------------------------------------------------------
 
@@ -721,7 +726,7 @@ class Program:
                                                     "/_webcortex/approvals/{id}.",
                              extra={"approval_id": pending.get("approval_id") or pending.get("id"), "result": value})
         trace = value.get("trace_id") if isinstance(value, dict) else None
-        self.emit_result(value, tool=t["name"], **({"trace_id": trace} if trace else {}))
+        self.emit_result(value, tool=t["name"], **({"trace_id": trace} if trace else {}), **_marks(result))
         return 0
 
     def preflight(self, name: str, arguments: dict) -> dict:
@@ -771,7 +776,7 @@ class Program:
                 pass
         if value is None and "blob" in first:
             value = {"blob": first["blob"], "mimeType": first.get("mimeType")}
-        self.emit_result(value, uri=rest[1])
+        self.emit_result(value, uri=rest[1], **_marks(result))
         return 0
 
     def prompt(self, rest: list[str]) -> int:
@@ -814,6 +819,32 @@ class Program:
         self.emit({"ok": True, "result": {"file": str(path), "changed": changed}},
                   text=f"{'updated' if changed else 'unchanged'}: {path}")
         return 0
+
+
+def _marks(result: dict) -> dict:
+    """The shared contract's optional success keys (10.3) from a result's ``_meta``:
+    ``untrusted``, ``truncated`` and ``audit_id``."""
+    meta = result.get("_meta") if isinstance(result, dict) else None
+    if not isinstance(meta, dict):
+        return {}
+    out: dict = {}
+    if meta.get("webcortex/untrusted") is True:
+        out["untrusted"] = True
+    if meta.get("webcortex/truncated") is True:
+        out["truncated"] = True
+    if isinstance(meta.get("webcortex/audit_id"), str):
+        out["audit_id"] = meta["webcortex/audit_id"]
+    return out
+
+
+_TTY_UNSAFE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def _tty_safe(text: str) -> str:
+    """``text`` with ESC and the other C0/C1 controls (not newline or tab) shown as ``\\xNN``,
+    so a terminal never acts on an escape sequence in tool data (OSC 8 links, title changes,
+    cursor moves)."""
+    return _TTY_UNSAFE.sub(lambda m: f"\\x{ord(m.group(0)):02x}", text)
 
 
 def _needs_yes(t: dict) -> bool:

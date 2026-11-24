@@ -286,9 +286,12 @@ request path become a 500; default bind `127.0.0.1`. `cargo audit` and
 **Not fixed, by design or for now:**
 
 - **DNS rebinding.** An attacker page served from a name that resolves to
-  `127.0.0.1` is same-origin, so finding 2's check does not stop it. A `Host`
-  allow-list would, but would break proxies that pass `Host` through; an app
-  with actuators or sensitive tools should require a key even on `localhost`.
+  `127.0.0.1` is same-origin, so finding 2's check does not stop it. *Since
+  2.11* a `Host` check does, on a loopback bind: always for a `ToolServer`, and
+  for an ordinary app that sets `allowed_hosts=`. It stays off by default for an
+  ordinary app, because a same-machine proxy that passes `Host` through is a
+  supported deployment; such an app with actuators or sensitive tools should
+  require a key even on `localhost`, or set `allowed_hosts`.
 - **No auth configured means an open control plane**, including `halt` and
   `release`, to anyone who can reach the port. Deliberate for development;
   `webcortex security` warns about unscoped actuators.
@@ -636,6 +639,23 @@ has a repro that failed before the fix and a regression test):
   (Authorization values, `key=`/`token=`/`secret=` parameters, URL passwords) first
   (`webcortex/_redact.py`; `test_agent_cli.py`). The caller's WC002 stays opaque and gains
   `"type"`, the exception class.
+
+**Limits and hygiene on every agent surface (2.11, tool servers).** One place in `surface.rs`,
+so MCP over HTTP and stdio, the CLI and the test client are held to the same rules:
+
+| Control | How it holds | Tests |
+|---|---|---|
+| Output cap | the encoded result is measured before it is parsed; over `max_output` (1 MiB default) it is `WC716` (or cut, `on_overflow="truncate"`, and marked); resources too | `test_tool_limits.py` (a 50 MB result: an error, no line near that size on stdout, the server's peak RSS bounded, the next call answered), `surface.rs` unit tests |
+| Concurrency cap | a semaphore of `tool_max_concurrent` (8) around each tool call; a refused call is `WC717`, retryable | `test_tool_limits.py` (the third of three concurrent calls on a cap of 2) |
+| Per-tool timeout | the route's `timeout` replaces the server's in `time_limit`; the guard's deadline stops upstream calls and programs with it | `test_tool_limits.py`, `test_guard_scope.py` |
+| Secret values never leave | the declared secrets are read at boot (env, else `NAME_FILE`) into `hygiene.rs`, and every result string (keys too), resource text, prompt message and error message has them, their base64 and URL-encoded forms, and credential-shaped text replaced | `test_secret_hygiene.py` (in-process, stdio stdout and stderr, HTTP and the server log, the CLI), `hygiene.rs` against the shared vectors, a property (`no_registered_value_survives`) |
+| Invisible text | the tag block, bidi controls, zero-width characters and C0/C1 controls are removed from results, resources, prompts, errors, descriptions and titles (a ZWJ between emoji kept) | `test_untrusted.py`, the shared `invisible` vectors in Rust and Python, a property |
+| Untrusted marking | `open_world` tools and every resource carry `_meta["webcortex/untrusted"]` and `"untrusted": true` in the CLI envelope; `"wrap"` fences the text with a per-call nonce. Advice to the model, not a control | `test_untrusted.py` |
+| Terminal escapes | `--text`/`--raw` on a terminal show ESC and C0/C1 controls as `\xNN` | `test_untrusted.py` |
+| Host check, MCP only | see "DNS rebinding" above; a `ToolServer` answers 404 for its tool routes and the control plane | `test_host_check.py` (the Host matrix, WebSocket upgrade and preflight from a rebinding page, every non-MCP path), `middleware.rs` unit tests and a property |
+
+The scanners in `hygiene.rs` are hand-written with bounded runs: cleaning is linear in the text
+(a test cleans 200 KB of each hostile pattern within the time budget).
 
 **Trust statement for in-process surfaces.** The stdio server and the agent CLI without `--url`
 run with the operating-system user's authority: they hold the app's secrets and database already,

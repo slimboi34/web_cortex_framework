@@ -234,15 +234,20 @@ ALPHABET = st.characters(blacklist_categories=("Cs",), blacklist_characters="\x0
        tags=st.lists(st.text(ALPHABET, max_size=5), max_size=3),
        meta=st.dictionaries(st.text(string.ascii_letters, min_size=1, max_size=4), st.integers(), max_size=3))
 def test_arguments_round_trip_through_flags_and_stdin(mod, capsys, monkeypatch, s, i, f, b, tags, meta):
+    from webcortex.guard import strip_invisible
+
     want = {"s": s, "i": i, "f": f, "b": b, "tags": tags, "meta": meta}
+    # 2.11: a result leaves every agent surface without invisible characters
+    # (C0/C1 controls, bidi, zero-width), so the echo comes back cleaned.
+    shown = {**want, "s": strip_invisible(s), "tags": [strip_invisible(t) for t in tags]}
     flags = [f"--s={s}", "--i", str(i), "--f", repr(f), "--b" if b else "--no-b",
              "--tags", json.dumps(tags), "--meta", json.dumps(meta)]
     code, doc = run(mod.app, capsys, "echo", *flags, scopes=None)
     assert code == 0, doc
-    assert doc["result"] == want
+    assert doc["result"] == shown
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(want)))
     code, doc = run(mod.app, capsys, "echo", "--input", "-", scopes=None)
-    assert code == 0 and doc["result"] == want
+    assert code == 0 and doc["result"] == shown
 
 
 def test_flags_override_input_and_repeat_for_lists(mod, capsys, tmp_path):

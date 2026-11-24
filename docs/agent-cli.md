@@ -80,6 +80,13 @@ Global flags: `--url`, `--key`, `--token-env VAR`, `--scopes a,b`, `--json`, `--
     exception in the tool is `WC002` with the opaque message `internal error` and `"type"`, the
     exception's class (`KeyError`, `RuntimeError`), so an agent can tell a bug from a missing
     setting; the traceback is in the log, with credentials masked.
+  - 2.11 adds optional success keys (shared contract 10.3): `"untrusted": true` when the result is
+    content from outside the server's control (an `open_world` tool, a resource), `"truncated": true`
+    when the tool opted in to truncation and it happened, `"audit_id"` when auditing is on; and
+    optional error keys `"capability"` (`net`, `fs`, `proc`, `secret`, `limit`, `policy`) and
+    `"retryable"`.
+  - On a terminal, `--text` and `--raw` show ESC and other control characters in tool output as
+    `\xNN`, so tool data cannot run escape sequences in your terminal.
   - Agents ignore keys they do not know.
 - A terminal, or `--text`: readable text; errors on stderr.
 - Progress (`--progress`) and notes go to stderr, never stdout. No prompts, colour or `getpass`

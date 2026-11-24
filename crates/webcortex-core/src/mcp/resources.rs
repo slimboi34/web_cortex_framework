@@ -104,7 +104,11 @@ pub async fn read(app: &App, params: &Value, caller: &Principal, era: Era) -> Re
                 Ok(text) => item["text"] = json!(text),
                 Err(blob) => item["blob"] = json!(blob),
             }
-            Ok(json!({"contents": [item]}))
+            let mut out = json!({"contents": [item]});
+            if c.untrusted {
+                out["_meta"] = json!({"webcortex/untrusted": true});
+            }
+            Ok(out)
         }
         Err(ReadError::NotFound) => Err(not_found(uri, era)),
         Err(ReadError::Failed(e)) if e.status == Some(404) => {

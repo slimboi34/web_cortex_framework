@@ -152,6 +152,20 @@ Built on 2.10.0, whose bridge and hot path are unchanged.
     and its error object now names the exception's class: `"type": "KeyError"`, on the HTTP route,
     over MCP (`structuredContent.error`) and in the agent CLI's envelope. A failing surface error
     also carries `capability` and `retryable` when the handler's error body sets them.
+18. **Every tool on the agent surfaces (MCP over HTTP and stdio, the CLI, the test client) now has
+    an output cap and a concurrency cap**: a result over `tool_max_output` (1 MiB) is `WC716`
+    rather than sent, and more than `tool_max_concurrent` (8) calls at once get `WC717`
+    (retryable). Raise them on `WebCortex(...)` or per tool (`max_output=`). Plain HTTP routes are
+    unaffected.
+19. **Results, resources, prompts and errors on the agent surfaces are cleaned**: declared secret
+    values become `[secret:NAME]`, credential-shaped text `[redacted]`, and invisible characters
+    (the Unicode tag block, bidi controls, zero-width characters, C0/C1 controls but newline and
+    tab) are removed; descriptions and titles lose the same characters. A tool that echoes control
+    characters back gets them back without them.
+20. Results of `open_world` tools, and every resource, carry `_meta["webcortex/untrusted"]` (and
+    `"untrusted": true` in the CLI envelope); `truncated` likewise when a tool opted in to it.
+21. A loopback-bound `ToolServer` (or an app with `allowed_hosts`) refuses a `Host` that does not
+    name this machine with 403 `WC731`; a `ToolServer` serves only MCP and health over HTTP.
 
 ### Security
 

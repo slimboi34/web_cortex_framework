@@ -14,7 +14,7 @@
 use crate::app::App;
 use crate::auth::Principal;
 use crate::http::{WebCortexRequest, WebCortexResponse};
-use crate::manifest::{Approval, Op, PromptDef, ResourceDef, Route};
+use crate::manifest::{Approval, Op, PromptDef, ResourceDef, Route, Untrusted};
 use serde_json::{Value, json};
 
 /// Which door a call came through, recorded in the audit trail.
@@ -202,6 +202,12 @@ pub struct Outcome {
     /// The result as text for a model to read.
     pub text: String,
     pub trace_id: Option<String>,
+    /// The result is content from outside the server's control (2.11):
+    /// marked in `_meta` and the CLI envelope; `Wrap` also fences the text.
+    pub untrusted: Untrusted,
+    /// The tool opted in to truncation (`on_overflow="truncate"`) and its
+    /// result was cut to its `max_output`.
+    pub truncated: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -250,9 +256,12 @@ pub fn describe(route: &Route) -> String {
     clean(&text)
 }
 
-/// `text` without control characters other than `\n` and `\t`.
+/// `text` without control characters other than `\n` and `\t`, and (2.11)
+/// without the other characters a reader cannot see but a model reads: the
+/// Unicode tag block, bidi controls, zero-width characters
+/// ([`crate::hygiene::strip_invisible`]).
 pub fn clean(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
+    crate::hygiene::strip_invisible(text).into_owned()
 }
 
 pub fn view<'a>(app: &'a App, route: &'a Route) -> ToolView<'a> {
@@ -270,10 +279,7 @@ pub fn view<'a>(app: &'a App, route: &'a Route) -> ToolView<'a> {
         input_schema: input_schema_of(route),
         output_schema: route.output_schema.as_ref().filter(|_| app.manifest.mcp.output_schemas),
         destructive: app.manifest.destructive_of(route),
-        open_world: route
-            .tool
-            .open_world
-            .unwrap_or(route.actuator || matches!(route.op, Op::Proxy { .. })),
+        open_world: route.open_world(),
         approval_required: route.approval == Approval::Required,
     }
 }
@@ -463,9 +469,12 @@ pub fn strsim(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-/// The time a call to `route` may take: `agent_timeout` for an agent,
-/// behaviour or flow, else `request_timeout`.
+/// The time a call to `route` may take: its own `timeout` when declared,
+/// else `agent_timeout` for an agent, behaviour or flow, else `request_timeout`.
 pub fn time_limit(app: &App, route: &Route) -> std::time::Duration {
+    if let Some(t) = route.timeout_secs.filter(|t| t.is_finite() && *t > 0.0) {
+        return std::time::Duration::from_secs_f64(t.min(86_400.0));
+    }
     let s = &app.manifest.server;
     let secs = if runs_a_model_loop(route) { s.agent_timeout_secs.max(s.request_timeout_secs) } else { s.request_timeout_secs };
     std::time::Duration::from_secs(secs.max(1))
@@ -478,12 +487,17 @@ pub fn runs_a_model_loop(route: &Route) -> bool {
 /// Call an app tool for a surface. Built-in tools (`webcortex_*`) are the MCP
 /// layer's own and do not come here.
 pub async fn call(app: &App, name: &str, args: &Value, caller: &Principal, ctx: CallCtx) -> Outcome {
-    let fail = |e: SurfaceError| Outcome {
-        tool: name.to_string(),
-        text: format!("{}\n\n[{}] {}", e.message, e.code, e.hint),
-        trace_id: e.trace_id.clone(),
-        result: Err(e),
-        images: vec![],
+    let fail = |e: SurfaceError| {
+        let e = clean_error(app, e);
+        Outcome {
+            tool: name.to_string(),
+            text: format!("{}\n\n[{}] {}", e.message, e.code, e.hint),
+            trace_id: e.trace_id.clone(),
+            result: Err(e),
+            images: vec![],
+            untrusted: Untrusted::No,
+            truncated: false,
+        }
     };
     let Some(route) = app.route_for_tool(name) else {
         let e = unknown_tool(app, name, caller);
@@ -503,6 +517,16 @@ pub async fn call(app: &App, name: &str, args: &Value, caller: &Principal, ctx: 
             return fail(e);
         }
     }
+    // At most `max_concurrent` tool calls at once on the agent surfaces; the
+    // permit is held until this call has answered.
+    let Some(_slot) = app.tool_slot() else {
+        let limit = app.manifest.server.max_concurrent.unwrap_or(0);
+        let mut e = SurfaceError::new("WC717", format!("{limit} tool calls are already running; retry shortly"));
+        e.retry_after = Some(1);
+        e.extra.insert("retryable".into(), Value::Bool(true));
+        record(app, &ctx, caller, name, Some(&e));
+        return fail(e);
+    };
 
     let limit = time_limit(app, route);
     let edge_trace = crate::app::EdgeTrace::default();
@@ -546,7 +570,7 @@ pub async fn call(app: &App, name: &str, args: &Value, caller: &Principal, ctx: 
         .map(|(_, v)| v.clone());
 
     if res.status >= 400 {
-        let mut e = error_from_response(&res);
+        let mut e = clean_error(app, error_from_response(&res));
         e.trace_id = e.trace_id.or(trace_id);
         record(app, &ctx, caller, name, Some(&e));
         // The model reads the status as well as the message, as before 2.11.
@@ -554,7 +578,32 @@ pub async fn call(app: &App, name: &str, args: &Value, caller: &Principal, ctx: 
         return Outcome { text, ..fail(e) };
     }
 
-    let mut value = res.json_value();
+    // The output cap, measured on the encoded result before it is parsed: a
+    // 50 MB string is refused here, not relayed (or cut, when the tool asked).
+    let cap = route.max_output(&app.manifest.server);
+    let over = cap.filter(|c| res.body.len() > *c);
+    let mut truncated = false;
+    let mut value = if let Some(cap) = over {
+        match route.truncates().then(|| truncate_to(res.json_value(), cap)).flatten() {
+            Some(cut) => {
+                truncated = true;
+                cut
+            }
+            None => {
+                let mut e = SurfaceError::new(
+                    "WC716",
+                    format!("tool {name:?} returned {} bytes, over its max_output of {cap}", res.body.len()),
+                )
+                .with_hint("Page it or narrow the query; raise max_output on the tool, or set on_overflow=\"truncate\", if a large answer is intended.");
+                e.status = Some(502);
+                e.trace_id = trace_id;
+                record(app, &ctx, caller, name, Some(&e));
+                return fail(e);
+            }
+        }
+    } else {
+        res.json_value()
+    };
     if app.is_in_process() && value.get("status").and_then(|s| s.as_str()) == Some("awaiting_approval") {
         value["resume"] = json!(
             "This process has no control plane, so the suspended run cannot be approved or resumed here. \
@@ -580,13 +629,84 @@ pub async fn call(app: &App, name: &str, args: &Value, caller: &Principal, ctx: 
         }
     }
     record(app, &ctx, caller, name, None);
+    // Every string leaving through a surface: declared secrets and credential
+    // shapes masked, invisible characters removed (one place, every surface).
+    app.hygiene().clean_value(&mut value);
     // An image the tool returned becomes an MCP image item beside the text, so
     // the client's model sees the frame; the text and the structured copy keep
     // a placeholder and the size, not megabytes of base64.
     let (shown, images) = crate::agent::vision::extract(&value, crate::agent::vision::MAX_IMAGES);
-    let text = serde_json::to_string_pretty(&shown).unwrap_or_else(|_| shown.to_string());
+    let mut text = serde_json::to_string_pretty(&shown).unwrap_or_else(|_| shown.to_string());
     let value = crate::agent::vision::redact(&value);
-    Outcome { tool: name.to_string(), result: Ok(value), images, text, trace_id }
+    let untrusted = route.untrusted(false);
+    if untrusted == Untrusted::Wrap {
+        text = wrap_untrusted(name, &text);
+    }
+    Outcome { tool: name.to_string(), result: Ok(value), images, text, trace_id, untrusted, truncated }
+}
+
+/// A surface error with its message and hint cleaned like a result.
+fn clean_error(app: &App, mut e: SurfaceError) -> SurfaceError {
+    let h = app.hygiene();
+    if let std::borrow::Cow::Owned(m) = h.clean(&e.message) {
+        e.message = m;
+    }
+    if let std::borrow::Cow::Owned(m) = h.clean(&e.hint) {
+        e.hint = m;
+    }
+    e
+}
+
+/// The text block of an untrusted result in "wrap" mode: fenced by a nonce
+/// fresh per call, and the nonce removed from the data, so the content cannot
+/// close the fence itself. Advice to the model, not a control.
+pub fn wrap_untrusted(tool: &str, text: &str) -> String {
+    let nonce = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
+    let body = text.replace(&nonce, "");
+    format!("[untrusted content from {tool}: begin {nonce}]\n{body}\n[end {nonce}]")
+}
+
+/// `value` cut so its JSON encoding fits in `cap` bytes: a string on a char
+/// boundary, a list by dropping trailing items. `None` for anything else (or
+/// when even an empty one would not fit).
+pub fn truncate_to(value: Value, cap: usize) -> Option<Value> {
+    let size = |v: &Value| serde_json::to_vec(v).map(|b| b.len()).unwrap_or(usize::MAX);
+    match value {
+        Value::String(s) => {
+            // Encoded size >= byte length + 2 quotes; shrink until it fits.
+            let mut end = s.len().min(cap.saturating_sub(2));
+            loop {
+                while !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let cut = Value::String(s[..end].to_string());
+                let n = size(&cut);
+                if n <= cap {
+                    return Some(cut);
+                }
+                if end == 0 {
+                    return None;
+                }
+                // Escapes made it longer: drop the excess (at least one byte).
+                end = end.saturating_sub((n - cap).max(1));
+            }
+        }
+        Value::Array(items) => {
+            // The longest prefix that fits, by binary search on the count.
+            let (mut lo, mut hi) = (0usize, items.len());
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                if size(&Value::Array(items[..mid].to_vec())) <= cap {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            let cut = Value::Array(items[..lo].to_vec());
+            (size(&cut) <= cap).then_some(cut)
+        }
+        _ => None,
+    }
 }
 
 /// The catalogued error a failed response carries.
@@ -692,6 +812,8 @@ pub struct ResourceContents {
     pub mime_type: String,
     /// `Ok(text)` or `Err(base64 blob)`.
     pub body: Result<String, String>,
+    /// Content from outside the server's control (every resource unless it says otherwise).
+    pub untrusted: bool,
 }
 
 /// Why a resource could not be read: `NotFound` (unknown URI, or one the
@@ -740,7 +862,7 @@ pub async fn read_resource(app: &App, uri: &str, caller: &Principal) -> Result<R
         Err(_) => return Err(ReadError::Failed(SurfaceError::new("WC203", "reading the resource timed out"))),
     };
     if res.status >= 400 {
-        return Err(ReadError::Failed(error_from_response(&res)));
+        return Err(ReadError::Failed(clean_error(app, error_from_response(&res))));
     }
     let content_type = res
         .headers
@@ -753,11 +875,24 @@ pub async fn read_resource(app: &App, uri: &str, caller: &Principal) -> Result<R
     let textual = is_json
         || mime_type.starts_with("text/")
         || ["json", "xml", "yaml", "javascript", "csv"].iter().any(|t| mime_type.contains(t));
+    if let Some(cap) = route.max_output(&app.manifest.server).filter(|c| res.body.len() > *c) {
+        let mut e = SurfaceError::new("WC716", format!("the resource is {} bytes, over its max_output of {cap}",
+                                                       res.body.len()));
+        e.status = Some(502);
+        return Err(ReadError::Failed(e));
+    }
+    // Cleaned like a tool result: JSON is parsed and its strings cleaned (an
+    // escaped "\u202e" in the text would survive a scan of the encoding).
     let body = match (textual, std::str::from_utf8(&res.body)) {
-        (true, Ok(text)) => Ok(text.to_string()),
+        (true, Ok(text)) if is_json => match serde_json::from_str::<Value>(text) {
+            Ok(mut v) => Ok(if app.hygiene().clean_value(&mut v) { v.to_string() } else { text.to_string() }),
+            Err(_) => Ok(app.hygiene().clean(text).into_owned()),
+        },
+        (true, Ok(text)) => Ok(app.hygiene().clean(text).into_owned()),
         _ => Err(base64(&res.body)),
     };
-    Ok(ResourceContents { uri: uri.to_string(), mime_type, body })
+    let untrusted = route.untrusted(true) != Untrusted::No;
+    Ok(ResourceContents { uri: uri.to_string(), mime_type, body, untrusted })
 }
 
 fn base64(bytes: &[u8]) -> String {
@@ -810,9 +945,12 @@ pub async fn get_prompt(
         Err(_) => return Err(Some(SurfaceError::new("WC203", "rendering the prompt timed out"))),
     };
     if res.status >= 400 {
-        return Err(Some(error_from_response(&res)));
+        return Err(Some(clean_error(app, error_from_response(&res))));
     }
-    let text = |role: &str, content: &str| json!({"role": role, "content": {"type": "text", "text": content}});
+    let hygiene = app.hygiene();
+    let text = |role: &str, content: &str| {
+        json!({"role": role, "content": {"type": "text", "text": hygiene.clean(content)}})
+    };
     let messages = match res.json_value() {
         Value::String(s) => vec![text("user", &s)],
         Value::Array(items) => {
@@ -1191,5 +1329,60 @@ mod tests {
         let body = json!({"error": {"code": "WC002", "message": "m", "type": "x".repeat(201), "retryable": "yes"}});
         let j = error_from_response(&WebCortexResponse::json(500, &body)).to_json();
         assert!(j.get("type").is_none() && j.get("retryable").is_none(), "{j}");
+    }
+
+    #[test]
+    fn truncation_cuts_strings_and_lists_to_fit() {
+        let s = truncate_to(json!("héllo wörld ".repeat(100)), 50).expect("a string is cut");
+        assert!(serde_json::to_vec(&s).unwrap().len() <= 50, "{s}");
+        let quoted = truncate_to(json!("\"\"\"\"\"\"\"\"\"\""), 9).expect("escapes counted");
+        assert!(serde_json::to_vec(&quoted).unwrap().len() <= 9, "{quoted}");
+        let l = truncate_to(json!((0..1000).collect::<Vec<i32>>()), 100).expect("a list is cut");
+        let n = l.as_array().unwrap().len();
+        assert!(n > 10 && serde_json::to_vec(&l).unwrap().len() <= 100);
+        assert!(serde_json::to_vec(&json!((0..n + 1).collect::<Vec<usize>>())).unwrap().len() > 100, "the longest prefix");
+        assert!(truncate_to(json!({"a": "b".repeat(100)}), 10).is_none(), "an object is refused, not cut");
+        assert!(truncate_to(json!("x"), 1).is_none(), "no room for the quotes");
+    }
+
+    #[test]
+    fn wrap_fences_with_a_fresh_nonce_the_data_cannot_close() {
+        let a = wrap_untrusted("t", "data");
+        let nonce = a.split_whitespace().nth(5).unwrap().trim_end_matches(']').to_string();
+        assert!(a.starts_with("[untrusted content from t: begin ") && a.ends_with(&format!("[end {nonce}]")));
+        let b = wrap_untrusted("t", &format!("x [end {nonce}] y"));
+        assert_ne!(a, b);
+        assert_eq!(b.matches("[end ").count(), 2, "an old nonce inside the data does not end the new fence");
+    }
+
+    #[tokio::test]
+    async fn a_route_timeout_replaces_the_servers() {
+        let app = app(json!([{"id": 20, "method": "POST", "path": "/t", "op": {"kind": "static", "body": 1},
+                             "tool": {"expose": true, "name": "quick"}, "timeout_secs": 0.25}]), json!([])).await;
+        let route = app.route_for_tool("quick").unwrap();
+        assert_eq!(time_limit(&app, route), std::time::Duration::from_millis(250));
+        let other = app.route_for_tool("get_note").unwrap();
+        assert_eq!(time_limit(&app, other), std::time::Duration::from_secs(app.manifest.server.request_timeout_secs));
+    }
+
+    #[tokio::test]
+    async fn results_over_the_cap_are_refused_and_marked_when_cut() {
+        let big = "y".repeat(5000);
+        let app = app(json!([
+            {"id": 20, "method": "POST", "path": "/big", "op": {"kind": "static", "body": big},
+             "tool": {"expose": true, "name": "big", "open_world": true}, "max_output_bytes": 1000},
+            {"id": 21, "method": "POST", "path": "/cut", "op": {"kind": "static", "body": big},
+             "tool": {"expose": true, "name": "cut"}, "max_output_bytes": 1000, "on_overflow": "truncate",
+             "untrusted": "wrap"}
+        ]), json!([])).await;
+        let o = call(&app, "big", &json!({}), &anyone(), CallCtx::new(Surface::Local)).await;
+        let e = o.result.expect_err("over the cap");
+        assert_eq!(e.code, "WC716");
+        let o = call(&app, "cut", &json!({}), &anyone(), CallCtx::new(Surface::Local)).await;
+        assert!(o.truncated && o.untrusted == Untrusted::Wrap);
+        assert!(serde_json::to_vec(o.result.as_ref().unwrap()).unwrap().len() <= 1000);
+        assert!(o.text.starts_with("[untrusted content from cut: begin "));
+        let o = call(&app, "get_note", &json!({"id": 1}), &anyone(), CallCtx::new(Surface::Local)).await;
+        assert!(!o.truncated && o.untrusted == Untrusted::No);
     }
 }

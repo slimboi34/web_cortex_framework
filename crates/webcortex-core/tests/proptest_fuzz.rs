@@ -1203,3 +1203,99 @@ proptest! {
         }
     }
 }
+
+// ======================================================================
+// Tool servers (2.11): the Host check and result hygiene
+// ======================================================================
+
+const QUOTE_ALL: &percent_encoding::AsciiSet =
+    &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
+
+/// The characters `strip_invisible` removes, written here from the documented
+/// list (the shared guard core), not from the implementation.
+fn documented_invisible(c: char) -> bool {
+    let cp = c as u32;
+    (0xE0000..=0xE007F).contains(&cp)
+        || (0x202A..=0x202E).contains(&cp)
+        || (0x2066..=0x2069).contains(&cp)
+        || [0x200B, 0x200C, 0x200E, 0x200F, 0xFEFF].contains(&cp)
+        || (0x2060..=0x2064).contains(&cp)
+        || (cp < 0x20 && c != '\n' && c != '\t')
+        || (0x7F..=0x9F).contains(&cp)
+}
+
+fn text_with_invisibles() -> impl Strategy<Value = String> {
+    prop::collection::vec(
+        prop_oneof![
+            4 => any::<char>(),
+            1 => prop::sample::select(vec!['\u{202E}', '\u{2066}', '\u{200B}', '\u{200D}', '\u{FEFF}', '\u{E0041}',
+                                           '\u{0007}', '\u{0085}', '\n', '\t', '\r', '👩', '💻', '\u{FE0F}']),
+        ],
+        0..40,
+    )
+    .prop_map(|v| v.into_iter().collect())
+}
+
+proptest! {
+    #![proptest_config(cases(1.0))]
+
+    /// Only localhost, loopback literals and the allowed names pass; a name
+    /// with anything around it never does, whatever the port.
+    #[test]
+    fn host_allowed_only_names_this_machine(label in "[a-z0-9-]{1,12}", port in 0u32..70000, prefix in "[a-z0-9.@-]{0,6}",
+                                            suffix in "[a-z0-9.:@-]{0,6}") {
+        use webcortex_core::middleware::host_allowed;
+        let host = |v: String| BTreeMap::from([("host".to_string(), v)]);
+        let allowed = vec![format!("{label}.internal")];
+        let local = host_allowed(&host(format!("localhost:{port}")), &[]);
+        prop_assert!(local);
+        let named = host_allowed(&host(format!("{label}.internal:{port}")), &allowed);
+        prop_assert!(named);
+        let forged = format!("{prefix}localhost{suffix}");
+        let plain = prefix.is_empty()
+            && (suffix.is_empty() || suffix.strip_prefix(':').is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())));
+        prop_assert_eq!(host_allowed(&host(forged.clone()), &[]), plain, "{}", forged);
+        let longer = host_allowed(&host(format!("{label}.internal.evil:{port}")), &allowed);
+        prop_assert!(!longer);
+        let below = host_allowed(&host(format!("localhost.{label}:{port}")), &[]);
+        prop_assert!(!below);
+    }
+
+    /// strip_invisible is idempotent, removes exactly the documented
+    /// characters (a ZWJ only when it is not between emoji), and keeps the rest
+    /// in order.
+    #[test]
+    fn strip_invisible_removes_only_the_listed_characters(text in text_with_invisibles()) {
+        use webcortex_core::hygiene::strip_invisible;
+        let once = strip_invisible(&text).into_owned();
+        prop_assert_eq!(strip_invisible(&once).into_owned(), once.clone(), "not idempotent for {:?}", text);
+        let kept: String = text.chars().filter(|c| !documented_invisible(*c) && *c != '\u{200D}').collect();
+        let out_without_zwj: String = once.chars().filter(|c| *c != '\u{200D}').collect();
+        prop_assert_eq!(out_without_zwj, kept, "for {:?}", text);
+        prop_assert!(!once.chars().any(documented_invisible));
+    }
+
+    /// No registered value of eight characters or more survives cleaning, in
+    /// any message, raw, base64 or URL-encoded.
+    #[test]
+    fn no_registered_value_survives(value in "[ -~]{8,40}", before in "\\PC{0,30}", after in "\\PC{0,30}", form in 0usize..3) {
+        use base64::Engine as _;
+        use webcortex_core::hygiene::{Hygiene, is_placeholder};
+        prop_assume!(!is_placeholder(&value));
+        let mut h = Hygiene::default();
+        h.add("S", &value);
+        let shown = match form {
+            0 => value.clone(),
+            1 => base64::engine::general_purpose::STANDARD.encode(value.as_bytes()),
+            // Python's urllib.parse.quote(value, safe=""), the form the guard registers.
+            _ => percent_encoding::utf8_percent_encode(&value, QUOTE_ALL).to_string(),
+        };
+        let text = format!("{before}{shown}{after}");
+        let cleaned = h.clean(&text).into_owned();
+        prop_assert!(!cleaned.contains(&value) || before.contains(&value) || after.contains(&value),
+                     "{:?} survived in {:?}", value, cleaned);
+        if form == 1 {
+            prop_assert!(!cleaned.contains(&shown), "the base64 form survived in {:?}", cleaned);
+        }
+    }
+}

@@ -182,8 +182,31 @@ cross-origin browser app, list its origin in `app.cors(...)`.
 
 This matters most for an app on `localhost` or a LAN with anonymous scopes,
 which any page the operator visits could otherwise drive. It does not defend
-against DNS rebinding, where the attacker's page *is* same-origin: an app with
-actuators or sensitive tools should require a key even on `localhost`.
+against DNS rebinding, where the attacker's page *is* same-origin; the `Host`
+check below does.
+
+### The Host check (DNS rebinding)
+
+A page served from a name the attacker controls, whose DNS answer is then
+rebound to 127.0.0.1, is same-origin with itself: the Origin check lets it
+through. It still sends its own name in `Host`. Since 2.11, on a loopback bind
+(`127.0.0.1`, `::1`), a request whose `Host` is not `localhost`, a loopback IP
+literal or a name in `allowed_hosts=` is refused with 403 `WC731`, before
+routing and before the cross-origin check (WebSocket upgrades and CORS
+preflights included). The port is ignored; the match is exact and
+case-insensitive, so `localhost.evil.example`, `localhost.` and a repeated
+`Host` are refused.
+
+It is always on for a `ToolServer`, and on for an ordinary app that sets
+`WebCortex(allowed_hosts=[...])`. It is off by default for an ordinary app,
+because a reverse proxy on the same machine that passes `Host` through (the
+repository's Caddyfile does) is a supported deployment; `webcortex doctor`
+warns about an app with tools, no authentication and no `allowed_hosts`.
+
+A `ToolServer` also serves **only MCP** over HTTP: the endpoint (and
+`app.mcp(mount=...)`) and the health check. Its tools are never plain routes
+(`POST /tools/<name>` is 404), and the control plane (status, traces, audit,
+OpenAPI, approvals, halt) is not served.
 
 ### Rate limiting
 
@@ -242,6 +265,11 @@ means the TLS proxy in front of it said so with `X-Forwarded-Proto: https` or
 | Shutdown drain | 25s | `shutdown_timeout`; WebSockets are closed with 1001 (going away) |
 | Open connections | 10,000, WebSockets included | `max_connections`; past it a 503 `WC218` and close |
 | Proxied response body | 64 MiB | `app.upstream(..., max_response_bytes=...)`; past it a 502 `WC217` |
+| A tool's result on MCP and the CLI | 1 MiB | `WebCortex(tool_max_output=...)`, or `max_output=` per tool; past it `WC716` (or cut, with `on_overflow="truncate"`) |
+| Tool calls at once on MCP and the CLI | 8 | `WebCortex(tool_max_concurrent=...)`; past it `WC717`, retryable |
+| A tool's run time | `request_timeout` | `timeout=` per tool (`WC203`); the guard's upstream calls and programs stop at the same deadline |
+| An upstream read through `app.upstream(...)`'s handle | the smaller of `max_response_bytes` and the tool's `max_output` | `WC217` |
+| A file read through `app.files(...)` | 1 MiB | `max_bytes=`; `WC709` |
 | Invocation depth | 8 | not yet (`server.max_invocation_depth`) |
 | Concurrent behaviour runs | `max(32, workers × 8)`, on threads separate from Python route handlers; past it a 503 `WC215`, not a queue | `WEBCORTEX_MAX_BEHAVIOURS` |
 | Pending approvals and sessions | 1,000 each, with a share per caller | not yet; a caller over its share evicts its own oldest entry, never another caller's |

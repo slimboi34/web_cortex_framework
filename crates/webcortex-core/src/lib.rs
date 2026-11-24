@@ -16,6 +16,7 @@ pub mod errors;
 pub mod files;
 pub mod flow;
 pub mod http;
+pub mod hygiene;
 pub mod ledger;
 pub mod manifest;
 pub mod mcp;

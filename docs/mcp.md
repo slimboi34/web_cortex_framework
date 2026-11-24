@@ -137,7 +137,29 @@ whatever the caller holds: approving happens on the served app (`POST /_webcorte
 with admin) for a run an agent suspended. An agent exposed as a tool still suspends at a gated tool
 and returns `awaiting_approval`.
 
-Agents, behaviours and flows called over MCP get `agent_timeout`; other tools `request_timeout`.
+Agents, behaviours and flows called over MCP get `agent_timeout`; other tools `request_timeout`, or
+their own `timeout=`.
+
+**Limits and hygiene (2.11).** On every agent surface (MCP over HTTP and stdio, the agent CLI, the
+test client):
+
+- A result whose encoding is over the tool's `max_output` (default `tool_max_output`, 1 MiB) is an
+  error, **WC716**, naming its size and the limit; with `on_overflow="truncate"` a string or a
+  list is cut to fit and the result carries `_meta["webcortex/truncated"] = true`.
+- At most `tool_max_concurrent` calls (default 8) run at once; another is **WC717**, `retryable`,
+  `retry_after: 1`.
+- Every string of a result (keys too), every resource text, prompt message and error message is
+  cleaned once, in `surface.rs`: the values of the app's declared secrets (`app.secret`, the
+  environment or `NAME_FILE`) and their base64 and URL-encoded forms become `[secret:NAME]`;
+  credential-shaped text (`Authorization` values, bearer tokens, `api_key=`/`token=` parameters, URL
+  passwords) becomes `[redacted]`; characters a reader cannot see but a model reads (the Unicode tag
+  block, bidi controls, zero-width characters, C0/C1 controls but newline and tab) are removed. A
+  zero-width joiner between emoji survives.
+- Results of an `open_world` tool, and every resource, are content from outside the server's
+  control: `_meta["webcortex/untrusted"] = true` (`untrusted=` overrides). `untrusted="wrap"` also
+  fences the text block between `[untrusted content from <tool>: begin <nonce>]` and
+  `[end <nonce>]`, with a nonce fresh per call. The marker is advice to the model, not a control:
+  what limits a steered model is what the server's capabilities let a tool reach.
 
 ## Resources and prompts
 

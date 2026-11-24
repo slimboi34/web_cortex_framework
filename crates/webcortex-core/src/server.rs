@@ -813,6 +813,33 @@ async fn route_request(
     }
     let origin = headers.get("origin").cloned();
 
+    // 0. The Host check (2.11), before routing and before the cross-origin
+    //    check: on a loopback bind of a tool server (or of an app with
+    //    allowed_hosts) a request must name this machine. A page whose own name
+    //    was rebound to 127.0.0.1 is same-origin with itself and sends its name.
+    if app.host_check() && !middleware::host_allowed(&headers, &app.manifest.server.allowed_hosts) {
+        tracing::warn!(
+            request_id = %request_id,
+            method = %method,
+            path = %path,
+            "refused a request whose Host does not name this machine (DNS rebinding?)"
+        );
+        return (
+            Reply::Full(WebCortexResponse::coded(403, "WC731", "the Host header does not name this machine")),
+            "-".into(),
+        );
+    }
+    // 0b. A tool server serves MCP over HTTP and nothing else: its tools are
+    //     reached only through the MCP endpoint (where scopes, the gate, the
+    //     limits and the result hygiene apply), never as plain routes, and the
+    //     control plane (status, traces, audit, OpenAPI) is not served.
+    if app.manifest.server.tools_only && !matches!(control_rest(app, &path), Some("/mcp" | "/health")) {
+        return (
+            Reply::Full(WebCortexResponse::coded(404, "WC201", format!("no route for {method} {path}"))),
+            "-".into(),
+        );
+    }
+
     // 1. CORS preflight, before any rejection could pre-empt it. Only a
     //    browser's OPTIONS (one carrying an Origin) is treated as a preflight;
     //    an OPTIONS from anything else is an ordinary request, answered by the

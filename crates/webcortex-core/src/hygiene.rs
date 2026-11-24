@@ -1,0 +1,547 @@
+//! Result hygiene for the agent surfaces (2.11, tool servers).
+//!
+//! Every text a tool, resource or prompt sends to a model or an agent CLI, and every error
+//! message, passes [`Hygiene::clean`]: the app's declared secret values are replaced by
+//! `[secret:NAME]` (with their base64 and URL-encoded forms), credential-shaped text is masked
+//! (`Authorization` values, bearer tokens, `api_key=`/`token=`/`password=` parameters, URL
+//! passwords, quoted JSON passwords), and characters a reader cannot see but a model reads are
+//! removed ([`strip_invisible`]). The rules are those of the shared Python guard core
+//! (`python/webcortex/guard/_core.py`); a test runs the shared vectors
+//! (`tests/agent_security_vectors.json`, sections `redaction` and `invisible`) against both.
+//!
+//! Every scan is linear: the patterns are matched by hand with bounded runs, so a hostile
+//! message cannot make cleaning quadratic. With no secret declared and printable ASCII text,
+//! cleaning is one pass over the bytes and returns the text borrowed.
+
+use std::borrow::Cow;
+
+use base64::Engine as _;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use serde_json::Value;
+
+/// The mask written in place of a credential that matched a pattern.
+pub const MASK: &str = "[redacted]";
+/// Values shorter than this are not registered: they would scrub ordinary words.
+pub const MIN_REDACT: usize = 6;
+const MAX_VALUE: usize = 4096;
+const MAX_URL_PASSWORD: usize = 256;
+
+/// Python's `urllib.parse.quote(s, safe="")`: everything but `A-Za-z0-9-._~`.
+const QUOTE_ALL: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
+/// `quote(s)` (safe `/`).
+const QUOTE_PATH: &AsciiSet = &QUOTE_ALL.remove(b'/');
+/// `quote_plus(s, safe="")` before spaces become `+`.
+const QUOTE_PLUS: &AsciiSet = &QUOTE_ALL.remove(b' ');
+
+/// Whether `value` (trimmed) is a placeholder rather than a secret, as the core's
+/// `_PLACEHOLDERS`: such a value is not registered, since it would scrub ordinary text.
+pub fn is_placeholder(value: &str) -> bool {
+    let v = value.trim().to_ascii_lowercase();
+    let words = ["changeme", "change-me", "change_me", "change me", "replaceme", "replace-me", "replace_me",
+                 "replace me", "todo", "secret", "password", "token", "test", "example", "placeholder", "dummy",
+                 "none", "null", "undefined", "..."];
+    words.contains(&v.as_str())
+        || (!v.is_empty() && v.chars().all(|c| c == 'x'))
+        || (!v.is_empty() && v.chars().all(|c| c == '*'))
+        || v.starts_with("your-") || v.starts_with("your_") || v.starts_with("your ")
+        || (v.starts_with('<') && v.ends_with('>'))
+        || (v.starts_with("${") && v.ends_with('}'))
+}
+
+/// The forms of a secret value scrubbed: itself, its URL-encoded forms, and its standard and
+/// URL-safe base64 (padded or not). Shorter than [`MIN_REDACT`] forms are dropped.
+pub fn forms(value: &str) -> Vec<String> {
+    let mut out = vec![
+        value.to_string(),
+        utf8_percent_encode(value, QUOTE_ALL).to_string(),
+        utf8_percent_encode(value, QUOTE_PLUS).to_string().replace(' ', "+"),
+        utf8_percent_encode(value, QUOTE_PATH).to_string(),
+    ];
+    for engine in [&base64::engine::general_purpose::STANDARD, &base64::engine::general_purpose::URL_SAFE] {
+        let b = engine.encode(value.as_bytes());
+        out.push(b.trim_end_matches('=').to_string());
+        out.push(b);
+    }
+    out.retain(|f| f.len() >= MIN_REDACT);
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The declared secret values and the credential patterns, applied to outgoing text.
+#[derive(Debug, Default, Clone)]
+pub struct Hygiene {
+    /// `(form, NAME)`, longest first.
+    values: Vec<(String, String)>,
+}
+
+impl Hygiene {
+    /// Register `value` under `name` (ignored when shorter than [`MIN_REDACT`] or a placeholder).
+    pub fn add(&mut self, name: &str, value: &str) {
+        if value.len() < MIN_REDACT || is_placeholder(value) {
+            return;
+        }
+        let mut new: Vec<(String, String)> = forms(value).into_iter().map(|f| (f, name.to_string())).collect();
+        let trimmed = value.trim();
+        if trimmed != value && trimmed.len() >= MIN_REDACT {
+            new.extend(forms(trimmed).into_iter().map(|f| (f, name.to_string())));
+        }
+        self.values.extend(new);
+        self.values.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        self.values.dedup_by(|a, b| a.0 == b.0);
+    }
+
+    /// The names registered, sorted (never the values).
+    pub fn names(&self) -> Vec<String> {
+        let mut n: Vec<String> = self.values.iter().map(|(_, n)| n.clone()).collect();
+        n.sort();
+        n.dedup();
+        n
+    }
+
+    /// Resolve each declared secret the way the Python core does (the environment variable,
+    /// else the file named by `NAME_FILE`, one trailing newline removed) and register it.
+    pub fn from_env(secrets: &[crate::manifest::SecretDef], env: impl Fn(&str) -> Option<String>) -> Self {
+        let mut h = Hygiene::default();
+        for s in secrets {
+            if let Some(value) = resolve_secret(&s.name, &env) {
+                h.add(&s.name, &value);
+            }
+        }
+        h
+    }
+
+    /// `text` with registered values replaced, then credential patterns masked, then
+    /// invisible characters removed.
+    pub fn clean<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let scrubbed = self.scrub(text);
+        match strip_invisible(&scrubbed) {
+            Cow::Borrowed(_) => scrubbed,
+            Cow::Owned(s) => Cow::Owned(s),
+        }
+    }
+
+    /// Registered values and credential patterns only.
+    pub fn scrub<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let mut out: Cow<'a, str> = Cow::Borrowed(text);
+        for (form, name) in &self.values {
+            if out.contains(form.as_str()) {
+                out = Cow::Owned(out.replace(form.as_str(), &format!("[secret:{name}]")));
+            }
+        }
+        if !may_hold_a_credential(&out) {
+            return out;
+        }
+        let s = mask_url_passwords(&out);
+        let s = mask_after_keys(&s, AUTH_KEYS, Mode::Header);
+        let s = mask_bare_schemes(&s);
+        let s = mask_quoted_passwords(&s);
+        let s = mask_after_keys(&s, PARAM_KEYS, Mode::Param);
+        if s == *out { out } else { Cow::Owned(s) }
+    }
+
+    /// Clean every string in `value` (object keys too), in place. Returns whether anything changed.
+    pub fn clean_value(&self, value: &mut Value) -> bool {
+        match value {
+            Value::String(s) => match self.clean(s) {
+                Cow::Owned(c) => {
+                    *s = c;
+                    true
+                }
+                Cow::Borrowed(_) => false,
+            },
+            Value::Array(items) => items.iter_mut().fold(false, |acc, v| self.clean_value(v) | acc),
+            Value::Object(map) => {
+                let mut changed = false;
+                let dirty: Vec<String> =
+                    map.keys().filter(|k| matches!(self.clean(k), Cow::Owned(_))).cloned().collect();
+                for k in dirty {
+                    if let Some(v) = map.remove(&k) {
+                        map.insert(self.clean(&k).into_owned(), v);
+                        changed = true;
+                    }
+                }
+                for v in map.values_mut() {
+                    changed |= self.clean_value(v);
+                }
+                changed
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A declared secret's value: the variable, else the file `NAME_FILE` names (64 KiB at most).
+pub fn resolve_secret(name: &str, env: &impl Fn(&str) -> Option<String>) -> Option<String> {
+    if let Some(v) = env(name).filter(|v| !v.is_empty()) {
+        return Some(v);
+    }
+    let path = env(&format!("{name}_FILE"))?;
+    let mut text = std::fs::read(path).ok().map(|b| String::from_utf8_lossy(&b[..b.len().min(64 * 1024)]).into_owned())?;
+    if text.ends_with('\n') {
+        text.pop();
+    }
+    if text.ends_with('\r') {
+        text.pop();
+    }
+    (!text.is_empty()).then_some(text)
+}
+
+/// A cheap pre-check: no pattern can match text without one of these (case-insensitive).
+fn may_hold_a_credential(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ["://", "auth", "bearer", "basic", "key", "token", "secret", "pass", "pwd", "sig"].iter().any(|n| lower.contains(n))
+}
+
+fn is_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// `scheme://user:PASSWORD@` -> `scheme://user:[redacted]@`.
+fn mask_url_passwords(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while let Some(off) = text[i..].find("://") {
+        let start = i + off + 3;
+        let mut j = start;
+        // user: [^:/@\s]{0,256}
+        while j < b.len() && j - start < 256 && !matches!(b[j], b':' | b'/' | b'@') && !b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < b.len() && b[j] == b':' {
+            let pw = j + 1;
+            let mut k = pw;
+            while k < b.len() && k - pw < MAX_URL_PASSWORD && b[k] != b'@' && !b[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < b.len() && b[k] == b'@' && k > pw && &text[pw..k] != MASK {
+                out.push_str(&text[copied..pw]);
+                out.push_str(MASK);
+                copied = k;
+                i = k;
+                continue;
+            }
+        }
+        i = start;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+const AUTH_KEYS: &[&str] = &["proxy-authorization", "authorization"];
+const PARAM_KEYS: &[&str] = &[
+    "api_key", "api-key", "apikey", "access_token", "access-token", "accesstoken", "auth_token", "auth-token",
+    "authtoken", "refresh_token", "refresh-token", "refreshtoken", "client_secret", "client-secret", "clientsecret",
+    "x-api-key", "password", "passwd", "signature", "secret", "token", "pwd", "sig",
+];
+const SCHEMES: &[&str] = &["bearer", "basic", "token", "digest"];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// `Authorization: [scheme ]value`; the value ends at whitespace or `,;"'}`.
+    Header,
+    /// `key=value` / `key: value`; the value ends at whitespace or `&#"',;}`.
+    Param,
+}
+
+fn starts_with_ci(hay: &[u8], needle: &str) -> bool {
+    hay.len() >= needle.len() && hay[..needle.len()].eq_ignore_ascii_case(needle.as_bytes())
+}
+
+fn skip_spaces(b: &[u8], mut i: usize, max: usize) -> usize {
+    let start = i;
+    while i < b.len() && i - start < max && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn already_masked(rest: &[u8]) -> bool {
+    starts_with_ci(rest, MASK) || starts_with_ci(rest, "[secret:")
+}
+
+/// Mask the value after any of `keys` followed by an optional quote, `:` or `=`, and an
+/// optional quote (and, for a header, an optional scheme word).
+fn mask_after_keys(text: &str, keys: &[&str], mode: Mode) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < b.len() {
+        let boundary = i == 0 || (!is_word(b[i - 1]) && (mode != Mode::Param || b[i - 1] != b'['));
+        let key = if boundary { keys.iter().find(|k| starts_with_ci(&b[i..], k)) } else { None };
+        let Some(key) = key else {
+            i += 1;
+            continue;
+        };
+        let mut j = i + key.len();
+        if j < b.len() && (b[j] == b'"' || b[j] == b'\'') {
+            j += 1;
+        }
+        j = skip_spaces(b, j, 8);
+        if j >= b.len() || !(b[j] == b':' || b[j] == b'=') {
+            i += 1;
+            continue;
+        }
+        j = skip_spaces(b, j + 1, 8);
+        if j < b.len() && (b[j] == b'"' || b[j] == b'\'') {
+            j += 1;
+        }
+        if mode == Mode::Header
+            && let Some(scheme) = SCHEMES.iter().find(|s| starts_with_ci(&b[j..], s))
+        {
+            let after = j + scheme.len();
+            let spaced = skip_spaces(b, after, 8);
+            if spaced > after && spaced < b.len() && !is_value_end(b[spaced], mode) {
+                j = spaced;
+            }
+        }
+        if already_masked(&b[j..]) {
+            i = j;
+            continue;
+        }
+        let mut k = j;
+        while k < b.len() && k - j < MAX_VALUE && !is_value_end(b[k], mode) {
+            k += 1;
+        }
+        if k == j {
+            i += 1;
+            continue;
+        }
+        // Keep the run on a char boundary (values are ASCII-delimited; a multibyte char ends it).
+        while !text.is_char_boundary(k) {
+            k -= 1;
+        }
+        out.push_str(&text[copied..j]);
+        out.push_str(MASK);
+        copied = k;
+        i = k;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+fn is_value_end(c: u8, mode: Mode) -> bool {
+    c.is_ascii_whitespace()
+        || match mode {
+            Mode::Header => matches!(c, b',' | b';' | b'"' | b'\'' | b'}'),
+            Mode::Param => matches!(c, b'&' | b'#' | b'"' | b'\'' | b',' | b';' | b'}'),
+        }
+}
+
+/// A bare `Bearer <token>` / `Basic <token>` (six or more token characters).
+fn mask_bare_schemes(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < b.len() {
+        let boundary = i == 0 || !is_word(b[i - 1]);
+        let scheme = if boundary { ["bearer", "basic"].into_iter().find(|s| starts_with_ci(&b[i..], s)) } else { None };
+        let Some(scheme) = scheme else {
+            i += 1;
+            continue;
+        };
+        let after = i + scheme.len();
+        let j = skip_spaces(b, after, 8);
+        let mut k = j;
+        while k < b.len() && k - j < MAX_VALUE && (b[k].is_ascii_alphanumeric() || b"._~+/=:-".contains(&b[k])) {
+            k += 1;
+        }
+        if j == after || k - j < 6 || already_masked(&b[j..]) {
+            i += 1;
+            continue;
+        }
+        out.push_str(&text[copied..j]);
+        out.push_str(MASK);
+        copied = k;
+        i = k;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// `"password": "..."` (and secret, token, api_key, apikey, passwd) in JSON text.
+fn mask_quoted_passwords(text: &str) -> String {
+    let b = text.as_bytes();
+    let keys = ["password", "passwd", "secret", "token", "api_key", "apikey"];
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let Some(key) = keys.iter().find(|k| starts_with_ci(&b[i + 1..], k) && b.get(i + 1 + k.len()) == Some(&b'"'))
+        else {
+            i += 1;
+            continue;
+        };
+        let mut j = skip_spaces(b, i + 2 + key.len(), 8);
+        if j >= b.len() || b[j] != b':' {
+            i += 1;
+            continue;
+        }
+        j = skip_spaces(b, j + 1, 8);
+        if j >= b.len() || b[j] != b'"' {
+            i += 1;
+            continue;
+        }
+        let v = j + 1;
+        let mut k = v;
+        while k < b.len() && k - v < MAX_VALUE && b[k] != b'"' {
+            k += 1;
+        }
+        if k >= b.len() || b[k] != b'"' || &text[v..k] == MASK {
+            i += 1;
+            continue;
+        }
+        out.push_str(&text[copied..v]);
+        out.push_str(MASK);
+        copied = k;
+        i = k + 1;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+fn emoji_like(c: char) -> bool {
+    let cp = c as u32;
+    (0x1F000..=0x1FAFF).contains(&cp)
+        || (0x2600..=0x27BF).contains(&cp)
+        || (0x2300..=0x23FF).contains(&cp)
+        || (0x2B00..=0x2BFF).contains(&cp)
+        || matches!(cp, 0xFE0F | 0x200D | 0x2640 | 0x2642 | 0x2695 | 0x2696 | 0x2708 | 0x2764)
+        || (0x1F3FB..=0x1F3FF).contains(&cp)
+}
+
+fn invisible(c: char) -> bool {
+    let cp = c as u32;
+    (0xE0000..=0xE007F).contains(&cp)
+        || (0x202A..=0x202E).contains(&cp)
+        || (0x2066..=0x2069).contains(&cp)
+        || matches!(cp, 0x200B | 0x200C | 0x200E | 0x200F | 0xFEFF)
+        || (0x2060..=0x2064).contains(&cp)
+        || (cp < 0x20 && c != '\n' && c != '\t')
+        || (0x7F..=0x9F).contains(&cp)
+}
+
+/// `text` without characters a reader can't see but a model reads: the Unicode tag block,
+/// bidi embeddings, overrides and isolates, zero-width spaces and marks, U+2060-2064, U+FEFF
+/// and C0/C1 controls except newline and tab. A zero-width joiner survives only between emoji,
+/// where it builds one picture.
+pub fn strip_invisible(text: &str) -> Cow<'_, str> {
+    if text.bytes().all(|b| (0x20..0x7F).contains(&b) || b == b'\n' || b == b'\t') {
+        return Cow::Borrowed(text);
+    }
+    if !text.chars().any(|c| invisible(c) || c == '\u{200D}') {
+        return Cow::Borrowed(text);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '\u{200D}' {
+            let before = i.checked_sub(1).map(|j| chars[j]);
+            let after = chars.get(i + 1).copied();
+            if before.is_some_and(emoji_like) && after.is_some_and(emoji_like) {
+                out.push(c);
+            }
+            continue;
+        }
+        if !invisible(c) {
+            out.push(c);
+        }
+    }
+    if out == text { Cow::Borrowed(text) } else { Cow::Owned(out) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vectors() -> Value {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/agent_security_vectors.json");
+        serde_json::from_str(&std::fs::read_to_string(path).expect("the shared vectors file")).expect("JSON")
+    }
+
+    #[test]
+    fn the_shared_redaction_vectors_hold() {
+        for case in vectors()["redaction"].as_array().expect("redaction") {
+            let mut h = Hygiene::default();
+            for (name, value) in case["secrets"].as_object().expect("secrets") {
+                h.add(name, value.as_str().expect("str"));
+            }
+            let text = case["text"].as_str().expect("text");
+            let shown = h.scrub(text);
+            for absent in case["absent"].as_array().expect("absent") {
+                assert!(!shown.contains(absent.as_str().unwrap()), "{absent} survived in {shown:?}");
+            }
+            for present in case.get("present").and_then(|p| p.as_array()).into_iter().flatten() {
+                assert!(shown.contains(present.as_str().unwrap()), "{present} missing from {shown:?}");
+            }
+            assert_eq!(h.scrub(&shown), shown, "scrubbing twice changed {shown:?}");
+        }
+    }
+
+    #[test]
+    fn the_shared_invisible_vectors_hold() {
+        for case in vectors()["invisible"].as_array().expect("invisible") {
+            let text = case["text"].as_str().expect("text");
+            assert_eq!(strip_invisible(text), case["expected"].as_str().expect("expected"), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn placeholders_and_short_values_are_not_registered() {
+        let mut h = Hygiene::default();
+        for v in ["xxxxxxxxxx", "changeme", "<your-token>", "${TOKEN}", "abc", "******"] {
+            h.add("T", v);
+        }
+        assert!(h.names().is_empty());
+        assert_eq!(h.scrub("changeme xxxxxxxxxx"), "changeme xxxxxxxxxx");
+    }
+
+    #[test]
+    fn values_nested_in_json_are_cleaned_keys_too() {
+        let mut h = Hygiene::default();
+        h.add("TOKEN", "sk-live-0123456789");
+        let mut v = serde_json::json!({"a": ["x sk-live-0123456789 y", {"sk-live-0123456789": "\u{202e}z"}], "n": 1});
+        assert!(h.clean_value(&mut v));
+        let s = v.to_string();
+        assert!(!s.contains("sk-live") && !s.contains('\u{202e}'), "{s}");
+        assert!(s.contains("[secret:TOKEN]"));
+    }
+
+    #[test]
+    fn secret_files_are_read_and_the_newline_dropped() {
+        let dir = std::env::temp_dir().join(format!("wc-hygiene-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("t");
+        std::fs::write(&file, "from-a-file-value\n").unwrap();
+        let path = file.to_string_lossy().to_string();
+        let env = |k: &str| (k == "T_FILE").then(|| path.clone());
+        assert_eq!(resolve_secret("T", &env).as_deref(), Some("from-a-file-value"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plain_ascii_without_secrets_is_borrowed() {
+        let h = Hygiene::default();
+        assert!(matches!(h.clean("a plain result, 42 rows"), Cow::Borrowed(_)));
+        assert!(matches!(strip_invisible("line\nnext\ttab"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn hostile_text_is_cleaned_in_linear_time() {
+        let h = Hygiene::default();
+        for unit in ["://a:", "Authorization: ", "token=", "bearer ", "\"password\": \"", "\u{202e}\u{200d}"] {
+            let text = unit.repeat(200_000 / unit.len().max(1));
+            let started = std::time::Instant::now();
+            let _ = h.clean(&text);
+            assert!(started.elapsed() < std::time::Duration::from_secs(2), "{unit:?} took {:?}", started.elapsed());
+        }
+    }
+}

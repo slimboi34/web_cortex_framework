@@ -245,6 +245,53 @@ pub fn cross_origin_allowed(
 }
 
 // ---------------------------------------------------------------------------
+// Host check (DNS rebinding)
+// ---------------------------------------------------------------------------
+
+/// Whether the request's `Host` names this machine: `localhost`, a loopback
+/// IP literal (`127.0.0.1`, `[::1]`), or one of `allowed` (lower-case names).
+/// The port is ignored; the comparison is case-insensitive and exact, so
+/// `localhost.evil.example`, `localhost.` and `user@localhost` are refused, as
+/// are a missing Host (HTTP/1.0) and a repeated one (joined with a comma).
+///
+/// A page served from a name the attacker controls, rebound to 127.0.0.1,
+/// sends that name: the Origin check alone does not stop it (the page is
+/// "same-origin" with itself). This is the check that does. Applied by the
+/// server to a loopback bind of a tool server (`tools_only`) or of an app
+/// that sets `allowed_hosts`.
+pub fn host_allowed(headers: &BTreeMap<String, String>, allowed: &[String]) -> bool {
+    let Some(raw) = headers.get("host") else { return false };
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 255 || raw.chars().any(|c| c == ',' || c == '@' || c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let name = if raw.starts_with('[') {
+        let Some(end) = raw.find(']') else { return false };
+        let rest = &raw[end + 1..];
+        if !(rest.is_empty() || (rest.starts_with(':') && rest[1..].bytes().all(|b| b.is_ascii_digit()))) {
+            return false;
+        }
+        &raw[..=end]
+    } else {
+        match raw.rsplit_once(':') {
+            Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+            Some(_) => return false,
+            None => raw,
+        }
+    };
+    let name = name.to_ascii_lowercase();
+    if name == "localhost" || allowed.iter().any(|a| a.eq_ignore_ascii_case(&name)) {
+        return true;
+    }
+    let literal = name.strip_prefix('[').and_then(|n| n.strip_suffix(']')).unwrap_or(&name);
+    match literal.parse::<std::net::IpAddr>() {
+        // A canonical literal only ("127.0.0.1", not "0x7f.1" or "2130706433").
+        Ok(ip) => ip.is_loopback() && (name.starts_with('[') == ip.is_ipv6()),
+        Err(_) => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Security headers
 // ---------------------------------------------------------------------------
 
@@ -438,5 +485,31 @@ mod tests {
     fn nosniff_is_always_present_when_enabled() {
         let h = security_headers(&SecurityHeaders::default(), false);
         assert!(h.contains(&("x-content-type-options".into(), "nosniff".into())));
+    }
+
+    fn host(value: &str) -> BTreeMap<String, String> {
+        BTreeMap::from([("host".to_string(), value.to_string())])
+    }
+
+    #[test]
+    fn host_names_this_machine_or_an_allowed_name() {
+        let none: Vec<String> = vec![];
+        for ok in ["localhost", "localhost:8765", "LOCALHOST:1", "127.0.0.1", "127.0.0.1:80", "127.0.0.2:9", "[::1]",
+                   "[::1]:8765", "[0:0:0:0:0:0:0:1]:1"] {
+            assert!(host_allowed(&host(ok), &none), "{ok} should pass");
+        }
+        for bad in ["evil.example", "evil.example:8765", "localhost.evil.example", "localhost.evil.example:1",
+                    "localhost.", "localhost.:8765", "user@localhost", "localhost:80@evil", "127.0.0.1.nip.io",
+                    "0x7f.1", "2130706433", "127.1", "::1", "[::1", "[::1]x", "localhost:", "localhost:8a", "",
+                    " ", "localhost, evil.example", "evil.example, localhost", "10.0.0.1", "0.0.0.0", "[::]",
+                    "[::ffff:127.0.0.1]"] {
+            assert!(!host_allowed(&host(bad), &none), "{bad:?} should be refused");
+        }
+        assert!(!host_allowed(&BTreeMap::new(), &none), "a missing Host is refused");
+        let allowed = vec!["tools.internal".to_string(), "[fd00::1]".to_string()];
+        assert!(host_allowed(&host("Tools.Internal:8080"), &allowed));
+        assert!(host_allowed(&host("[fd00::1]:1"), &allowed));
+        assert!(!host_allowed(&host("tools.internal.evil"), &allowed));
+        assert!(!host_allowed(&host("evil.tools.internal"), &allowed));
     }
 }

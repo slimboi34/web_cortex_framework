@@ -158,7 +158,18 @@ pub fn result(outcome: Outcome, era: Era) -> Value {
             };
             let mut content = vec![json!({"type": "text", "text": outcome.text})];
             content.extend(outcome.images.iter().filter_map(mcp_image));
-            json!({"content": content, "structuredContent": structured, "isError": false})
+            let mut result = json!({"content": content, "structuredContent": structured, "isError": false});
+            let mut meta = serde_json::Map::new();
+            if outcome.untrusted != crate::manifest::Untrusted::No {
+                meta.insert("webcortex/untrusted".into(), json!(true));
+            }
+            if outcome.truncated {
+                meta.insert("webcortex/truncated".into(), json!(true));
+            }
+            if !meta.is_empty() {
+                result["_meta"] = Value::Object(meta);
+            }
+            result
         }
         Err(e) => json!({
             "content": [{"type": "text", "text": outcome.text}],

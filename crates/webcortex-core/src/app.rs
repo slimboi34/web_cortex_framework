@@ -80,6 +80,15 @@ pub struct App {
     /// halted, and actuators are left out of its tool lists.
     in_process: bool,
     mcp_in_flight: McpInFlight,
+    /// The declared secret values and credential patterns every agent-surface
+    /// result, error and message is cleaned of (2.11). See [`crate::hygiene`].
+    hygiene: crate::hygiene::Hygiene,
+    /// One permit per tool call in flight on the agent surfaces
+    /// (`server.max_concurrent`, WC717); `None` when uncapped.
+    tool_slots: Option<Arc<tokio::sync::Semaphore>>,
+    /// The `Host` check is on: a loopback bind of a tool server, or of an app
+    /// with `allowed_hosts` (see [`crate::middleware::host_allowed`]).
+    host_check: bool,
 }
 
 /// Why an in-process app refuses actuators: the emergency stop that governs
@@ -263,6 +272,21 @@ impl App {
         let devices = crate::devices::DeviceHub::new(&manifest.devices, client.clone());
         let recorder = crate::status::Recorder::new(&manifest);
         let tracer = Arc::new(crate::trace::Tracer::new(&manifest.tracing));
+        // Declared secrets, read the way the Python guard reads them, so a
+        // value a tool returns (or an upstream echoes) never reaches a model.
+        let hygiene = crate::hygiene::Hygiene::from_env(&manifest.secrets, |k| std::env::var(k).ok());
+        let tool_slots = manifest
+            .server
+            .max_concurrent
+            .filter(|n| *n > 0)
+            .map(|n| Arc::new(tokio::sync::Semaphore::new(n)));
+        let loopback = manifest
+            .server
+            .host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(manifest.server.host.eq_ignore_ascii_case("localhost"));
+        let host_check = loopback && (manifest.server.tools_only || !manifest.server.allowed_hosts.is_empty());
 
         Ok(Self {
             manifest,
@@ -308,7 +332,30 @@ impl App {
             tracer,
             in_process: false,
             mcp_in_flight: Mutex::new(HashMap::new()),
+            hygiene,
+            tool_slots,
+            host_check,
         })
+    }
+
+    /// Whether the server checks `Host` (a loopback bind of a tool server, or
+    /// of an app with `allowed_hosts`).
+    pub fn host_check(&self) -> bool {
+        self.host_check
+    }
+
+    /// What agent-surface output is cleaned of: declared secrets and credential shapes.
+    pub fn hygiene(&self) -> &crate::hygiene::Hygiene {
+        &self.hygiene
+    }
+
+    /// A slot for one tool call on the agent surfaces, or `None` when all
+    /// `server.max_concurrent` are taken (WC717). Always granted when uncapped.
+    pub fn tool_slot(&self) -> Option<Option<tokio::sync::OwnedSemaphorePermit>> {
+        match &self.tool_slots {
+            None => Some(None),
+            Some(sem) => sem.clone().try_acquire_owned().ok().map(Some),
+        }
     }
 
     /// MCP calls over HTTP that their (authenticated) caller may cancel.

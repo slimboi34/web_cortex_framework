@@ -65,6 +65,43 @@ pub struct Manifest {
     /// Routes offered as MCP prompts (`@app.mcp_prompt`).
     #[serde(default)]
     pub mcp_prompts: Vec<PromptDef>,
+    /// What tool code may reach (`app.upstream`, `app.files`, `app.program`,
+    /// `app.secret`), declared in Python and enforced by its guard helpers.
+    /// Kept as declared (names, never a secret value) for the CLI manifest.
+    #[serde(default)]
+    pub capabilities: Option<serde_json::Value>,
+    /// Secrets the app declared, by name. Each is read (the environment
+    /// variable, else the file `NAME_FILE` names) and scrubbed from every
+    /// result, error and log line a surface sends. See [`crate::hygiene`].
+    #[serde(default)]
+    pub secrets: Vec<SecretDef>,
+    /// The JSONL audit log (`audit=` / `--audit-log` / `WEBCORTEX_AUDIT_LOG`).
+    #[serde(default)]
+    pub audit: AuditConfig,
+    /// The distribution that owns a tool server's command (`ToolServer`).
+    #[serde(default)]
+    pub package: Option<serde_json::Value>,
+}
+
+/// A secret declared with `app.secret("NAME", ...)`: its name, never its value.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecretDef {
+    pub name: String,
+    #[serde(default = "yes")]
+    pub required: bool,
+    #[serde(default = "default_secret_min")]
+    pub min_length: usize,
+}
+
+fn default_secret_min() -> usize {
+    8
+}
+
+/// Where audit records go: a file path, `"-"` for stderr, or nowhere.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AuditConfig {
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1021,6 +1058,22 @@ pub struct ServerConfig {
     /// sockets cannot exhaust file descriptors or memory. `0` means no cap.
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
+    /// A standalone tool server (`ToolServer`): over HTTP only the MCP
+    /// endpoint (and health) is served, never the tool routes or the rest of
+    /// the control plane, and the `Host` check is always on for a loopback bind.
+    #[serde(default)]
+    pub tools_only: bool,
+    /// Host names a loopback bind accepts besides localhost, 127.0.0.1 and
+    /// [::1]. Non-empty turns the `Host` check on for an ordinary app.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    /// Bytes of a tool's encoded result on the agent surfaces (MCP, the CLI)
+    /// when the tool sets none (WC716). `None`: no cap.
+    #[serde(default)]
+    pub max_output_bytes: Option<usize>,
+    /// Tool calls at once on the agent surfaces (WC717). `None`: no cap.
+    #[serde(default)]
+    pub max_concurrent: Option<usize>,
 }
 
 fn default_max_connections() -> usize {
@@ -1074,6 +1127,10 @@ impl Default for ServerConfig {
             approval_ttl_secs: default_approval_ttl(),
             start_halted: false,
             max_connections: default_max_connections(),
+            tools_only: false,
+            allowed_hosts: Vec::new(),
+            max_output_bytes: None,
+            max_concurrent: None,
         }
     }
 }
@@ -1150,6 +1207,33 @@ pub struct Route {
     /// refuses to run while the emergency stop is engaged.
     #[serde(default)]
     pub actuator: bool,
+
+    // ---- Per-call limits on the agent surfaces (2.11, tool servers). ----
+    /// Seconds a tool call may take; `None`: the server's timeout.
+    #[serde(default)]
+    pub timeout_secs: Option<f64>,
+    /// Bytes of the encoded result; `None`: the server's `max_output_bytes`.
+    #[serde(default)]
+    pub max_output_bytes: Option<usize>,
+    /// `"error"` (WC716) or `"truncate"` (cut a string or a list, mark it).
+    #[serde(default)]
+    pub on_overflow: Option<String>,
+    /// `true`, `false` or `"wrap"`: the result is content from outside the
+    /// server's control. `None`: the route's `open_world`, and always for a
+    /// resource.
+    #[serde(default)]
+    pub untrusted: Option<serde_json::Value>,
+    /// `"digest"` (the default) or `"redacted"`: argument values in the audit log.
+    #[serde(default)]
+    pub audit_args: Option<String>,
+}
+
+/// How a route's results are marked on the agent surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Untrusted {
+    No,
+    Mark,
+    Wrap,
 }
 
 /// Controls whether a route is visible to agents as a callable tool.
@@ -2179,6 +2263,33 @@ fn edit_distance(a: &str, b: &str) -> usize {
 }
 
 impl Route {
+    /// Whether results are content from outside the server's control: as
+    /// declared, else the route's `open_world` (resources default to marked).
+    pub fn untrusted(&self, is_resource: bool) -> Untrusted {
+        match &self.untrusted {
+            Some(serde_json::Value::Bool(true)) => Untrusted::Mark,
+            Some(serde_json::Value::Bool(false)) => Untrusted::No,
+            Some(serde_json::Value::String(s)) if s == "wrap" => Untrusted::Wrap,
+            _ if is_resource || self.open_world() => Untrusted::Mark,
+            _ => Untrusted::No,
+        }
+    }
+
+    /// MCP `openWorldHint`: as declared, else proxies and actuators.
+    pub fn open_world(&self) -> bool {
+        self.tool.open_world.unwrap_or(self.actuator || matches!(self.op, Op::Proxy { .. }))
+    }
+
+    /// The cap on a tool result's encoded size, if any.
+    pub fn max_output(&self, server: &ServerConfig) -> Option<usize> {
+        self.max_output_bytes.or(server.max_output_bytes)
+    }
+
+    /// Whether an over-cap string or list result is cut rather than refused.
+    pub fn truncates(&self) -> bool {
+        self.on_overflow.as_deref() == Some("truncate")
+    }
+
     /// The name an agent sees. Derived from method+path when not given, so that
     /// exposing a tool is a one-word change rather than a naming exercise.
     pub fn tool_name(&self) -> String {
