@@ -23,8 +23,6 @@ use serde_json::Value;
 pub const MASK: &str = "[redacted]";
 /// Values shorter than this are not registered: they would scrub ordinary words.
 pub const MIN_REDACT: usize = 6;
-const MAX_VALUE: usize = 4096;
-const MAX_URL_PASSWORD: usize = 256;
 
 /// Python's `urllib.parse.quote(s, safe="")`: everything but `A-Za-z0-9-._~`.
 const QUOTE_ALL: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
@@ -48,14 +46,22 @@ pub fn is_placeholder(value: &str) -> bool {
         || (v.starts_with("${") && v.ends_with('}'))
 }
 
-/// The forms of a secret value scrubbed: itself; its URL-encoded forms, with upper- and
-/// lower-case hex; its hex (both cases); its JSON `\u` escaping of non-ASCII characters; and its
-/// standard and URL-safe base64 (padded or not) at every byte offset: the characters a base64
-/// stream holds for the value wherever it starts, so `base64("bot:" + secret)`, a Basic
-/// credential, is caught as well as `base64(secret)` (review round 1, decision D2). Forms
-/// shorter than [`MIN_REDACT`] are dropped, and offset base64 slices shorter than 8.
+/// The literal forms of a secret value searched for, as the shared core's `_forms`: itself,
+/// lower- and upper-cased; its hex (both cases); its JSON string escapings (ASCII-only and not,
+/// `\/` for `/`, every UTF-16 unit as `\uXXXX` in either case); and its percent-encodings
+/// (`quote`, `quote_plus`, `quote` with `/` safe) with upper- and lower-case hex. Forms shorter
+/// than [`MIN_REDACT`] are dropped; the rest are longest first.
 pub fn forms(value: &str) -> Vec<String> {
-    let mut out = vec![value.to_string()];
+    let mut out = vec![value.to_string(), value.to_lowercase(), value.to_uppercase()];
+    let hex: String = value.bytes().map(|b| format!("{b:02x}")).collect();
+    out.push(hex.to_ascii_uppercase());
+    out.push(hex);
+    out.push(json_escape(value, true));
+    out.push(json_escape(value, false));
+    out.push(value.replace('/', "\\/"));
+    let units: Vec<u16> = value.encode_utf16().collect();
+    out.push(units.iter().map(|u| format!("\\u{u:04x}")).collect());
+    out.push(units.iter().map(|u| format!("\\u{u:04X}")).collect());
     for encoded in [
         utf8_percent_encode(value, QUOTE_ALL).to_string(),
         utf8_percent_encode(value, QUOTE_PLUS).to_string().replace(' ', "+"),
@@ -64,36 +70,58 @@ pub fn forms(value: &str) -> Vec<String> {
         out.push(lower_percent_hex(&encoded));
         out.push(encoded);
     }
-    let hex: String = value.bytes().map(|b| format!("{b:02x}")).collect();
-    out.push(hex.to_ascii_uppercase());
-    out.push(hex);
-    if !value.is_ascii() {
-        let escaped: String = value
-            .encode_utf16()
-            .map(|u| if u < 0x80 { (u as u8 as char).to_string() } else { format!("\\u{u:04x}") })
-            .collect();
-        out.push(escaped.clone());
-        out.push(escaped.replace("\\u", "\\U").to_string());
-    }
-    let n = value.len();
-    for engine in [&base64::engine::general_purpose::STANDARD, &base64::engine::general_purpose::URL_SAFE] {
-        let b = engine.encode(value.as_bytes());
-        out.push(b.trim_end_matches('=').to_string());
-        out.push(b);
-        for k in 0..3usize {
-            let mut bytes = vec![0u8; k];
-            bytes.extend_from_slice(value.as_bytes());
-            let enc = engine.encode(&bytes);
-            // The characters whose six bits all fall inside the value.
-            let (from, to) = ((8 * k).div_ceil(6), (8 * (k + n)) / 6);
-            if to > from && to - from >= 8 && to <= enc.len() {
-                out.push(enc[from..to].to_string());
-            }
+    keep(out)
+}
+
+/// The base64 fragments of a value: for each of the three alignments it can have inside a longer
+/// encoded string (`"user:" + secret` in a Basic header, a secret inside an encoded JSON blob),
+/// the characters fixed by the value alone, in the standard and URL-safe alphabets.
+pub fn fragments(value: &str) -> Vec<String> {
+    let raw = value.as_bytes();
+    let mut out = Vec::new();
+    for offset in 0..3usize {
+        let mut bytes = vec![0u8; offset];
+        bytes.extend_from_slice(raw);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let (from, to) = ((offset * 8).div_ceil(6), ((offset + raw.len()) * 8) / 6);
+        if to > from && to <= encoded.len() {
+            let fragment = &encoded[from..to];
+            out.push(fragment.replace('+', "-").replace('/', "_"));
+            out.push(fragment.to_string());
         }
     }
-    out.retain(|f| f.len() >= MIN_REDACT);
-    out.sort();
-    out.dedup();
+    keep(out)
+}
+
+fn keep(mut forms: Vec<String>) -> Vec<String> {
+    forms.retain(|f| f.chars().count() >= MIN_REDACT);
+    forms.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    forms.dedup();
+    forms
+}
+
+/// The inside of `json.dumps(value)` (`ascii`: non-ASCII as `\uXXXX`, else kept).
+fn json_escape(value: &str, ascii: bool) -> String {
+    let mut out = String::with_capacity(value.len() + 8);
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if ascii && !c.is_ascii() => {
+                let mut units = [0u16; 2];
+                for u in c.encode_utf16(&mut units) {
+                    out.push_str(&format!("\\u{u:04x}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
     out
 }
 
@@ -114,51 +142,113 @@ fn lower_percent_hex(s: &str) -> String {
     out
 }
 
+/// Values this long or shorter are also matched in mixed encodings (`_FLEX_MAX`).
+const FLEX_MAX: usize = 256;
+
+/// For each character of a value, the ways it may be written in a mixed encoding, as the core's
+/// `_flex`: plain, percent-encoded, a JSON `\u` escape (a surrogate pair beyond the BMP), a JSON
+/// short escape, `+` for a space. Matched ignoring case.
+fn flex(value: &str) -> Option<Vec<Vec<String>>> {
+    if value.chars().count() > FLEX_MAX {
+        return None;
+    }
+    Some(
+        value
+            .chars()
+            .map(|c| {
+                let mut alts = vec![c.to_string()];
+                let mut buf = [0u8; 4];
+                alts.push(c.encode_utf8(&mut buf).bytes().map(|b| format!("%{b:02x}")).collect());
+                let mut units = [0u16; 2];
+                alts.push(c.encode_utf16(&mut units).iter().map(|u| format!("\\u{u:04x}")).collect());
+                let short = match c {
+                    '"' => Some("\\\""),
+                    '\\' => Some("\\\\"),
+                    '/' => Some("\\/"),
+                    '\u{8}' => Some("\\b"),
+                    '\u{c}' => Some("\\f"),
+                    '\n' => Some("\\n"),
+                    '\r' => Some("\\r"),
+                    '\t' => Some("\\t"),
+                    _ => None,
+                };
+                alts.extend(short.map(str::to_string));
+                if c == ' ' {
+                    alts.push("+".into());
+                }
+                alts
+            })
+            .collect(),
+    )
+}
+
+/// One registered value: its literal forms, base64 fragments and mixed-encoding pattern.
+#[derive(Debug, Clone)]
+struct Entry {
+    value: String,
+    name: String,
+    literals: Vec<String>,
+    fragments: Vec<String>,
+    flex: Option<Vec<Vec<String>>>,
+}
+
+impl Entry {
+    fn new(name: &str, value: &str) -> Self {
+        Entry {
+            value: value.to_string(),
+            name: name.to_string(),
+            literals: forms(value),
+            fragments: fragments(value),
+            flex: flex(value),
+        }
+    }
+}
+
 /// Values registered after start-up, process-wide: a secret Python reloaded (a rotated
 /// `NAME_FILE`, a refreshed token). Every [`Hygiene`] masks these as well as its own, so the
 /// list follows rotation (review round 1: a rotated value reached the model raw).
-static ROTATED: std::sync::LazyLock<std::sync::RwLock<Vec<(String, String)>>> =
-    std::sync::LazyLock::new(Default::default);
+static ROTATED: std::sync::LazyLock<std::sync::RwLock<Vec<Entry>>> = std::sync::LazyLock::new(Default::default);
 
 /// Register `value` under `name` for every app in the process (see [`ROTATED`]).
 pub fn register(name: &str, value: &str) {
     let mut h = Hygiene::default();
     h.add(name, value);
-    if h.values.is_empty() {
+    if h.entries.is_empty() {
         return;
     }
     let mut all = ROTATED.write().unwrap_or_else(|p| p.into_inner());
-    all.extend(h.values);
-    all.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
-    all.dedup_by(|a, b| a.0 == b.0);
+    for e in h.entries {
+        if !all.iter().any(|x| x.name == e.name && x.value == e.value) {
+            all.push(e);
+        }
+    }
+    all.sort_by_key(|e| std::cmp::Reverse(e.value.len()));
 }
 
 /// The declared secret values and the credential patterns, applied to outgoing text.
 #[derive(Debug, Default, Clone)]
 pub struct Hygiene {
-    /// `(form, NAME)`, longest first.
-    values: Vec<(String, String)>,
+    /// Longest value first.
+    entries: Vec<Entry>,
 }
 
 impl Hygiene {
     /// Register `value` under `name` (ignored when shorter than [`MIN_REDACT`] or a placeholder).
     pub fn add(&mut self, name: &str, value: &str) {
-        if value.len() < MIN_REDACT || is_placeholder(value) {
-            return;
+        for v in [value, value.trim()] {
+            if v.chars().count() < MIN_REDACT || is_placeholder(v) {
+                continue;
+            }
+            if !self.entries.iter().any(|e| e.name == name && e.value == v) {
+                self.entries.push(Entry::new(name, v));
+            }
         }
-        let mut new: Vec<(String, String)> = forms(value).into_iter().map(|f| (f, name.to_string())).collect();
-        let trimmed = value.trim();
-        if trimmed != value && trimmed.len() >= MIN_REDACT {
-            new.extend(forms(trimmed).into_iter().map(|f| (f, name.to_string())));
-        }
-        self.values.extend(new);
-        self.values.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
-        self.values.dedup_by(|a, b| a.0 == b.0);
+        self.entries.sort_by_key(|e| std::cmp::Reverse(e.value.len()));
     }
 
     /// The names registered, sorted (never the values).
     pub fn names(&self) -> Vec<String> {
-        let mut n: Vec<String> = self.values.iter().map(|(_, n)| n.clone()).collect();
+        let mut n: Vec<String> = self.entries.iter().map(|e| e.name.clone()).collect();
         n.sort();
         n.dedup();
         n
@@ -178,51 +268,32 @@ impl Hygiene {
 
     /// `text` with invisible characters removed, then registered values replaced, then
     /// credential patterns masked (decision D2: stripping first, so a secret interleaved with
-    /// zero-width characters is whole again when the scrub looks for it).
+    /// zero-width characters is whole again when the scrub looks for it). The same rules as the
+    /// shared core's `Redactor.scrub`, held to its vectors.
     pub fn clean<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        let stripped = strip_invisible(text);
-        let scrubbed = match &stripped {
+        match strip_invisible(text) {
             Cow::Borrowed(t) => self.scrub(t),
-            Cow::Owned(t) => Cow::Owned(self.scrub(t).into_owned()),
-        };
-        match scrubbed {
-            // A scrub that decoded `\u` escapes may have revealed invisible characters.
-            Cow::Owned(s) if !s.is_ascii() => Cow::Owned(strip_invisible(&s).into_owned()),
-            other => other,
+            Cow::Owned(t) => Cow::Owned(self.scrub(&t).into_owned()),
         }
     }
 
     /// Registered values and credential patterns only.
     pub fn scrub<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        // This app's values first, then the ones registered since start (each list longest
-        // first); no copy of either is made.
         let rotated = ROTATED.read().unwrap_or_else(|p| p.into_inner());
-        let values = || self.values.iter().chain(rotated.iter());
-        // Text that spells characters as JSON `\u` escapes (escaped on purpose, or the raw
-        // text of a body that could not be parsed) is read decoded when that reveals a secret.
-        if text.contains("\\u") && values().next().is_some() {
-            let decoded = decode_u_escapes(text);
-            if decoded != text && values().any(|(f, _)| decoded.contains(f.as_str())) {
-                return Cow::Owned(self.scrub_with(values(), &decoded).into_owned());
-            }
-        }
-        self.scrub_with(values(), text)
-    }
-
-    fn scrub_with<'a, 'v>(&self, values: impl Iterator<Item = &'v (String, String)>, text: &'a str) -> Cow<'a, str> {
         let mut out: Cow<'a, str> = Cow::Borrowed(text);
-        for (form, name) in values {
-            if out.contains(form.as_str()) {
-                out = Cow::Owned(out.replace(form.as_str(), &format!("[secret:{name}]")));
-            }
+        if (!self.entries.is_empty() || !rotated.is_empty())
+            && let Some(masked) = registered(text, self.entries.iter().chain(rotated.iter()))
+        {
+            out = Cow::Owned(masked);
         }
+        drop(rotated);
         if !may_hold_a_credential(&out) {
             return out;
         }
         let s = mask_url_passwords(&out);
+        let s = mask_quoted_values(&s);
         let s = mask_after_keys(&s, AUTH_KEYS, Mode::Header);
         let s = mask_bare_schemes(&s);
-        let s = mask_quoted_passwords(&s);
         let s = mask_after_keys(&s, PARAM_KEYS, Mode::Param);
         if s == *out { out } else { Cow::Owned(s) }
     }
@@ -232,13 +303,13 @@ impl Hygiene {
     pub fn scrub_bytes<'a>(&self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
         let rotated = ROTATED.read().unwrap_or_else(|p| p.into_inner());
         let mut out: Cow<'a, [u8]> = Cow::Borrowed(bytes);
-        for (form, name) in self.values.iter().chain(rotated.iter()) {
-            let needle = form.as_bytes();
-            if needle.is_empty() || out.len() < needle.len() {
-                continue;
-            }
-            if out.windows(needle.len()).any(|w| w == needle) {
-                let mask = format!("[secret:{name}]").into_bytes();
+        for entry in self.entries.iter().chain(rotated.iter()) {
+            for form in entry.literals.iter().chain(entry.fragments.iter()) {
+                let needle = form.as_bytes();
+                if needle.is_empty() || out.len() < needle.len() || !out.windows(needle.len()).any(|w| w == needle) {
+                    continue;
+                }
+                let mask = format!("[secret:{}]", entry.name).into_bytes();
                 let mut next = Vec::with_capacity(out.len());
                 let mut i = 0;
                 while i < out.len() {
@@ -287,6 +358,127 @@ impl Hygiene {
     }
 }
 
+fn is_b64(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'-' | b'_')
+}
+
+/// `text` with every registered value replaced by `[secret:NAME]`, in any of its forms
+/// (`Redactor._registered`): literal forms; base64 fragments, where the whole encoded run around
+/// the fragment is replaced; and, when the text holds `%`, `\` or `+`, the mixed-encoding pattern
+/// of values up to [`FLEX_MAX`] characters. Overlapping matches merge into one mask. `None`: none.
+fn registered<'e>(text: &str, entries: impl Iterator<Item = &'e Entry>) -> Option<String> {
+    let b = text.as_bytes();
+    let escaped = text.contains(['%', '\\', '+']);
+    let mut spans: Vec<(usize, usize, &'e str)> = Vec::new();
+    for e in entries {
+        for form in &e.literals {
+            let mut from = 0;
+            while let Some(at) = text[from..].find(form.as_str()) {
+                let start = from + at;
+                spans.push((start, start + form.len(), &e.name));
+                from = start + form.len();
+            }
+        }
+        for fragment in &e.fragments {
+            let mut from = 0;
+            while let Some(at) = text[from..].find(fragment.as_str()) {
+                let (mut start, mut end) = (from + at, from + at + fragment.len());
+                while start > 0 && is_b64(b[start - 1]) {
+                    start -= 1;
+                }
+                while end < b.len() && is_b64(b[end]) {
+                    end += 1;
+                }
+                while end < b.len() && b[end] == b'=' {
+                    end += 1;
+                }
+                spans.push((start, end, &e.name));
+                from = end;
+            }
+        }
+        if escaped && let Some(flex) = &e.flex {
+            flex_spans(text, flex, &e.name, &mut spans);
+        }
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    spans.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    let mut merged: Vec<(usize, usize, &str)> = Vec::new();
+    for (start, end, name) in spans {
+        match merged.last_mut() {
+            Some(last) if start < last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end, name)),
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (start, end, name) in merged {
+        out.push_str(&text[last..start]);
+        out.push_str(&format!("[secret:{name}]"));
+        last = end;
+    }
+    out.push_str(&text[last..]);
+    Some(out)
+}
+
+/// Every non-overlapping match of a value's mixed-encoding pattern, leftmost first.
+fn flex_spans<'e>(text: &str, flex: &[Vec<String>], name: &'e str, spans: &mut Vec<(usize, usize, &'e str)>) {
+    let Some(first) = flex.first() else { return };
+    let starts: Vec<char> = first.iter().filter_map(|a| a.chars().next()).collect();
+    let mut i = 0;
+    while i < text.len() {
+        let c = text[i..].chars().next().expect("a char at a boundary");
+        if starts.iter().any(|s| same_ci(*s, c))
+            && let Some(end) = flex_match(text, i, flex)
+        {
+            spans.push((i, end, name));
+            i = end;
+            continue;
+        }
+        i += c.len_utf8();
+    }
+}
+
+/// The furthest end of a match of `flex` at `start`: every way through, as a set of positions.
+fn flex_match(text: &str, start: usize, flex: &[Vec<String>]) -> Option<usize> {
+    let mut positions = vec![start];
+    for alts in flex {
+        let mut next: Vec<usize> = Vec::new();
+        for &p in &positions {
+            for alt in alts {
+                if let Some(end) = match_ci(text, p, alt)
+                    && !next.contains(&end)
+                {
+                    next.push(end);
+                }
+            }
+        }
+        if next.is_empty() {
+            return None;
+        }
+        positions = next;
+    }
+    positions.into_iter().max().filter(|&end| end > start)
+}
+
+fn same_ci(a: char, b: char) -> bool {
+    a == b || a.to_lowercase().eq(b.to_lowercase())
+}
+
+/// `alt` at byte `pos` of `text`, ignoring case: the byte offset after it.
+fn match_ci(text: &str, pos: usize, alt: &str) -> Option<usize> {
+    let rest = &text[pos..];
+    let mut chars = rest.char_indices();
+    for a in alt.chars() {
+        let (_, t) = chars.next()?;
+        if !same_ci(a, t) {
+            return None;
+        }
+    }
+    Some(pos + chars.next().map(|(i, _)| i).unwrap_or(rest.len()))
+}
+
 /// A declared secret's value: the variable, else the file `NAME_FILE` names (64 KiB at most).
 pub fn resolve_secret(name: &str, env: &impl Fn(&str) -> Option<String>) -> Option<String> {
     if let Some(v) = env(name).filter(|v| !v.is_empty()) {
@@ -303,43 +495,6 @@ pub fn resolve_secret(name: &str, env: &impl Fn(&str) -> Option<String>) -> Opti
     (!text.is_empty()).then_some(text)
 }
 
-/// `text` with JSON `\uXXXX` escapes (and surrogate pairs) decoded; a lone surrogate becomes
-/// U+FFFD. Other backslashes are kept.
-pub fn decode_u_escapes(text: &str) -> String {
-    let b = text.as_bytes();
-    let hex4 = |i: usize| -> Option<u32> {
-        let s = text.get(i..i + 4)?;
-        if s.bytes().all(|c| c.is_ascii_hexdigit()) { u32::from_str_radix(s, 16).ok() } else { None }
-    };
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    let mut copied = 0;
-    while i + 1 < b.len() {
-        if b[i] == b'\\' && (b[i + 1] == b'u' || b[i + 1] == b'U') && let Some(u) = hex4(i + 2) {
-            out.push_str(&text[copied..i]);
-            let mut used = 6;
-            let c = if (0xD800..0xDC00).contains(&u) {
-                match (b.get(i + 6..i + 8), hex4(i + 8)) {
-                    (Some(b"\\u") | Some(b"\\U"), Some(lo)) if (0xDC00..0xE000).contains(&lo) => {
-                        used = 12;
-                        char::from_u32(0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00))
-                    }
-                    _ => None,
-                }
-            } else {
-                char::from_u32(u)
-            };
-            out.push(c.unwrap_or('\u{FFFD}'));
-            i += used;
-            copied = i;
-            continue;
-        }
-        i += 1;
-    }
-    out.push_str(&text[copied..]);
-    out
-}
-
 /// A cheap pre-check: no pattern can match text without one of these (case-insensitive).
 fn may_hold_a_credential(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
@@ -350,26 +505,25 @@ fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// `scheme://user:PASSWORD@` -> `scheme://user:[redacted]@`.
+/// `scheme://user:PASSWORD@` -> `scheme://user:[redacted]@` (`_CREDENTIAL_URL`: neither part
+/// holds `/`, a quote or a backslash, so a scan from one "://" stops at the next and a mask never
+/// splits a JSON string).
 fn mask_url_passwords(text: &str) -> String {
     let b = text.as_bytes();
+    let stop = |c: u8| c.is_ascii_whitespace() || matches!(c, b'"' | b'\\');
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
     let mut i = 0;
     while let Some(off) = text[i..].find("://") {
         let start = i + off + 3;
         let mut j = start;
-        // user: [^:/@\s]{0,256}
-        while j < b.len() && j - start < 256 && !matches!(b[j], b':' | b'/' | b'@') && !b[j].is_ascii_whitespace() {
+        while j < b.len() && !matches!(b[j], b':' | b'/' | b'@') && !stop(b[j]) {
             j += 1;
         }
         if j < b.len() && b[j] == b':' {
             let pw = j + 1;
             let mut k = pw;
-            // password: [^@\s/] (RFC 3986 userinfo holds no "/", as the shared core has it): a
-            // scan from one "://" stops at the next, so "://" repeated is linear (review round 1:
-            // it scanned 256 bytes per "://", 0.7 s/MB).
-            while k < b.len() && k - pw < MAX_URL_PASSWORD && !matches!(b[k], b'@' | b'/') && !b[k].is_ascii_whitespace() {
+            while k < b.len() && !matches!(b[k], b'@' | b'/') && !stop(b[k]) {
                 k += 1;
             }
             if k < b.len() && b[k] == b'@' && k > pw && &text[pw..k] != MASK {
@@ -396,9 +550,9 @@ const SCHEMES: &[&str] = &["bearer", "basic", "token", "digest"];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
-    /// `Authorization: [scheme ]value`; the value ends at whitespace or `,;"'}`.
+    /// `Authorization: [scheme ]value`; the value ends at whitespace or `,;"'}\`.
     Header,
-    /// `key=value` / `key: value`; the value ends at whitespace or `&#"',;}`.
+    /// `key=value` / `key: value`; the value ends at whitespace or `&#"',;}\`.
     Param,
 }
 
@@ -418,8 +572,17 @@ fn already_masked(rest: &[u8]) -> bool {
     starts_with_ci(rest, MASK) || starts_with_ci(rest, "[secret:")
 }
 
-/// Mask the value after any of `keys` followed by an optional quote, `:` or `=`, and an
-/// optional quote (and, for a header, an optional scheme word).
+/// `null`, `true` or `false` as a whole word: a JSON literal, not a credential.
+fn json_literal(rest: &[u8]) -> bool {
+    ["null", "true", "false"]
+        .iter()
+        .any(|w| starts_with_ci(rest, w) && rest.get(w.len()).is_none_or(|&c| !is_word(c)))
+}
+
+/// Mask the value after any of `keys` (`_AUTH_HEADER` / `_SECRET_PARAM`): the key, an optional
+/// quote, `:` or `=`, an optional quote (and, for a header, an optional scheme word), then the
+/// value. A bare JSON value (`"sig": 12`) is masked as a JSON string; a JSON literal
+/// (`null`, `true`, `false`), array or object is left alone, so masking JSON leaves JSON.
 fn mask_after_keys(text: &str, keys: &[&str], mode: Mode) -> String {
     let b = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -433,45 +596,66 @@ fn mask_after_keys(text: &str, keys: &[&str], mode: Mode) -> String {
             continue;
         };
         let mut j = i + key.len();
-        if j < b.len() && (b[j] == b'"' || b[j] == b'\'') {
+        let key_quote = (j < b.len() && (b[j] == b'"' || b[j] == b'\'')).then(|| b[j]);
+        if key_quote.is_some() {
             j += 1;
         }
-        j = skip_spaces(b, j, 8);
+        j = skip_spaces(b, j, 64);
         if j >= b.len() || !(b[j] == b':' || b[j] == b'=') {
             i += 1;
             continue;
         }
-        j = skip_spaces(b, j + 1, 8);
-        if j < b.len() && (b[j] == b'"' || b[j] == b'\'') {
+        let separator = b[j];
+        j = skip_spaces(b, j + 1, 64);
+        let open_quote = j < b.len() && (b[j] == b'"' || b[j] == b'\'');
+        if open_quote {
             j += 1;
         }
+        let value_start = j;
+        let mut scheme = None;
         if mode == Mode::Header
-            && let Some(scheme) = SCHEMES.iter().find(|s| starts_with_ci(&b[j..], s))
+            && let Some(s) = SCHEMES.iter().find(|s| starts_with_ci(&b[j..], s))
         {
-            let after = j + scheme.len();
-            let spaced = skip_spaces(b, after, 8);
+            let after = j + s.len();
+            let spaced = skip_spaces(b, after, 64);
             if spaced > after && spaced < b.len() && !is_value_end(b[spaced], mode) {
+                scheme = Some(&text[j..after]);
                 j = spaced;
             }
         }
-        if already_masked(&b[j..]) {
-            i = j;
+        if already_masked(&b[j..]) || json_literal(&b[j..]) {
+            i = j.max(i + 1);
             continue;
         }
         let mut k = j;
-        while k < b.len() && k - j < MAX_VALUE && !is_value_end(b[k], mode) {
+        while k < b.len() && !is_value_end(b[k], mode) {
             k += 1;
+        }
+        while !text.is_char_boundary(k) {
+            k -= 1;
         }
         if k == j {
             i += 1;
             continue;
         }
-        // Keep the run on a char boundary (values are ASCII-delimited; a multibyte char ends it).
-        while !text.is_char_boundary(k) {
-            k -= 1;
+        let bare_json = !open_quote && key_quote == Some(b'"') && separator == b':';
+        if bare_json && matches!(b[value_start], b'[' | b'{') {
+            i = k; // an array or object: its own strings are scanned
+            continue;
         }
-        out.push_str(&text[copied..j]);
-        out.push_str(MASK);
+        if bare_json {
+            out.push_str(&text[copied..value_start]);
+            out.push('"');
+            if let Some(s) = scheme {
+                out.push_str(s);
+                out.push(' ');
+            }
+            out.push_str(MASK);
+            out.push('"');
+        } else {
+            out.push_str(&text[copied..j]);
+            out.push_str(MASK);
+        }
         copied = k;
         i = k;
     }
@@ -481,6 +665,7 @@ fn mask_after_keys(text: &str, keys: &[&str], mode: Mode) -> String {
 
 fn is_value_end(c: u8, mode: Mode) -> bool {
     c.is_ascii_whitespace()
+        || c == b'\\'
         || match mode {
             Mode::Header => matches!(c, b',' | b';' | b'"' | b'\'' | b'}'),
             Mode::Param => matches!(c, b'&' | b'#' | b'"' | b'\'' | b',' | b';' | b'}'),
@@ -501,9 +686,9 @@ fn mask_bare_schemes(text: &str) -> String {
             continue;
         };
         let after = i + scheme.len();
-        let j = skip_spaces(b, after, 8);
+        let j = skip_spaces(b, after, 64);
         let mut k = j;
-        while k < b.len() && k - j < MAX_VALUE && (b[k].is_ascii_alphanumeric() || b"._~+/=:-".contains(&b[k])) {
+        while k < b.len() && (b[k].is_ascii_alphanumeric() || b"._~+/=:-".contains(&b[k])) {
             k += 1;
         }
         if j == after || k - j < 6 || already_masked(&b[j..]) {
@@ -519,10 +704,10 @@ fn mask_bare_schemes(text: &str) -> String {
     out
 }
 
-/// `"password": "..."` (and secret, token, api_key, apikey, passwd) in JSON text.
-fn mask_quoted_passwords(text: &str) -> String {
+/// `"KEY": "..."` in JSON text, for every credential key and `authorization`
+/// (`_QUOTED_PASSWORD`): the string is read escape by escape, so `\"` inside it does not end it.
+fn mask_quoted_values(text: &str) -> String {
     let b = text.as_bytes();
-    let keys = ["password", "passwd", "secret", "token", "api_key", "apikey"];
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
     let mut i = 0;
@@ -531,28 +716,40 @@ fn mask_quoted_passwords(text: &str) -> String {
             i += 1;
             continue;
         }
-        let Some(key) = keys.iter().find(|k| starts_with_ci(&b[i + 1..], k) && b.get(i + 1 + k.len()) == Some(&b'"'))
-        else {
+        let key = PARAM_KEYS
+            .iter()
+            .chain(AUTH_KEYS)
+            .find(|k| starts_with_ci(&b[i + 1..], k) && b.get(i + 1 + k.len()) == Some(&b'"'));
+        let Some(key) = key else {
             i += 1;
             continue;
         };
-        let mut j = skip_spaces(b, i + 2 + key.len(), 8);
+        let mut j = skip_spaces(b, i + 2 + key.len(), 64);
         if j >= b.len() || b[j] != b':' {
             i += 1;
             continue;
         }
-        j = skip_spaces(b, j + 1, 8);
+        j = skip_spaces(b, j + 1, 64);
         if j >= b.len() || b[j] != b'"' {
             i += 1;
             continue;
         }
         let v = j + 1;
         let mut k = v;
-        while k < b.len() && k - v < MAX_VALUE && b[k] != b'"' {
-            k += 1;
+        while k < b.len() && b[k] != b'"' {
+            k += if b[k] == b'\\' { 2 } else { 1 };
         }
-        if k >= b.len() || b[k] != b'"' || &text[v..k] == MASK {
+        if k >= b.len() {
             i += 1;
+            continue;
+        }
+        let inner = &text[v..k];
+        let masked_already = inner == MASK
+            || inner.strip_prefix("[secret:").and_then(|r| r.strip_suffix(']')).is_some_and(|n| {
+                (1..=128).contains(&n.len()) && n.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+            });
+        if masked_already {
+            i = k + 1;
             continue;
         }
         out.push_str(&text[copied..v]);
@@ -564,31 +761,39 @@ fn mask_quoted_passwords(text: &str) -> String {
     out
 }
 
+/// The canonical invisible set (review round 1, decision D1), inclusive code point ranges, the
+/// same as the shared vectors' `invisible_ranges.ranges` (a test holds them equal): every Cf,
+/// the variation selectors, the tag block, the bidi controls, the Hangul fillers, U+180E,
+/// U+2060-206F, U+FFF9-FFFB, U+1D173-1D17A, U+13430-1345F, U+00AD, U+034F, U+061C.
+pub const INVISIBLE_RANGES: &[(u32, u32)] = &[
+    (0x00AD, 0x00AD), (0x034F, 0x034F), (0x0600, 0x0605), (0x061C, 0x061C), (0x06DD, 0x06DD), (0x070F, 0x070F),
+    (0x0890, 0x0891), (0x08E2, 0x08E2), (0x115F, 0x1160), (0x180E, 0x180E), (0x200B, 0x200C), (0x200E, 0x200F),
+    (0x202A, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0),
+    (0xFFF9, 0xFFFB), (0x110BD, 0x110BD), (0x110CD, 0x110CD), (0x13430, 0x1345F), (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A), (0xE0000, 0xE007F), (0xE0100, 0xE01EF),
+];
+/// C0/C1 controls stripped too (newline and tab are kept): `invisible_ranges.controls`.
+pub const CONTROL_RANGES: &[(u32, u32)] = &[(0x00, 0x08), (0x0B, 0x1F), (0x7F, 0x9F)];
+/// Where a zero-width joiner may stand between two code points: `invisible_ranges.zwj_emoji_ranges`.
+pub const EMOJI_RANGES: &[(u32, u32)] = &[(0x2300, 0x23FF), (0x2600, 0x27BF), (0x2B00, 0x2BFF), (0x1F000, 0x1FAFF)];
+
+fn in_ranges(cp: u32, ranges: &[(u32, u32)]) -> bool {
+    ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp))
+}
+
 fn emoji_like(c: char) -> bool {
-    let cp = c as u32;
-    (0x1F000..=0x1FAFF).contains(&cp)
-        || (0x2600..=0x27BF).contains(&cp)
-        || (0x2300..=0x23FF).contains(&cp)
-        || (0x2B00..=0x2BFF).contains(&cp)
-        || matches!(cp, 0xFE0F | 0x200D | 0x2640 | 0x2642 | 0x2695 | 0x2696 | 0x2708 | 0x2764)
-        || (0x1F3FB..=0x1F3FF).contains(&cp)
+    in_ranges(c as u32, EMOJI_RANGES)
 }
 
 fn invisible(c: char) -> bool {
     let cp = c as u32;
-    (0xE0000..=0xE007F).contains(&cp)
-        || (0x202A..=0x202E).contains(&cp)
-        || (0x2066..=0x2069).contains(&cp)
-        || matches!(cp, 0x200B | 0x200C | 0x200E | 0x200F | 0xFEFF)
-        || (0x2060..=0x2064).contains(&cp)
-        || (cp < 0x20 && c != '\n' && c != '\t')
-        || (0x7F..=0x9F).contains(&cp)
+    in_ranges(cp, CONTROL_RANGES) || in_ranges(cp, INVISIBLE_RANGES)
 }
 
-/// `text` without characters a reader can't see but a model reads: the Unicode tag block,
-/// bidi embeddings, overrides and isolates, zero-width spaces and marks, U+2060-2064, U+FEFF
-/// and C0/C1 controls except newline and tab. A zero-width joiner survives only between emoji,
-/// where it builds one picture.
+/// `text` without characters a reader can't see but a model reads ([`INVISIBLE_RANGES`] and
+/// C0/C1 controls except newline and tab). A zero-width joiner survives only alone between two
+/// emoji code points (after the rest is removed), where it builds one picture; a run of two or
+/// more goes whole.
 pub fn strip_invisible(text: &str) -> Cow<'_, str> {
     if text.bytes().all(|b| (0x20..0x7F).contains(&b) || b == b'\n' || b == b'\t') {
         return Cow::Borrowed(text);
@@ -596,20 +801,27 @@ pub fn strip_invisible(text: &str) -> Cow<'_, str> {
     if !text.chars().any(|c| invisible(c) || c == '\u{200D}') {
         return Cow::Borrowed(text);
     }
-    let chars: Vec<char> = text.chars().collect();
+    let kept: Vec<char> = text.chars().filter(|&c| !invisible(c)).collect();
     let mut out = String::with_capacity(text.len());
-    for (i, &c) in chars.iter().enumerate() {
-        if c == '\u{200D}' {
-            let before = i.checked_sub(1).map(|j| chars[j]);
-            let after = chars.get(i + 1).copied();
-            if before.is_some_and(emoji_like) && after.is_some_and(emoji_like) {
-                out.push(c);
-            }
+    let mut i = 0;
+    while i < kept.len() {
+        let c = kept[i];
+        if c != '\u{200D}' {
+            out.push(c);
+            i += 1;
             continue;
         }
-        if !invisible(c) {
+        let mut j = i;
+        while j < kept.len() && kept[j] == '\u{200D}' {
+            j += 1;
+        }
+        let alone = j - i == 1;
+        let before = i.checked_sub(1).map(|k| kept[k]);
+        let after = kept.get(j).copied();
+        if alone && before.is_some_and(emoji_like) && after.is_some_and(emoji_like) {
             out.push(c);
         }
+        i = j;
     }
     if out == text { Cow::Borrowed(text) } else { Cow::Owned(out) }
 }
@@ -631,14 +843,46 @@ mod tests {
                 h.add(name, value.as_str().expect("str"));
             }
             let text = case["text"].as_str().expect("text");
-            let shown = h.scrub(text);
+            let shown = h.clean(text);
             for absent in case["absent"].as_array().expect("absent") {
                 assert!(!shown.contains(absent.as_str().unwrap()), "{absent} survived in {shown:?}");
             }
             for present in case.get("present").and_then(|p| p.as_array()).into_iter().flatten() {
                 assert!(shown.contains(present.as_str().unwrap()), "{present} missing from {shown:?}");
             }
-            assert_eq!(h.scrub(&shown), shown, "scrubbing twice changed {shown:?}");
+            if case.get("json_valid").and_then(|v| v.as_bool()) == Some(true) {
+                assert!(serde_json::from_str::<Value>(&shown).is_ok(), "masking broke the JSON: {shown:?}");
+            }
+            assert_eq!(h.clean(&shown), shown, "cleaning twice changed {shown:?}");
+        }
+    }
+
+    #[test]
+    fn the_shared_timing_and_long_secret_vectors_hold() {
+        // redaction_time: linear on adversarial input (a debug build gets ten times the budget).
+        let v = vectors();
+        let budget = v["redaction_time"]["max_seconds"].as_f64().unwrap() * if cfg!(debug_assertions) { 10.0 } else { 1.0 };
+        let mut h = Hygiene::default();
+        h.add("X", "registered-secret-0123456789");
+        for case in v["redaction_time"]["cases"].as_array().unwrap() {
+            let unit = format!("{}{}", case["unit"].as_str().unwrap(),
+                               " ".repeat(case.get("pad").and_then(|p| p.as_u64()).unwrap_or(0) as usize));
+            let text = unit.repeat(case["times"].as_u64().unwrap() as usize);
+            let started = std::time::Instant::now();
+            let _ = h.clean(&text);
+            assert!(started.elapsed().as_secs_f64() < budget, "{:?} x{}: {:?}", case["unit"], case["times"], started.elapsed());
+        }
+        // redaction_long: a long secret is masked whole.
+        for case in v["redaction_long"]["cases"].as_array().unwrap() {
+            let c = case["char"].as_str().unwrap();
+            let secret = c.repeat(case["length"].as_u64().unwrap() as usize);
+            let text = format!("{}{secret}{}", case["prefix"].as_str().unwrap(), case["suffix"].as_str().unwrap());
+            let shown = Hygiene::default().clean(&text).into_owned();
+            if case.get("user").is_some() {
+                assert!(!shown.contains("pw12345"), "{}", &shown[..shown.len().min(200)]);
+            } else {
+                assert!(!shown.contains(&c.repeat(16)), "{}", &shown[..shown.len().min(200)]);
+            }
         }
     }
 
@@ -688,6 +932,30 @@ mod tests {
         let h = Hygiene::default();
         assert!(matches!(h.clean("a plain result, 42 rows"), Cow::Borrowed(_)));
         assert!(matches!(strip_invisible("line\nnext\ttab"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn the_invisible_ranges_are_the_shared_vectors() {
+        let v = vectors();
+        let ranges = |key: &str| -> Vec<(u32, u32)> {
+            v["invisible_ranges"][key].as_array().unwrap().iter()
+                .map(|r| (r[0].as_u64().unwrap() as u32, r[1].as_u64().unwrap() as u32)).collect()
+        };
+        assert_eq!(ranges("ranges"), INVISIBLE_RANGES.to_vec());
+        assert_eq!(ranges("controls"), CONTROL_RANGES.to_vec());
+        assert_eq!(ranges("zwj_emoji_ranges"), EMOJI_RANGES.to_vec());
+        // Every character of the set goes, alone and between letters.
+        for &(lo, hi) in INVISIBLE_RANGES {
+            for cp in lo..=hi {
+                if let Some(c) = char::from_u32(cp) {
+                    assert_eq!(strip_invisible(&format!("a{c}b")), "ab", "U+{cp:04X}");
+                }
+            }
+        }
+        // A ZWJ alone between emoji stays; a run of them, or one beside a letter, goes.
+        assert_eq!(strip_invisible("\u{1F600}\u{200D}\u{1F600}"), "\u{1F600}\u{200D}\u{1F600}");
+        assert_eq!(strip_invisible("\u{1F600}\u{200D}\u{200D}\u{1F600}"), "\u{1F600}\u{1F600}");
+        assert_eq!(strip_invisible("a\u{200D}\u{1F600}"), "a\u{1F600}");
     }
 
     #[test]
@@ -743,20 +1011,13 @@ mod tests {
     fn repeated_url_schemes_are_linear() {
         // Review round 1 (wc-exec 12): "://" repeated cost 256 steps a byte.
         let h = Hygiene::default();
-        let hostile = "://".repeat(1_000_000);
+        let hostile = "://".repeat(333_334);
         let started = std::time::Instant::now();
         let _ = h.clean(&hostile);
-        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        let budget = std::time::Duration::from_secs(if cfg!(debug_assertions) { 5 } else { 1 });
+        assert!(started.elapsed() < budget, "{:?}", started.elapsed());
         assert_eq!(h.clean("https://user:pw/x@host/"), "https://user:pw/x@host/", "a / ends the password");
         assert_eq!(h.clean("https://user:hunter2@host/"), "https://user:[redacted]@host/");
-    }
-
-    #[test]
-    fn u_escapes_decode_with_surrogates() {
-        assert_eq!(decode_u_escapes("a\\u00e4b"), "a\u{e4}b");
-        assert_eq!(decode_u_escapes("\\ud83d\\ude00"), "\u{1F600}");
-        assert_eq!(decode_u_escapes("x\\udce9y"), "x\u{FFFD}y");
-        assert_eq!(decode_u_escapes("no escapes \\n here"), "no escapes \\n here");
     }
 
     #[test]

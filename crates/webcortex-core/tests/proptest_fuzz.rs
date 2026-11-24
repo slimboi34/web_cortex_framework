@@ -1214,14 +1214,18 @@ const QUOTE_ALL: &percent_encoding::AsciiSet =
 /// The characters `strip_invisible` removes, written here from the documented
 /// list (the shared guard core), not from the implementation.
 fn documented_invisible(c: char) -> bool {
+    // The canonical set (decision D1), read from the shared vectors, not from the code under test.
+    static RANGES: std::sync::LazyLock<Vec<(u32, u32)>> = std::sync::LazyLock::new(|| {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/agent_security_vectors.json");
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        ["ranges", "controls"]
+            .iter()
+            .flat_map(|k| v["invisible_ranges"][k].as_array().unwrap().clone())
+            .map(|r| (r[0].as_u64().unwrap() as u32, r[1].as_u64().unwrap() as u32))
+            .collect()
+    });
     let cp = c as u32;
-    (0xE0000..=0xE007F).contains(&cp)
-        || (0x202A..=0x202E).contains(&cp)
-        || (0x2066..=0x2069).contains(&cp)
-        || [0x200B, 0x200C, 0x200E, 0x200F, 0xFEFF].contains(&cp)
-        || (0x2060..=0x2064).contains(&cp)
-        || (cp < 0x20 && c != '\n' && c != '\t')
-        || (0x7F..=0x9F).contains(&cp)
+    RANGES.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp))
 }
 
 fn text_with_invisibles() -> impl Strategy<Value = String> {
@@ -1229,7 +1233,8 @@ fn text_with_invisibles() -> impl Strategy<Value = String> {
         prop_oneof![
             4 => any::<char>(),
             1 => prop::sample::select(vec!['\u{202E}', '\u{2066}', '\u{200B}', '\u{200D}', '\u{FEFF}', '\u{E0041}',
-                                           '\u{0007}', '\u{0085}', '\n', '\t', '\r', '👩', '💻', '\u{FE0F}']),
+                                           '\u{0007}', '\u{0085}', '\n', '\t', '\r', '👩', '💻', '\u{FE0F}',
+                                           '\u{FE00}', '\u{E0100}', '\u{00AD}', '\u{3164}', '\u{1D173}']),
         ],
         0..40,
     )

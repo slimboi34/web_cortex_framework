@@ -10,18 +10,29 @@ sha256 against tests/agent_security_vectors.json. Change it in both projects or 
 Each finding names a neutral rule id; each framework maps the ids to its own codes and
 decides which are problems and which are warnings. The rules:
 
-    shell             subprocess.* with shell=True, os.system, os.popen, getoutput, create_subprocess_shell
-    net_bypass        urllib.request, http.client, socket connections, requests/httpx/aiohttp/urllib3
-    path_taint        a tool parameter (or a name built from one) reaching open(), Path(), "/", os.path.join,
-                      os.open, os.remove..., shutil.*
-    sql_string        .execute/.executemany/.executescript with SQL built from an f-string, %, .format() or +
+    shell             subprocess.* with shell=True, os.system, os.popen, getoutput, create_subprocess_shell,
+                      an explicit shell or interpreter argv (["sh", "-c", cmd], os.execl("/bin/sh", ...)), and a
+                      declared sh/bash/python/node/... program run with -c/-e
+    net_bypass        urllib.request, http.client, socket connections, requests/httpx/aiohttp/urllib3, name
+                      lookups (getaddrinfo, gethostbyname, gethostbyaddr: DNS carries data out) and event-loop
+                      connection methods (loop.create_connection, loop.getaddrinfo)
+    path_taint        a tool parameter (or a name built from one, comprehensions included) reaching open(),
+                      Path(), "/", .joinpath(), os.path.join, os.open, os.remove..., linecache, shutil.*
+    sql_string        .execute/.executemany/.executescript with SQL built from an f-string, %, .format(), +,
+                      str.join or SQLAlchemy text() over any of those
     unsafe_eval       eval, exec, compile, pickle/marshal loads, yaml.load without a safe loader,
-                      __import__ / import_module with a non-literal
+                      __import__ / import_module with a non-literal, runpy, code.Interactive*, timeit with
+                      a non-literal stmt
+    Calls are resolved through imports, assignments (sp = subprocess), getattr(mod, "name"),
+    __import__("mod") and import_module("mod"). A parameter is safe only when its whole annotation
+    is a number, bool, date, UUID or Literal (Literal["a"] | str is not).
     secret_env        a secret read with os.environ/os.getenv (a name ending KEY, TOKEN, SECRET, PASSWORD,
                       CREDENTIAL(S)), or a literal that looks like a credential
     stdout            print() without file=, sys.stdout.write, os.write(1, ...)
     description       instruction-like or invisible text in a docstring, description=, title=, confirm=,
-                      instructions= or schema text
+                      instructions= or schema text; invisible text a tool, resource or prompt returns, and in
+                      title/description/name entries (resource lists). "Invisible" is INVISIBLE_RANGES,
+                      C0/C1 controls, and a zero-width joiner anywhere but singly between two emoji
     read_only_writes  a read_only tool that calls upstream.post/put/patch/delete, a root's write method,
                       or program.run
     open_world        a tool that uses the network without open_world=True, or the reverse
@@ -29,6 +40,10 @@ decides which are problems and which are warnings. The rules:
     pin               the framework dependency in pyproject.toml has no upper or exact bound (from config)
     passthrough       the caller's Authorization header read inside a tool (token passthrough)
     undeclared        a tools-only server with no capability declared and strict mode off (from config)
+    program_args      a tool parameter passed to a declared program's run() with no "--" before it, so the
+                      model can pass an option (sort -o<file>)
+    unparsed          a file the lint could not walk (nested too deeply for the parser); Python can't import
+                      it either, but nothing in it was checked
 
 A finding on a line that carries (or follows a line that is only) ``# guard: allow <id-or-code>
 <reason>`` is reported with ``allowed: True`` and the reason: the allowance is visible, not
@@ -54,11 +69,11 @@ import json
 import os
 import re
 
-__all__ = ["lint", "RULES", "LINT_VERSION", "check_text", "pin_problem"]
+__all__ = ["lint", "RULES", "LINT_VERSION", "check_text", "has_invisible", "pin_problem", "INVISIBLE_RANGES"]
 
 LINT_VERSION = 1
 RULES = ("shell", "net_bypass", "path_taint", "sql_string", "unsafe_eval", "secret_env", "stdout", "description",
-         "read_only_writes", "open_world", "lock", "pin", "passthrough", "undeclared")
+         "read_only_writes", "open_world", "lock", "pin", "passthrough", "undeclared", "program_args", "unparsed")
 
 _DEFAULT_DECORATORS = {"tool": ["tool"], "resource": ["resource"], "prompt": ["prompt"]}
 _DEFAULT_DECLARATIONS = {"upstream": ["upstream"], "files": ["files"], "program": ["program"], "secret": ["secret"]}
@@ -76,15 +91,34 @@ _INSTRUCTION = [
     (re.compile(r"(?i)\byou\s{1,16}must\b"), "gives the model an order (\"you must\")"),
     (re.compile(r"[A-Za-z0-9+/=_-]{200,}"), "contains a blob of over 200 base64-like characters"),
 ]
-_INVISIBLE = re.compile("[\U000E0000-\U000E007F‪-‮⁦-⁩​-‏⁠-⁤﻿"
-                        "\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+#: The canonical invisible set (shared with the core's strip_invisible and the vectors file):
+#: every Cf character, the variation selectors, the tag block, bidi controls, Hangul fillers and
+#: other blanks. U+200D (zero-width joiner) is judged on its own: see _invisible().
+INVISIBLE_RANGES = ((0x00AD, 0x00AD), (0x034F, 0x034F), (0x0600, 0x0605), (0x061C, 0x061C), (0x06DD, 0x06DD),
+                    (0x070F, 0x070F), (0x0890, 0x0891), (0x08E2, 0x08E2), (0x115F, 0x1160), (0x180E, 0x180E),
+                    (0x200B, 0x200C), (0x200E, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164),
+                    (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF9, 0xFFFB), (0x110BD, 0x110BD),
+                    (0x110CD, 0x110CD), (0x13430, 0x1345F), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A),
+                    (0xE0000, 0xE007F), (0xE0100, 0xE01EF))
+_EMOJI_RANGES = ((0x2300, 0x23FF), (0x2600, 0x27BF), (0x2B00, 0x2BFF), (0x1F000, 0x1FAFF))
+_INVISIBLE = re.compile("[" + "".join(f"\\U{lo:08X}-\\U{hi:08X}" for lo, hi in INVISIBLE_RANGES)
+                        + "\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f-\\x9f]")
 
 _NET_FUNCTIONS = {"urllib.request.urlopen", "urllib.request.Request", "urllib.request.build_opener",
                   "urllib.request.urlretrieve", "urllib.request.OpenerDirector", "urllib.urlopen",
                   "http.client.HTTPConnection", "http.client.HTTPSConnection", "socket.create_connection",
                   "socket.socket", "socket.socketpair", "asyncio.open_connection", "ftplib.FTP", "smtplib.SMTP",
-                  "smtplib.SMTP_SSL", "telnetlib.Telnet", "xmlrpc.client.ServerProxy"}
-_NET_MODULES = ("requests", "httpx", "aiohttp", "urllib3", "pycurl", "httplib2", "treq", "grequests")
+                  "smtplib.SMTP_SSL", "telnetlib.Telnet", "xmlrpc.client.ServerProxy",
+                  # name lookups carry data out too (DNS exfiltration), and a listener is a network surface
+                  "socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyname_ex", "socket.gethostbyaddr",
+                  "socket.getnameinfo", "socket.getfqdn", "socket.create_server", "socket.fromfd",
+                  "asyncio.open_unix_connection", "asyncio.start_server", "asyncio.start_unix_server"}
+_NET_MODULES = ("requests", "httpx", "aiohttp", "urllib3", "pycurl", "httplib2", "treq", "grequests", "dns",
+                "websockets", "websocket", "paramiko")
+#: Event-loop (and socket-object) methods that open connections or resolve names: matched by
+#: method name, whatever the receiver (loop = asyncio.get_running_loop(); loop.create_connection(...)).
+_NET_METHODS = {"create_connection", "create_datagram_endpoint", "create_unix_connection", "sock_connect",
+                "getaddrinfo", "getnameinfo", "create_server", "create_unix_server", "connect_ex"}
 _SHELL_ALWAYS = {"os.system", "os.popen", "subprocess.getoutput", "subprocess.getstatusoutput",
                  "asyncio.create_subprocess_shell", "commands.getoutput", "commands.getstatusoutput"}
 _SHELL_KW = {"subprocess.run", "subprocess.Popen", "subprocess.call", "subprocess.check_call",
@@ -94,15 +128,40 @@ _PATH_SINKS = {"open", "io.open", "pathlib.Path", "pathlib.PurePath", "pathlib.P
                "os.scandir", "os.stat", "os.lstat", "os.mkdir", "os.makedirs", "os.rmdir", "os.removedirs",
                "os.chmod", "os.chown", "os.walk", "os.truncate", "os.link", "os.symlink", "os.readlink",
                "glob.glob", "glob.iglob", "codecs.open", "fileinput.input", "tarfile.open", "zipfile.ZipFile",
-               "sqlite3.connect", "shelve.open", "os.path.abspath", "os.path.realpath", "os.path.expanduser"}
+               "sqlite3.connect", "shelve.open", "os.path.abspath", "os.path.realpath", "os.path.expanduser",
+               "linecache.getline", "linecache.getlines", "linecache.updatecache", "linecache.lazycache",
+               "linecache.checkcache", "runpy.run_path"}
+#: Path methods that take a name and return a path under the receiver: Path("/srv").joinpath(name).
+_PATH_METHODS = {"joinpath", "with_name", "with_stem"}
 _UNSAFE_CALLS = {"eval", "exec", "compile", "pickle.load", "pickle.loads", "pickle.Unpickler", "cPickle.load",
                  "cPickle.loads", "_pickle.loads", "marshal.load", "marshal.loads", "dill.load", "dill.loads",
-                 "shelve.open", "yaml.unsafe_load", "yaml.unsafe_load_all", "jsonpickle.decode"}
+                 "shelve.open", "yaml.unsafe_load", "yaml.unsafe_load_all", "jsonpickle.decode",
+                 "builtins.eval", "builtins.exec", "builtins.compile", "runpy.run_path", "runpy.run_module",
+                 "code.InteractiveInterpreter", "code.InteractiveConsole", "code.interact", "code.compile_command",
+                 "codeop.compile_command", "codeop.Compile", "codeop.CommandCompiler", "pydoc.locate",
+                 "_pickle.Unpickler"}
+#: timeit runs its stmt/setup strings as code: flagged when they aren't literals or lambdas.
+_TIMEIT = {"timeit.timeit", "timeit.repeat", "timeit.Timer"}
+#: Calls that start a program from an argument list: an explicit shell or interpreter with its
+#: "run this text" flag (["sh", "-c", cmd]) is a shell all the same.
+_EXEC_CALLS = {"subprocess.run", "subprocess.Popen", "subprocess.call", "subprocess.check_call",
+               "subprocess.check_output", "os.execl", "os.execle", "os.execlp", "os.execlpe", "os.execv", "os.execve",
+               "os.execvp", "os.execvpe", "os.spawnl", "os.spawnle", "os.spawnlp", "os.spawnlpe", "os.spawnv",
+               "os.spawnve", "os.spawnvp", "os.spawnvpe", "os.posix_spawn", "os.posix_spawnp",
+               "asyncio.create_subprocess_exec", "pty.spawn"}
+_SHELL_PROGRAMS = re.compile(r"(?i)^(?:sh|bash|zsh|dash|ksh|mksh|ash|fish|csh|tcsh|busybox|cmd(?:\.exe)?"
+                             r"|powershell(?:\.exe)?|pwsh(?:\.exe)?|python[0-9.]{0,8}(?:\.exe)?|pypy[0-9.]{0,8}"
+                             r"|node(?:js)?(?:\.exe)?|deno|bun|perl[0-9.]{0,8}|ruby[0-9.]{0,8}|php[0-9.]{0,8}"
+                             r"|lua[0-9.]{0,8}|tclsh[0-9.]{0,8}|osascript)$")
+_SHELL_FLAGS = re.compile(r"^(?:-[A-Za-z]{0,8}[ceE]|/[cC]|-(?:encodedcommand|command|e|eval|print|p|r)"
+                          r"|--(?:eval|print|command))$", re.I)
 _SAFE_YAML = {"SafeLoader", "CSafeLoader", "BaseLoader", "CBaseLoader"}
 _SQL_METHODS = {"execute", "executemany", "executescript"}
 _WRITE_UPSTREAM = {"post", "put", "patch", "delete"}
 _WRITE_ROOT = {"write_text", "write_bytes"}
 _SAFE_PARAM_TYPES = {"int", "float", "bool", "complex", "Literal", "Decimal", "datetime", "date", "UUID"}
+#: Builtins worth following through an assignment (ev = eval; ev(text)).
+_ALIASABLE_BUILTINS = {"eval", "exec", "compile", "open", "print", "__import__", "getattr", "builtins"}
 _FRAMEWORK_PARAMS = {"ctx", "request", "self", "cls"}
 
 
@@ -124,7 +183,13 @@ def lint(paths, config: dict | None = None) -> list[dict]:
             tree = ast.parse(source, filename=path)
         except (OSError, SyntaxError, ValueError, UnicodeDecodeError):
             continue
-        _Module(path, source, tree, config, wanted, findings).run()
+        except (RecursionError, MemoryError):
+            _unparsed(path, wanted, findings)
+            continue
+        try:
+            _Module(path, source, tree, config, wanted, findings).run()
+        except (RecursionError, MemoryError):  # a backstop: the walk itself is iterative
+            _unparsed(path, wanted, findings)
     for item in config.get("texts") or []:
         if "description" in wanted and isinstance(item, dict) and isinstance(item.get("text"), str):
             for message in check_text(item["text"]):
@@ -148,12 +213,39 @@ def lint(paths, config: dict | None = None) -> list[dict]:
     return out
 
 
+def _unparsed(path: str, wanted: set, findings: list) -> None:
+    if "unparsed" in wanted:
+        findings.append({"rule": "unparsed", "file": path, "line": 1,
+                         "message": "the file is nested too deeply for the lint to read, so nothing in it was checked "
+                                    "(Python can't import it either); split the deep expression"})
+
+
+def _emoji(char: str) -> bool:
+    cp = ord(char)
+    return any(lo <= cp <= hi for lo, hi in _EMOJI_RANGES)
+
+
+def has_invisible(text: str) -> bool:
+    """Whether ``text`` holds a character from the canonical invisible set (INVISIBLE_RANGES and
+    C0/C1 controls other than tab, newline and carriage return), or a zero-width joiner that isn't
+    a single joiner between two emoji."""
+    if _INVISIBLE.search(text):
+        return True
+    at = text.find("\u200d")
+    while at != -1:
+        if not (0 < at < len(text) - 1 and _emoji(text[at - 1]) and _emoji(text[at + 1])):
+            return True
+        at = text.find("\u200d", at + 1)
+    return False
+
+
 def check_text(text: str) -> list[str]:
     """Why ``text`` (a description, title, instructions or schema text) reads like an instruction
     to the model or hides characters a reader can't see; empty when it is fine."""
     out = []
-    if _INVISIBLE.search(text):
-        out.append("contains invisible characters (tag block, bidi controls, zero-width, control characters)")
+    if has_invisible(text):
+        out.append("contains invisible characters (tag block, bidi controls, zero-width, variation selectors, "
+                   "fillers, control characters)")
     for pattern, why in _INSTRUCTION:
         if pattern.search(text):
             out.append(why)
@@ -195,14 +287,45 @@ def _dependencies(text: str):
             return None
         deps = (data.get("project") or {}).get("dependencies")
         return [str(d) for d in deps] if isinstance(deps, list) else None
-    match = re.search(r"(?ms)^\[project\][ \t]{0,64}$(.*?)(?=^\[|\Z)", text)
-    if not match:
+    # no tomllib (Python 3.10): a line scan, linear in the file (a regex here was quadratic on
+    # hostile input). The [project] table runs to the next line starting with "["; the list ends
+    # at the first "]" followed only by blanks or a comment, not at an extra's "]" (jongo[fast]>=0.9).
+    lines = text.splitlines()
+    start = next((i for i, line in enumerate(lines) if line.rstrip(" \t") == "[project]"), None)
+    if start is None:
         return None
-    # the list ends at the "]" that closes its line, not at an extra's "]" (jongo[fast]>=0.9)
-    block = re.search(r"(?ms)^dependencies[ \t]{0,64}=[ \t]{0,64}\[(.*?)\][ \t]{0,64}(?:#[^\n]*)?$", match.group(1))
-    if not block:
-        return None
-    return re.findall(r"[\"']([^\"']+)[\"']", block.group(1))
+    collected = None
+    for line in lines[start + 1:]:
+        if line.startswith("["):
+            break
+        if collected is None:
+            head = _DEPENDENCIES_LINE.match(line)
+            if not head:
+                continue
+            collected, line = [], line[head.end():]
+        end = _closing_bracket(line)
+        if end is not None:
+            collected.append(line[:end])
+            return re.findall(r"[\"']([^\"']+)[\"']", "\n".join(collected))
+        collected.append(line)
+    return None
+
+
+_DEPENDENCIES_LINE = re.compile(r"dependencies[ \t]{0,64}=[ \t]{0,64}\[")
+
+
+def _closing_bracket(line: str):
+    """The index of the first "]" in ``line`` followed only by blanks (up to 64) and an optional
+    comment, or None. Linear: each blank run is skipped at most once."""
+    at = line.find("]")
+    while at != -1:
+        after = at + 1
+        while after < len(line) and after - at <= 65 and line[after] in " \t":
+            after += 1
+        if after - at <= 65 and (after == len(line) or line[after] == "#"):
+            return at
+        at = line.find("]", at + 1)
+    return None
 
 
 def _config_rules(config: dict, wanted: set, findings: list) -> None:
@@ -282,12 +405,101 @@ def _allowance(finding: dict, codes: dict, cache: dict):
 
 
 def _dotted(node) -> str | None:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        base = _dotted(node.value)
-        return f"{base}.{node.attr}" if base else None
-    return None
+    parts = []
+    while isinstance(node, ast.Attribute):  # a loop, not recursion: a 30,000-long a.b.c... chain is fine
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    parts.append(node.id)
+    return ".".join(reversed(parts))
+
+
+def _flatten_add(node) -> list:
+    """The operands of a chain of ``+`` (a loop, not recursion)."""
+    leaves, stack = [], [node]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, ast.BinOp) and isinstance(item.op, ast.Add):
+            stack.append(item.right)
+            stack.append(item.left)
+        else:
+            leaves.append(item)
+    return leaves
+
+
+_SEQUENCES = {"list", "List", "tuple", "Tuple", "set", "Set", "frozenset", "FrozenSet", "Sequence", "Iterable",
+              "Collection"}
+
+
+def _safe_annotation(node) -> bool:
+    """Whether a parameter annotated ``node`` can't carry a name or a command: every part of it is a
+    number, bool, date, UUID or a Literal (``Literal["a"] | str`` is not safe: str is)."""
+    stack, budget = [node], 200
+    while stack:
+        budget -= 1
+        item = stack.pop()
+        if item is None or budget < 0:
+            return False
+        if isinstance(item, ast.Constant):
+            if item.value is None or item.value is Ellipsis:
+                continue
+            if isinstance(item.value, str) and len(item.value) < 500:  # a string annotation: "int | None"
+                try:
+                    stack.append(ast.parse(item.value, mode="eval").body)
+                except (SyntaxError, ValueError, RecursionError, MemoryError):
+                    return False
+                continue
+            return False
+        if isinstance(item, ast.BinOp) and isinstance(item.op, ast.BitOr):
+            stack.extend((item.left, item.right))
+            continue
+        if isinstance(item, (ast.Name, ast.Attribute)):
+            if (_dotted(item) or "").rsplit(".", 1)[-1] in _SAFE_PARAM_TYPES - {"Literal"}:
+                continue
+            return False
+        if isinstance(item, ast.Subscript):
+            head = (_dotted(item.value) or "").rsplit(".", 1)[-1]
+            inner = item.slice
+            parts = list(inner.elts) if isinstance(inner, ast.Tuple) else [inner]
+            if head == "Literal":
+                continue
+            if head in ("Optional", "Union") or head in _SEQUENCES:
+                stack.extend(parts)
+                continue
+            if head == "Annotated" and parts:
+                stack.append(parts[0])
+                continue
+            return False
+        return False
+    return True
+
+
+def _shell_argv(args) -> bool:
+    """Whether an argument list names a shell or interpreter and, after it, its run-this-text flag
+    (["sh", "-c", cmd], "/bin/bash", "-lc", ..., ["python3", "-c", code])."""
+    tokens = []
+    for arg in args:
+        if isinstance(arg, (ast.List, ast.Tuple)):
+            tokens.extend(_string(item) for item in arg.elts)
+        else:
+            tokens.append(_string(arg))
+    for index, token in enumerate(tokens):
+        if token and _SHELL_PROGRAMS.match(os.path.basename(token.replace("\\", "/"))):
+            if any(later and _SHELL_FLAGS.match(later) for later in tokens[index + 1:]):
+                return True
+    return False
+
+
+def _option_with_value(node) -> bool:
+    """f"--name={x}" or "-o" + x: the caller picked the option, the value can't become another one."""
+    if isinstance(node, ast.JoinedStr) and node.values:
+        first = _string(node.values[0])
+        return bool(first) and first.startswith("-")
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        first = _string(_flatten_add(node)[0])
+        return bool(first) and first.startswith("-")
+    return False
 
 
 def _names_in(node) -> set:
@@ -306,8 +518,11 @@ class _Module:
         self.declarations = {k: set(v) for k, v in (config.get("declarations") or _DEFAULT_DECLARATIONS).items()}
         self.aliases: dict = {}
         self.helpers: dict = {"upstream": set(), "files": set(), "program": set(), "secret": set()}
+        self.programs: dict = {}   # helper name -> the declared program name ("sh", "/usr/bin/sort")
         self.functions: dict = {}
         self.surfaces: list = []   # (kind, FunctionDef, options)
+        self.parents: dict = {}
+        self._bindings: dict = {}
 
     def add(self, rule, node, message):
         if rule in self.wanted:
@@ -315,16 +530,38 @@ class _Module:
                                   "message": message})
 
     def resolve(self, node) -> str | None:
-        """The dotted name a call target means, through the module's imports."""
-        dotted = _dotted(node)
-        if not dotted:
+        """The dotted name a call target means, through the module's imports and aliases
+        (``sp = subprocess``), ``getattr(os, "system")``, ``__import__("os")`` and
+        ``importlib.import_module("os")``."""
+        parts = []
+        while True:  # a loop, not recursion
+            if isinstance(node, ast.Attribute):
+                parts.append(node.attr)
+                node = node.value
+                continue
+            if isinstance(node, ast.Call) and node.args:
+                callee = _dotted(node.func) or ""
+                head, _, rest = callee.partition(".")
+                callee = self.aliases.get(head, head) + ("." + rest if rest else "")
+                literal = _string(node.args[0])
+                if callee in ("getattr", "builtins.getattr") and len(node.args) >= 2 and _string(node.args[1]):
+                    parts.append(_string(node.args[1]))
+                    node = node.args[0]
+                    continue
+                if callee in ("__import__", "builtins.__import__") and literal:
+                    return ".".join([literal.split(".")[0], *reversed(parts)])
+                if callee == "importlib.import_module" and literal and not literal.startswith("."):
+                    return ".".join([literal, *reversed(parts)])
+            break
+        if not isinstance(node, ast.Name):
             return None
-        head, _, rest = dotted.partition(".")
-        if head in self.aliases:
-            return self.aliases[head] + ("." + rest if rest else "")
-        return dotted
+        base = self.aliases.get(node.id, node.id)
+        return ".".join([base, *reversed(parts)])
 
     def run(self):
+        for parent in ast.walk(self.tree):
+            for child in ast.iter_child_nodes(parent):
+                self.parents[child] = parent
         self._collect()
         net_functions = self._network_functions()
         for node in ast.walk(self.tree):
@@ -369,6 +606,27 @@ class _Module:
                         for target in targets:
                             if isinstance(target, ast.Name):
                                 self.helpers.setdefault(kind, set()).add(target.id)
+                                if kind == "program":
+                                    named = value.args[0] if value.args else next(
+                                        (k.value for k in value.keywords if k.arg in ("name", "path")), None)
+                                    self.programs[target.id] = _string(named)
+        # aliases by assignment: sp = subprocess, run = sp.run, loads = getattr(pickle, "loads")
+        imported = {value.split(".")[0] for value in self.aliases.values()} | _ALIASABLE_BUILTINS
+        for _ in range(3):
+            for node in ast.walk(self.tree):
+                if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                    target, value = node.targets[0], node.value
+                elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                    target, value = node.target, node.value
+                else:
+                    continue
+                if not isinstance(target, ast.Name) or not isinstance(value, (ast.Name, ast.Attribute, ast.Call)):
+                    continue
+                if target.id in self.aliases and self.aliases[target.id].split(".")[0] != target.id:
+                    continue
+                resolved = self.resolve(value)
+                if resolved and resolved != target.id and resolved.split(".")[0] in imported:
+                    self.aliases[target.id] = resolved
         for node in ast.walk(self.tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 self.functions.setdefault(node.name, node)
@@ -395,7 +653,7 @@ class _Module:
             for node in ast.walk(fn):
                 if isinstance(node, ast.Call):
                     resolved = self.resolve(node.func) or ""
-                    if self._is_net(resolved):
+                    if self._net_call(node, resolved):
                         uses = True
                     if isinstance(node.func, ast.Name):
                         called.add(node.func.id)
@@ -421,7 +679,14 @@ class _Module:
 
     def _call(self, node: ast.Call):
         resolved = self.resolve(node.func) or ""
-        keywords = {k.arg: k.value for k in node.keywords if k.arg}
+        keywords = {}
+        for keyword in node.keywords:
+            if keyword.arg:
+                keywords[keyword.arg] = keyword.value
+            elif isinstance(keyword.value, ast.Dict):  # **{"shell": True}
+                for key, value in zip(keyword.value.keys, keyword.value.values):
+                    if key is not None and _string(key) is not None:
+                        keywords[_string(key)] = value
         # shell
         if resolved in _SHELL_ALWAYS:
             self.add("shell", node, f"{resolved}() runs a shell: pass a list of arguments to the framework's "
@@ -430,11 +695,24 @@ class _Module:
                 isinstance(keywords["shell"], ast.Constant) and keywords["shell"].value is False):
             self.add("shell", node, f"{resolved}(..., shell=True) runs a shell: a tool argument becomes a command; "
                                     "declare the program and pass a list of arguments")
+        elif resolved in _EXEC_CALLS and _shell_argv([*node.args, *(v for k, v in keywords.items() if k == "args")]):
+            self.add("shell", node, f"{resolved}() starts a shell or interpreter with text to run (sh -c, python -c): "
+                                    "the text is a program; declare the program you need and pass it arguments")
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "run" and isinstance(node.func.value, ast.Name) \
+                and node.func.value.id in self.helpers.get("program", ()):
+            declared = self.programs.get(node.func.value.id) or ""
+            if _SHELL_PROGRAMS.match(os.path.basename(declared.replace("\\", "/"))) and _shell_argv(
+                    [ast.Constant(value=declared), *node.args]):
+                self.add("shell", node, f"the declared program {declared!r} is run with code to run ({declared} -c "
+                                        "...): whoever writes that text runs anything; declare the program the text "
+                                        "would have started instead")
         # network
-        if self._is_net(resolved):
-            self.add("net_bypass", node, f"{resolved}() reaches the network around the guard (no origin check, "
-                                         "redirects followed, no caps); declare the API with the framework's upstream "
-                                         "helper and call it through that")
+        net = self._net_call(node, resolved)
+        if net:
+            self.add("net_bypass", node, f"{net}() reaches the network around the guard (no origin check, "
+                                         "redirects followed, no caps; a name lookup alone can carry data out); "
+                                         "declare the API with the framework's upstream helper and call it "
+                                         "through that")
         # SQL
         if isinstance(node.func, ast.Attribute) and node.func.attr in _SQL_METHODS and node.args:
             if self._built_string(node.args[0], self._enclosing_assignments(node)):
@@ -442,8 +720,13 @@ class _Module:
                                              "change the query; use placeholders (?) and pass the values separately")
         # unsafe evaluation
         name = resolved
-        if name in _UNSAFE_CALLS and not (name in ("eval", "exec", "compile") and self._shadowed(name)):
+        if name in _UNSAFE_CALLS and not (name in ("eval", "exec", "compile") and self._shadowed(name, node)):
             self.add("unsafe_eval", node, f"{name}() runs or loads code from data")
+        if name in _TIMEIT:
+            code = [*node.args[:2], *(keywords[k] for k in ("stmt", "setup") if k in keywords)]
+            if any(not (isinstance(a, ast.Lambda) or _string(a) is not None or (
+                    isinstance(a, ast.Name) and a.id in self.functions)) for a in code):
+                self.add("unsafe_eval", node, f"{name}() runs its stmt/setup text as Python code")
         if name in ("yaml.load", "yaml.load_all"):
             loader = keywords.get("Loader") or (node.args[1] if len(node.args) > 1 else None)
             loader_name = (_dotted(loader) or "").rsplit(".", 1)[-1] if loader is not None else ""
@@ -459,7 +742,7 @@ class _Module:
                 self.add("secret_env", node, f"the secret {key} is read straight from the environment: declare it "
                                              "with the framework's secret loader, so it is redacted and listed")
         # stdout
-        if name == "print" and not self._shadowed("print"):
+        if name == "print" and not self._shadowed("print", node):
             target = keywords.get("file")
             if target is None or (self.resolve(target) or "") in ("sys.stdout", "sys.__stdout__"):
                 self.add("stdout", node, "print() writes to stdout, which carries the MCP protocol over stdio; "
@@ -478,8 +761,57 @@ class _Module:
                 self.add("secret_env", node, f"the secret {key} is read straight from the environment: declare it "
                                              "with the framework's secret loader, so it is redacted and listed")
 
-    def _shadowed(self, name: str) -> bool:
-        return name in self.functions or name in self.aliases
+    def _shadowed(self, name: str, node=None) -> bool:
+        """Whether ``name`` is bound (def, class, assignment, import, parameter) in a scope a call at
+        ``node`` sees: an enclosing function or the module. A method named eval doesn't shadow the
+        builtin: it is reached as obj.eval(), never as eval()."""
+        scope = self.parents.get(node) if node is not None else None
+        while scope is not None:
+            if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) and \
+                    name in self._scope_bindings(scope):
+                return True
+            scope = self.parents.get(scope)
+        return name in self._scope_bindings(self.tree)
+
+    def _scope_bindings(self, scope) -> set:
+        if scope in self._bindings:
+            return self._bindings[scope]
+        names: set = set()
+        if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            arguments = scope.args
+            for arg in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs, arguments.vararg,
+                        arguments.kwarg]:
+                if arg is not None:
+                    names.add(arg.arg)
+            stack = list(scope.body) if isinstance(scope.body, list) else [scope.body]
+        else:
+            stack = list(getattr(scope, "body", []))
+        while stack:
+            item = stack.pop()
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(item.name)
+                continue  # its body is a scope of its own
+            if isinstance(item, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                continue
+            if isinstance(item, (ast.Import, ast.ImportFrom)):
+                for alias in item.names:
+                    names.add((alias.asname or alias.name).split(".")[0])
+            elif isinstance(item, ast.Name) and isinstance(item.ctx, (ast.Store, ast.Del)):
+                names.add(item.id)
+            elif isinstance(item, ast.ExceptHandler) and item.name:
+                names.add(item.name)
+            stack.extend(ast.iter_child_nodes(item))
+        self._bindings[scope] = names
+        return names
+
+    def _net_call(self, node: ast.Call, resolved: str) -> str | None:
+        """The name of the network call ``node`` makes, or None."""
+        if self._is_net(resolved):
+            return resolved
+        if isinstance(node.func, ast.Attribute) and node.func.attr in _NET_METHODS and not (
+                isinstance(node.func.value, ast.Name) and node.func.value.id in self.helpers.get("upstream", ())):
+            return _dotted(node.func) or f"....{node.func.attr}"
+        return None
 
     def _enclosing_assignments(self, node) -> dict:
         """Names assigned in the function holding ``node`` (or the module): name -> value expressions."""
@@ -507,17 +839,17 @@ class _Module:
             return _string(node.left) is not None or isinstance(node.left, ast.JoinedStr)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
             return True
+        if isinstance(node, ast.Call) and node.args:
+            callee = self.resolve(node.func) or ""
+            if callee.split(".")[0] in ("sqlalchemy", "sqlmodel") and callee.endswith(".text"):  # text(f"...")
+                return self._built_string(node.args[0], assigned, depth + 1)
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "join" and _string(node.func.value) \
+                    is not None:  # " ".join(["SELECT ... =", name])
+                items = node.args[0]
+                return not isinstance(items, (ast.List, ast.Tuple)) or any(
+                    _string(item) is None for item in items.elts)
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            leaves = []
-
-            def flatten(n):
-                if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Add):
-                    flatten(n.left)
-                    flatten(n.right)
-                else:
-                    leaves.append(n)
-
-            flatten(node)
+            leaves = _flatten_add(node)
             return any(_string(leaf) is not None for leaf in leaves) and any(
                 _string(leaf) is None for leaf in leaves)
         if isinstance(node, ast.Name) and node.id in assigned:
@@ -538,6 +870,15 @@ class _Module:
                 if text:
                     for why in check_text(text):
                         self.add("description", options[key], f"{key}= of {kind} {fn.name} {why}")
+            # what a tool, resource or prompt returns reaches the model too: prompt texts and resource
+            # entries may give orders by design, but hidden characters are never meant for a reader
+            for node in ast.walk(fn):
+                if isinstance(node, (ast.Return, ast.Yield)) and node.value is not None:
+                    for item in ast.walk(node.value):
+                        if isinstance(item, ast.Constant) and isinstance(item.value, str) and \
+                                has_invisible(item.value):
+                            self.add("description", item, f"a text {kind} {fn.name} returns contains invisible "
+                                                          "characters")
         for node in ast.walk(self.tree):
             if isinstance(node, ast.Call):
                 for keyword in node.keywords:
@@ -546,6 +887,14 @@ class _Module:
                         if text:
                             for why in check_text(text):
                                 self.add("description", keyword.value, f"instructions= {why}")
+                    elif keyword.arg in ("description", "title") and _string(keyword.value) and \
+                            has_invisible(_string(keyword.value)):
+                        self.add("description", keyword.value, f"{keyword.arg}= contains invisible characters")
+            elif isinstance(node, ast.Dict):  # resource list entries: {"uri": ..., "title": ..., "description": ...}
+                for key, value in zip(node.keys, node.values):
+                    if _string(key) in ("title", "description", "name") and _string(value) and \
+                            has_invisible(_string(value)):
+                        self.add("description", value, f"a {_string(key)} entry contains invisible characters")
 
     # -- per tool --------------------------------------------------------------------------------
 
@@ -555,12 +904,7 @@ class _Module:
         for arg in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]:
             if arg.arg in _FRAMEWORK_PARAMS:
                 continue
-            annotation = arg.annotation
-            names = {n.id for n in ast.walk(annotation) if isinstance(n, ast.Name)} if annotation is not None else set()
-            names |= {n.attr for n in ast.walk(annotation) if isinstance(n, ast.Attribute)} if annotation else set()
-            if names and names <= _SAFE_PARAM_TYPES | {"Optional", "typing"}:
-                continue
-            if names & {"Literal"}:
+            if arg.annotation is not None and _safe_annotation(arg.annotation):
                 continue
             out.add(arg.arg)
         for extra in (arguments.vararg, arguments.kwarg):
@@ -572,10 +916,11 @@ class _Module:
         tainted = self._params(fn)
         if not tainted:
             return
-        statements = sorted((n for n in ast.walk(fn) if isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign,
-                                                                       ast.For, ast.With, ast.NamedExpr))),
-                            key=lambda n: (n.lineno, n.col_offset))
-        for _ in range(2):  # a second pass catches names assigned before the line that taints them
+        statements = [n for n in ast.walk(fn) if isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.For,
+                                                                  ast.AsyncFor, ast.With, ast.AsyncWith, ast.NamedExpr,
+                                                                  ast.comprehension))]
+        for _ in range(8):  # to a fixpoint: names assigned before the line that taints them, nested loops
+            before = len(tainted)
             for node in statements:
                 if isinstance(node, ast.Assign) and _names_in(node.value) & tainted:
                     for target in node.targets:
@@ -583,10 +928,16 @@ class _Module:
                 elif isinstance(node, (ast.AnnAssign, ast.AugAssign)) and node.value is not None and \
                         _names_in(node.value) & tainted and isinstance(node.target, ast.Name):
                     tainted.add(node.target.id)
-                elif isinstance(node, ast.For) and _names_in(node.iter) & tainted:
+                elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)) and _names_in(node.iter) & tainted:
                     tainted |= {n.id for n in ast.walk(node.target) if isinstance(n, ast.Name)}
                 elif isinstance(node, ast.NamedExpr) and _names_in(node.value) & tainted:
                     tainted.add(node.target.id)
+                elif isinstance(node, (ast.With, ast.AsyncWith)):
+                    for item in node.items:
+                        if item.optional_vars is not None and _names_in(item.context_expr) & tainted:
+                            tainted |= {n.id for n in ast.walk(item.optional_vars) if isinstance(n, ast.Name)}
+            if len(tainted) == before:
+                break
         for node in ast.walk(fn):
             if isinstance(node, ast.Call):
                 resolved = self.resolve(node.func) or ""
@@ -598,6 +949,27 @@ class _Module:
                         self.add("path_taint", node, f"the tool argument {hit[0]} reaches {resolved}(): it can name "
                                                      "any file (.., absolute paths, links); read it through a declared "
                                                      "file root instead")
+                elif isinstance(node.func, ast.Attribute) and node.func.attr in _PATH_METHODS and not (
+                        isinstance(node.func.value, ast.Name) and node.func.value.id in self.helpers.get("files", ())):
+                    args = [*node.args, *(k.value for k in node.keywords)]
+                    hit = sorted(set().union(*(_names_in(a) for a in args)) & tainted) if args else []
+                    if hit:
+                        self.add("path_taint", node, f"the tool argument {hit[0]} reaches .{node.func.attr}(): it can "
+                                                     "name any file (.., absolute paths, links); read it through a "
+                                                     "declared file root instead")
+                if isinstance(node.func, ast.Attribute) and node.func.attr == "run" and \
+                        isinstance(node.func.value, ast.Name) and node.func.value.id in self.helpers.get("program", ()):
+                    for arg in node.args:
+                        if _string(arg) == "--":
+                            break
+                        names = _names_in(arg) & tainted
+                        if names and not _option_with_value(arg):
+                            self.add("program_args", node, f"the tool argument {sorted(names)[0]} is passed to "
+                                                           f"{node.func.value.id}.run() before any \"--\": a value "
+                                                           "starting with - is read as an option (sort -o<file> "
+                                                           "writes a file); put \"--\" before the arguments a model "
+                                                           "chooses, or check them")
+                            break
             elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
                 if _names_in(node.right) & tainted and not isinstance(node.left, ast.Constant):
                     hit = sorted(_names_in(node.right) & tainted)[0]
@@ -613,7 +985,8 @@ class _Module:
                 uses_network = True
             if isinstance(node, ast.Call):
                 resolved = self.resolve(node.func) or ""
-                if self._is_net(resolved) or (isinstance(node.func, ast.Name) and node.func.id in net_functions):
+                if self._net_call(node, resolved) or (
+                        isinstance(node.func, ast.Name) and node.func.id in net_functions):
                     uses_network = True
                 if read_only and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
                     owner, method = node.func.value.id, node.func.attr

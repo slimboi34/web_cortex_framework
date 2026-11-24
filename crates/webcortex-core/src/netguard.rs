@@ -11,7 +11,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 /// The cloud metadata addresses (AWS, GCP, Azure, Alibaba, Oracle and the IPv6 forms).
-const METADATA: [&str; 9] = ["169.254.169.254", "169.254.170.2", "169.254.170.23", "169.254.169.253",
+const METADATA: [&str; 12] = ["169.254.169.254", "169.254.170.2", "169.254.170.23", "169.254.169.253", "169.254.0.23", "169.254.42.42", "fd20:ce::254",
                              "100.100.100.200", "168.63.129.16", "192.0.0.192", "fd00:ec2::254", "fd00:ec2::23"];
 
 /// Classes `allow_private` admits. Metadata, multicast and reserved never are.

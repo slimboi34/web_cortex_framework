@@ -562,8 +562,8 @@ The app's own code refused this caller with 403; its message says why. A missing
 
 Refusals of the guard helpers (`app.upstream`, `app.files`, `app.program`, `app.secret`), the
 strict-mode tripwire, the limits on tool results, `mcp serve --http`, `mcp install` and `mcp pin`, and
-the security lints `webcortex check` runs over tool modules (WC740 to WC753: WC740, WC743, WC744,
-WC746 and WC752 are problems, the rest warnings).
+the security lints `webcortex check` runs over tool modules (WC740 to WC753, WC755, WC756: WC740, WC743,
+WC744, WC746, WC752, WC755 and WC756 are problems, the rest warnings).
 
 ### WC700 — Capability not declared {#wc700}
 
@@ -792,3 +792,15 @@ A ToolServer with strict mode off and no capabilities declared: nothing limits w
 *guard*
 
 doctor found the audit log or env file readable by others, or an HTTP endpoint with tools and no token. Make the files 0600, and serve HTTP with --token-env (or bind 127.0.0.1).
+
+### WC755 — Lint: a tool argument reaches a program before "--" {#wc755}
+
+*guard*
+
+A value a model chooses is passed to a declared program's run() with no "--" before it, so a value starting with "-" is read as an option (sort -o<file> writes a file). Put "--" before the model's arguments: sort.run("-f", "--", name), or refuse values that start with "-". A declared shell or interpreter run with -c is flagged too.
+
+### WC756 — Lint: a tool file could not be checked {#wc756}
+
+*guard*
+
+webcortex check could not parse this file (an expression nested too deeply for the parser), so none of its lints ran; Python cannot import such a file either. Split the deeply nested expression into steps.

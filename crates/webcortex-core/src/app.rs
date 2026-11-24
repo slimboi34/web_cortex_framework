@@ -2059,7 +2059,23 @@ fn anonymous_principal_refused() -> WebCortexResponse {
 /// through whichever layer decoded only once.
 fn is_traversal(value: &str) -> bool {
     let decoded = percent_decode_twice(value);
-    for candidate in [value, decoded.as_str()] {
+    // NFKC-equal dots (fullwidth, small, leaders) are dots to a server that normalises, and a
+    // control character has no business in a path segment (the shared vectors' path_vars).
+    let folded = |s: &str| -> String {
+        s.chars()
+            .map(|c| match c {
+                '\u{FF0E}' | '\u{FE52}' | '\u{2024}' => ".".to_string(),
+                '\u{2025}' => "..".to_string(),
+                '\u{2026}' => "...".to_string(),
+                c => c.to_string(),
+            })
+            .collect()
+    };
+    if [value, decoded.as_str()].iter().any(|s| s.chars().any(|c| c.is_control())) {
+        return true;
+    }
+    let (value_folded, decoded_folded) = (folded(value), folded(&decoded));
+    for candidate in [value, decoded.as_str(), value_folded.as_str(), decoded_folded.as_str()] {
         // "." too: a URL resolver collapses it (raw or as %2E) like "..", so
         // `/items/{id}` with id "." reached `/items/` (review round 1).
         if candidate == "."
@@ -2114,7 +2130,21 @@ fn json_to_path_string(v: &serde_json::Value) -> String {
 /// everything outside RFC 3986 `pchar`, plus `;` (a path-parameter delimiter
 /// to some servers). `?`, `#` and `/` above all — a decoded `%3F` substituted
 /// raw would start a query on the upstream, and a `/` would add a segment.
+/// `@`, `:` and `=` too, as Python's `quote(value, safe="")` does (the shared
+/// vectors' `path_vars`), so both frameworks send the same bytes.
 const PATH_SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+    .add(b'@')
+    .add(b':')
+    .add(b'=')
+    .add(b'&')
+    .add(b'+')
+    .add(b',')
+    .add(b'$')
+    .add(b'!')
+    .add(b'\'')
+    .add(b'(')
+    .add(b')')
+    .add(b'*')
     .add(b' ')
     .add(b'"')
     .add(b'#')
@@ -2175,6 +2205,25 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn the_shared_path_vars_vectors_hold() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/agent_security_vectors.json");
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for value in v["path_vars"]["refused"].as_array().unwrap() {
+            let value = value.as_str().unwrap();
+            assert!(value.is_empty() || is_traversal(value), "{value:?} is not refused");
+        }
+        // Encoded the same way, or refused (Rust refuses a "/" in a value outright).
+        for pair in v["path_vars"]["encoded"].as_array().unwrap() {
+            let value = json_to_path_string(&pair[0]);
+            let (value, want) = (value.as_str(), pair[1].as_str().unwrap());
+            if !is_traversal(value) {
+                let params = std::collections::BTreeMap::from([("p".to_string(), value.to_string())]);
+                assert_eq!(substitute_path("/{p}", &params), format!("/{want}"), "{value:?}");
+            }
+        }
+    }
+
+    #[test]
     fn dot_values_are_traversal() {
         // Review round 1: "." (raw or %2E) reached the upstream as a dot segment.
         for v in [".", "%2e", "%2E", "%252e", "..", "%2e%2e", "a/b"] {
@@ -2211,11 +2260,12 @@ mod tests {
     fn a_substituted_value_stays_one_path_segment() {
         let mut params = std::collections::BTreeMap::new();
         params.insert("slug".to_string(), "x?admin=1#frag".to_string());
-        assert_eq!(substitute_path("/echo/{slug}", &params), "/echo/x%3Fadmin=1%23frag");
+        assert_eq!(substitute_path("/echo/{slug}", &params), "/echo/x%3Fadmin%3D1%23frag");
         params.insert("slug".to_string(), "a/b c;d%".to_string());
         assert_eq!(substitute_path("/echo/{slug}", &params), "/echo/a%2Fb%20c%3Bd%25");
         params.insert("slug".to_string(), "Frank-Herbert_1.0~:@".to_string());
-        assert_eq!(substitute_path("/echo/{slug}", &params), "/echo/Frank-Herbert_1.0~:@");
+        // RFC 3986 unreserved characters stay; the rest is encoded as Python's quote(safe="").
+        assert_eq!(substitute_path("/echo/{slug}", &params), "/echo/Frank-Herbert_1.0~%3A%40");
     }
 
     #[test]

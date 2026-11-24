@@ -19,7 +19,10 @@ The rules (agent-CLI contract 10.10):
   instead of expanding them into argv.
 * Writes merge into the existing file, keep a ``.bak``, are idempotent, refuse to replace a
   different entry of the same name unless forced, refuse directories the framework forbids
-  (site-packages), refuse symbolic links, and leave user-level files mode 0600.
+  (site-packages), and leave user-level files mode 0600. No component of the target below its
+  root (the project directory; HOME, or the per-user config folder, for user scope) may be a
+  symbolic link: on POSIX the write walks the path one directory at a time with O_NOFOLLOW, so a
+  link swapped in after the check is refused too, not written through.
 * Where a client's documentation doesn't settle a file location or format, the emitter only
   prints (``path`` is None) and the notes say where the entry goes.
 
@@ -28,6 +31,7 @@ Desktop, Cursor, Codex, VS Code, Gemini CLI, Windsurf, Goose, the Claude Agent S
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -53,6 +57,7 @@ _ENV = re.compile(r"[A-Z][A-Z0-9_]{0,127}")
 _DIST = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+!_-]*")
 _TOML_BARE = re.compile(r"[A-Za-z0-9_-]+")
+_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 class InstallError(Exception):
@@ -195,6 +200,29 @@ def target_path(client: str, scope: str, *, project_dir: str | None, home: str, 
     return user_config_path(client, home=home, platform=platform, environ=environ)
 
 
+def _below(path: str, folder: str) -> bool:
+    """Lexically (no links resolved): is ``path`` strictly below ``folder``?"""
+    path, folder = os.path.abspath(path), os.path.abspath(folder)
+    try:
+        rel = os.path.relpath(path, folder)
+    except ValueError:  # another drive (Windows)
+        return False
+    return rel != os.curdir and rel.split(os.sep)[0] != os.pardir and not os.path.isabs(rel)
+
+
+def _root_for(path, scope: str, *, project_dir, home: str):
+    """The directory below which no component of ``path`` may be a link: the project directory,
+    HOME for a user file under it, else the per-user config folder the file sits in (APPDATA,
+    XDG_CONFIG_HOME). The root itself is the person's own choice and may be a link."""
+    if path is None:
+        return None
+    if scope == "project" and project_dir and _below(path, project_dir):
+        return os.path.abspath(project_dir)
+    if home and _below(path, home):
+        return os.path.abspath(home)
+    return os.path.dirname(os.path.dirname(os.path.abspath(path)))
+
+
 def default_env_file(name: str, *, home: str, platform: str | None = None, environ: dict | None = None) -> str:
     """Where the notes suggest keeping a server's secrets for a client that can't reference them."""
     platform = platform or sys.platform
@@ -209,8 +237,19 @@ def default_env_file(name: str, *, home: str, platform: str | None = None, envir
 # -------------------------------------------------------------------------------- emitters --
 
 
+#: Characters a printed TOML or YAML string never holds raw: C0 (JSON escapes those already),
+#: DEL and C1 controls, the line/paragraph separators, the BOM and the non-characters.
+_UNPRINTABLE = re.compile("[\x7f-\x9f\u2028\u2029\ufeff\ufffe\uffff]")
+
+
+def _quoted(text: str) -> str:
+    """A double-quoted string valid as JSON, as a TOML basic string and as a YAML double-quoted
+    scalar: JSON's escapes, plus \\uXXXX for every character TOML or YAML can't hold raw."""
+    return _UNPRINTABLE.sub(lambda m: f"\\u{ord(m.group(0)):04x}", json.dumps(text, ensure_ascii=False))
+
+
 def _toml_string(text: str) -> str:
-    return json.dumps(text, ensure_ascii=False)  # a JSON string is a valid TOML basic string
+    return _quoted(text)
 
 
 def _toml_key(name: str) -> str:
@@ -218,7 +257,7 @@ def _toml_key(name: str) -> str:
 
 
 def _yaml_string(text: str) -> str:
-    return json.dumps(text, ensure_ascii=False)  # a JSON string is a valid YAML double-quoted scalar
+    return _quoted(text)
 
 
 def _check(client, name, argv, env_refs, env_file, transport, url, token_env, scope):
@@ -240,6 +279,11 @@ def _check(client, name, argv, env_refs, env_file, transport, url, token_env, sc
             raise InstallError("invalid", "a stdio entry needs the argv that starts the server")
         if any("\x00" in a or "\n" in a or "\r" in a for a in argv):
             raise InstallError("invalid", "the server's argv holds a control character")
+        if any(_SURROGATE.search(a) for a in argv):
+            raise InstallError("invalid", "the server's argv isn't valid Unicode (a path that isn't UTF-8?)")
+        if argv[0].startswith("-"):
+            raise InstallError("invalid", "the server's command can't start with '-' (a client would read it as "
+                                          "one of its own options)")
     else:
         if not isinstance(url, str) or not re.fullmatch(r"https?://[^\s@/]+(/[^\s]*)?", url):
             raise InstallError("invalid", "--transport http needs --url: the endpoint, e.g. "
@@ -266,6 +310,7 @@ def emit(client: str, *, name: str, argv=None, env_refs=(), env_file: str | None
     out = {"client": client, "transport": transport, "name": name, "scope": scope, "format": "json",
            "key_path": ["mcpServers", name], "entry": None, "extra": {}, "text": "", "command": None, "notes": [],
            "path": target_path(client, scope, project_dir=project_dir, home=home, platform=platform, environ=environ)}
+    out["root"] = _root_for(out["path"], scope, project_dir=project_dir, home=home)
     bearer = (lambda ref: f"Bearer {ref}") if token_env else None
     notes = out["notes"]
 
@@ -358,7 +403,10 @@ def emit(client: str, *, name: str, argv=None, env_refs=(), env_file: str | None
         if transport == "stdio":
             out["entry"] = {"command": argv[0], "args": argv[1:], "env": {ref: f"${{{ref}}}" for ref in env_refs}}
             flags = [x for ref in env_refs for x in ("-e", f"{ref}=${{{ref}}}")]
-            out["command"] = shlex.join(["gemini", "mcp", "add", *scope_flag, *flags, name, *argv])
+            # gemini mcp add [options] <name> <commandOrUrl> [args...]: its parser takes -e/-s/-t/-H/--trust
+            # anywhere before "--", and binds <commandOrUrl> before it, so "--" goes after the command.
+            out["command"] = shlex.join(["gemini", "mcp", "add", *scope_flag, *flags, name, argv[0],
+                                         *(["--", *argv[1:]] if argv[1:] else [])])
         else:
             out["entry"] = {"httpUrl": url,
                             **({"headers": {"Authorization": bearer(f"${{{token_env}}}")}} if token_env else {})}
@@ -450,26 +498,143 @@ def _nest(key_path: list, entry) -> dict:
 # ---------------------------------------------------------------------------- plan/write --
 
 
-def _read(path: str):
+#: POSIX: walk the target one directory at a time (dir_fd + O_NOFOLLOW), so no link is followed
+#: even if one is swapped in between the check and the write. Elsewhere: a lexical check of every
+#: component before and after creating the folders, and the folder's real path checked after.
+_WALK = (os.name != "nt" and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")
+         and all(f in os.supports_dir_fd for f in (os.open, os.mkdir, os.rename, os.stat, os.unlink)))
+_LINK_ERRORS = {errno.ELOOP, errno.ENOTDIR, getattr(errno, "EMLINK", errno.ELOOP), getattr(errno, "EFTYPE", errno.ELOOP)}
+
+
+def _link_refusal(path: str, component: str) -> InstallError:
+    if os.path.abspath(component) == os.path.abspath(path):
+        return InstallError("target_refused", f"{path} is a symbolic link; edit it by hand (or point the link "
+                                              "elsewhere) so its target isn't rewritten", {"path": path})
+    return InstallError("target_refused", f"{component} is a symbolic link (or not a directory); refusing to write "
+                                          f"{path} through it, since a link in the path can send the entry anywhere: "
+                                          "replace it with a real directory or edit the file by hand",
+                        {"path": path, "component": component})
+
+
+def _parts(path: str, root: str | None):
+    """``(root, [components below it])``; a path that isn't below its root is refused."""
+    if root is None:
+        home = os.path.expanduser("~")
+        root = home if _below(path, home) else os.path.dirname(os.path.dirname(os.path.abspath(path)))
+    if not _below(path, root):
+        raise InstallError("target_refused", f"refusing to write {path}: it isn't inside {root}", {"path": path})
+    root = os.path.abspath(root)
+    return root, os.path.relpath(os.path.abspath(path), root).split(os.sep)
+
+
+def _check_components(path: str, root: str | None) -> None:
+    """Refuse when any component below ``root`` is a link (or a junction), or a parent isn't a directory."""
+    root, parts = _parts(path, root)
+    current = root
+    for index, part in enumerate(parts):
+        current = os.path.join(current, part)
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            return
+        reparse = getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        if stat.S_ISLNK(info.st_mode) or reparse:
+            raise _link_refusal(path, current)
+        if index < len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
+            raise _link_refusal(path, current)
+        if index == len(parts) - 1 and not stat.S_ISREG(info.st_mode):
+            raise InstallError("target_refused", f"{path} isn't a regular file", {"path": path})
+
+
+def _open_folder(path: str, root: str | None, *, create: bool, mode: int = 0o777):
+    """POSIX: a directory fd for ``path``'s folder, reached from ``root`` without following a link
+    (None when it doesn't exist and ``create`` is false). The caller closes it."""
+    root, parts = _parts(path, root)
+    if create:
+        os.makedirs(root, mode=mode, exist_ok=True)
     try:
-        info = os.lstat(path)
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     except FileNotFoundError:
+        if create:
+            raise
         return None
-    if stat.S_ISLNK(info.st_mode):
-        raise InstallError("target_refused", f"{path} is a symbolic link; edit it by hand (or point the link "
-                                             "elsewhere) so its target isn't rewritten", {"path": path})
-    if not stat.S_ISREG(info.st_mode):
-        raise InstallError("target_refused", f"{path} isn't a regular file", {"path": path})
-    with open(path, encoding="utf-8") as fh:
-        return fh.read()
+    current = root
+    try:
+        for part in parts[:-1]:
+            current = os.path.join(current, part)
+            if create:
+                try:
+                    os.mkdir(part, mode, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                if create:
+                    raise
+                os.close(fd)
+                return None
+            except OSError as exc:
+                if exc.errno in _LINK_ERRORS:
+                    raise _link_refusal(path, current) from None
+                raise
+            os.close(fd)
+            fd = child
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read(path: str, root: str | None = None):
+    _check_components(path, root)
+    if not _WALK:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                return fh.read()
+        except FileNotFoundError:
+            return None
+    folder = _open_folder(path, root, create=False)
+    if folder is None:
+        return None
+    try:
+        try:
+            fd = os.open(os.path.basename(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno in _LINK_ERRORS:
+                raise _link_refusal(path, path) from None
+            raise
+        with os.fdopen(fd, encoding="utf-8") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                raise InstallError("target_refused", f"{path} isn't a regular file", {"path": path})
+            return fh.read()
+    finally:
+        os.close(folder)
+
+
+class _NotJson(ValueError):
+    pass
+
+
+def _not_json(constant):
+    raise _NotJson(f"{constant} isn't JSON")
 
 
 def _merge_json(old: str | None, emitted: dict, force: bool, path: str):
+    numbers: list = []  # every number keeps its own text: 1e999 stays 1e999, never Infinity
+
+    def keep(raw: str) -> str:
+        numbers.append(raw)
+        return f"@@number-{nonce}-{len(numbers) - 1}@@"
+
+    nonce = os.urandom(8).hex()
     if old is None or not old.strip():
         document: dict = {}
     else:
         try:
-            document = json.loads(old)
+            document = json.loads(old, parse_float=keep, parse_int=keep, parse_constant=_not_json)
         except ValueError as exc:
             raise InstallError("unreadable", f"{path} isn't plain JSON ({exc}; comments aren't supported): fix it "
                                              "or paste the entry by hand", {"path": path}) from None
@@ -505,7 +670,12 @@ def _merge_json(old: str | None, emitted: dict, force: bool, path: str):
                                    {"path": path})
             else:
                 current[index] = item
-    return json.dumps(document, indent=2, ensure_ascii=False) + "\n"
+    text = json.dumps(document, indent=2, ensure_ascii=False) + "\n"
+    if _SURROGATE.search(text):  # a lone \\ud800 escape in the old file: keep it escaped
+        text = json.dumps(document, indent=2, ensure_ascii=True) + "\n"
+    if numbers:
+        text = re.sub(f'"@@number-{nonce}-([0-9]+)@@"', lambda m: numbers[int(m.group(1))], text)
+    return text
 
 
 _TOML_HEADER = re.compile(r"^[ \t]{0,64}\[([^\]\[]{1,1024})\][ \t]{0,64}(?:#.*)?$")  # linear: no overlapping runs
@@ -599,7 +769,7 @@ def plan(emitted: dict, *, force: bool = False, forbidden=()) -> dict:
     ``unreadable``, ``unsupported``)."""
     path = emitted.get("path")
     out = {"client": emitted["client"], "path": path, "changed": False, "text": None, "old": None, "backup": None,
-           "note": None, "scope": emitted.get("scope")}
+           "note": None, "scope": emitted.get("scope"), "root": emitted.get("root")}
     if path is None:
         out["note"] = " ".join(emitted.get("notes") or []) or f"{emitted['client']}: printed only"
         return out
@@ -613,7 +783,7 @@ def plan(emitted: dict, *, force: bool = False, forbidden=()) -> dict:
         out["note"] = (f"{emitted['client']}: printed only on this Python (merging TOML safely needs tomllib, Python "
                        f"3.11+): paste the table into {path}")
         return out
-    old = _read(path)
+    old = _read(path, emitted.get("root"))
     if emitted["format"] == "toml":
         new = _merge_toml(old, emitted, force, path)
     else:
@@ -626,7 +796,10 @@ def plan(emitted: dict, *, force: bool = False, forbidden=()) -> dict:
 def write(planned: dict, *, forbidden=(), private: bool | None = None) -> dict:
     """Carry out a :func:`plan`: keep the old file as ``.bak``, write the new one atomically (a
     temporary file in the same directory, renamed over it). User-level files (``private``,
-    default: the plan's scope is user) are mode 0600. Idempotent: an unchanged plan writes nothing."""
+    default: the plan's scope is user) are mode 0600; an existing file keeps its mode. Idempotent:
+    an unchanged plan writes nothing. On POSIX the folders are opened one by one from the plan's
+    root with O_NOFOLLOW, so a link anywhere in the path (even one swapped in after the plan) is
+    refused (``target_refused``), never written through."""
     result = dict(planned)
     result["written"] = False
     path = planned.get("path")
@@ -636,33 +809,76 @@ def write(planned: dict, *, forbidden=(), private: bool | None = None) -> dict:
         if _inside(path, folder):
             raise InstallError("target_refused", f"refusing to write {path}: it is inside {folder}", {"path": path})
     private = (planned.get("scope") == "user") if private is None else private
-    folder = os.path.dirname(path) or "."
-    os.makedirs(folder, mode=0o700 if private else 0o777, exist_ok=True)
-    try:
-        existing_mode = stat.S_IMODE(os.lstat(path).st_mode)
-    except FileNotFoundError:
-        existing_mode = None
-    mode = 0o600 if private else (existing_mode if existing_mode is not None else 0o644)
-    if planned.get("old") is not None and planned.get("backup"):
-        _atomic(planned["backup"], planned["old"], mode if not private else 0o600)
-    _atomic(path, planned["text"], mode)
+    root = planned.get("root")
+    folder_mode = 0o700 if private else 0o777
+    _check_components(path, root)
+    name = os.path.basename(path)
+    backup = planned.get("old") is not None and planned.get("backup")
+    if _WALK:
+        folder = _open_folder(path, root, create=True, mode=folder_mode)
+        try:
+            try:
+                info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+            except FileNotFoundError:
+                info = None
+            if info is not None and stat.S_ISLNK(info.st_mode):
+                raise _link_refusal(path, path)
+            if info is not None and not stat.S_ISREG(info.st_mode):
+                raise InstallError("target_refused", f"{path} isn't a regular file", {"path": path})
+            mode = 0o600 if private else (stat.S_IMODE(info.st_mode) if info is not None else 0o644)
+            if backup:
+                _atomic(name + ".bak", planned["old"], 0o600 if private else mode, folder)
+            _atomic(name, planned["text"], mode, folder)
+        finally:
+            os.close(folder)
+    else:
+        folder = os.path.dirname(path) or "."
+        os.makedirs(folder, mode=folder_mode, exist_ok=True)
+        _check_components(path, root)  # again, now that the folders exist
+        real_root = os.path.realpath(_parts(path, root)[0])
+        if not _inside(folder, real_root):
+            raise _link_refusal(path, folder)
+        try:
+            existing_mode = stat.S_IMODE(os.lstat(path).st_mode)
+        except FileNotFoundError:
+            existing_mode = None
+        mode = 0o600 if private else (existing_mode if existing_mode is not None else 0o644)
+        if backup:
+            _atomic(os.path.join(folder, name + ".bak"), planned["old"], mode if not private else 0o600)
+        _atomic(path, planned["text"], mode)
     result["written"] = True
     return result
 
 
-def _atomic(path: str, text: str, mode: int) -> None:
-    folder = os.path.dirname(path) or "."
-    temp = os.path.join(folder, f".{os.path.basename(path)}.{os.getpid()}.tmp")
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
+def _atomic(path: str, text: str, mode: int, folder_fd: int | None = None) -> None:
+    """Write ``text`` to a fresh temporary file beside ``path`` and rename it over ``path`` (with
+    ``folder_fd``, ``path`` is a name inside that directory). The rename replaces a link, never
+    writes through one."""
+    folder = os.path.dirname(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    for _ in range(16):
+        temp = os.path.join(folder, f".{os.path.basename(path)}.{os.getpid()}.{os.urandom(6).hex()}.tmp")
+        try:
+            fd = (os.open(temp, flags, mode, dir_fd=folder_fd) if folder_fd is not None
+                  else os.open(temp, flags, mode))
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise InstallError("target_refused", f"can't create a temporary file beside {path}", {"path": path})
+    at = {"dir_fd": folder_fd} if folder_fd is not None else {}
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            if os.name != "nt":
+                os.fchmod(fh.fileno(), mode)
             fh.write(text)
-        if os.name != "nt":
-            os.chmod(temp, mode)
-        os.replace(temp, path)
+        if folder_fd is not None:
+            os.replace(temp, path, src_dir_fd=folder_fd, dst_dir_fd=folder_fd)
+        else:
+            os.replace(temp, path)
     except BaseException:
         try:
-            os.unlink(temp)
+            os.unlink(temp, **at)
         except OSError:
             pass
         raise

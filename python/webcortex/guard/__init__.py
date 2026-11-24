@@ -39,6 +39,7 @@ CODES: dict[tuple[str, str], str] = {
     ("net", "upstream_invalid"): "WC706",
     ("fs", "path_refused"): "WC707",
     ("fs", "symlink"): "WC708",
+    ("fs", "hardlink"): "WC708",
     ("fs", "special_file"): "WC708",
     ("fs", "too_large"): "WC709",
     ("fs", "read_only"): "WC710",
@@ -92,6 +93,8 @@ _HINTS = {
                                    "app.upstream(...) and max_output on the tool.",
     ("fs", "read_only"): "Declare the root with write=True: app.files(name, path, write=True).",
     ("fs", "symlink"): "Declare the root with symlinks=True to follow links that stay inside it.",
+    ("fs", "hardlink"): "The file has other hard links (it may be a file outside the root); declare the root with "
+                        "hardlinks=True if that is expected.",
     ("proc", "not_declared"): "Declare it: app.program(\"name\"), then run it through that handle with a list of "
                               "arguments.",
     ("proc", "shell_string"): "Pass a list of arguments; there is no shell.",

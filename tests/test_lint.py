@@ -42,8 +42,8 @@ def test_each_rule_flags_exactly_its_marked_lines(rule):
 
 def test_every_rule_has_a_code():
     assert set(RULE_CODES) == set(RULES)
-    assert sorted(RULE_CODES.values()) == [f"WC7{n}" for n in range(40, 54)]
-    assert PROBLEM_CODES == {"WC740", "WC743", "WC744", "WC746", "WC752"}
+    assert sorted(RULE_CODES.values()) == [f"WC7{n}" for n in range(40, 54)] + ["WC755", "WC756"]
+    assert PROBLEM_CODES == {"WC740", "WC743", "WC744", "WC746", "WC752", "WC755", "WC756"}
     from webcortex import errors
 
     for code in RULE_CODES.values():

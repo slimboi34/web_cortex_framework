@@ -68,8 +68,8 @@ def test_path_parameters_are_required_string_flags(api, capsys, monkeypatch):
 
 
 @pytest.mark.parametrize("value, expected", [
-    ("@evil.example", "/v1/issues/@evil.example"),   # '@' in a path segment names no host
-    ("x?admin=1", "/v1/issues/x%3Fadmin=1"),
+    ("@evil.example", "/v1/issues/%40evil.example"),   # encoded as Python's quote(safe=""), the shared path_vars
+    ("x?admin=1", "/v1/issues/x%3Fadmin%3D1"),
     ("x#frag", "/v1/issues/x%23frag"),
     ("a b", "/v1/issues/a%20b"),
 ])

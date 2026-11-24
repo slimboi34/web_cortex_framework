@@ -124,15 +124,26 @@ def test_get_json_with_injected_bearer(servers, secret):
 
 @pytest.mark.parametrize("value, path", [
     ("@127.0.0.1:8932/secret", "/v1/issues/%40127.0.0.1%3A8932%2Fsecret"),
-    ("../admin", "/v1/issues/..%2Fadmin"),
-    ("..", "/v1/issues/%2E%2E"),
     ("a/b?c#d", "/v1/issues/a%2Fb%3Fc%23d"),
+    ("..a", "/v1/issues/..a"),
 ])
 def test_path_variables_are_one_segment(servers, value, path):
     server = servers()
     server.handler.routes["*"] = lambda h: h.send(200, b"{}")
     local_upstream(server).get("/issues/{id}", id=value)
     assert server.handler.log[0]["path"] == path
+
+
+@pytest.mark.parametrize("value", ["..", ".", "../admin", "..%2F..%2Fadmin", "%2E%2E", "a/../../admin"])
+def test_dot_segment_path_variables_are_refused(servers, value):
+    """Review round 1 (FINDINGS-guard 3): "..", sent as %2E%2E or ..%2F, climbed out of the base
+    path on servers that decode then normalise. Now refused before any request."""
+    server = servers()
+    server.handler.routes["*"] = lambda h: h.send(200, b"{}")
+    with pytest.raises(core.GuardError) as caught:
+        local_upstream(server).get("/issues/{id}", id=value)
+    assert caught.value.reason == "path_invalid"
+    assert server.handler.log == []
 
 
 @pytest.mark.parametrize("template, values", [
@@ -533,3 +544,94 @@ def test_basic_auth_value_is_registered_for_redaction(servers, monkeypatch):
     header = server.handler.log[0]["headers"]["Authorization"]
     assert header.startswith("Basic ")
     assert header.split()[1] not in core.redact(f"leaked {header.split()[1]}")
+
+
+# -- review round 1 (FINDINGS-guard 4, 8; wc-net 3) ----------------------------------------------
+
+def test_a_secret_in_headers_is_dropped_on_a_cross_origin_redirect(servers, monkeypatch):
+    """t04 #1: a per-call headers= Secret (X-App-Key) reached the redirect's second origin."""
+    monkeypatch.setenv("GUARD_APP_KEY", "appkey-9876543210fedcba")
+    key = core.Secret("GUARD_APP_KEY")
+    first, second = servers(), servers()
+    policy = core.Policy()
+    policy.add_origin(core.Origin.parse(f"http://127.0.0.1:{second.server_port}", allow_private=True))
+    second.handler.routes["*"] = lambda h: h.send(200, b"{}")
+    first.handler.routes["/v1/a"] = _redirect(f"http://127.0.0.1:{second.server_port}/landing")
+    acme = local_upstream(first, policy, redirects=1)
+    acme.get("/a", headers={"X-App-Key": key, "X-Built": "Token appkey-9876543210fedcba", "X-Keep": "yes"})
+    assert first.handler.log[0]["headers"]["X-App-Key"] == "appkey-9876543210fedcba"
+    (landed,) = second.handler.log
+    assert "X-App-Key" not in landed["headers"] and "X-Built" not in landed["headers"]
+    assert landed["headers"]["X-Keep"] == "yes"
+
+
+def test_superscript_digits_are_refused_not_crashing(servers):
+    """t04 #2: str.isdigit() took "²", then int() raised ValueError out of the guard."""
+    server = servers()
+    server.handler.routes["/v1/retry"] = lambda h: h.send(429, b"", {"Retry-After": "²"})
+    server.handler.routes["/v1/cl"] = lambda h: h.send(200, b"{}", {"Content-Length": "2", "X-N": "¹"})
+    with pytest.raises(core.GuardError) as caught:
+        local_upstream(server).get("/retry")
+    assert caught.value.reason == "upstream_status" and caught.value.detail.get("retry_after") is None
+    with pytest.raises(core.GuardError) as caught:
+        core.vet_url(core.Policy(), "http://127.0.0.1:8²/x")
+    assert caught.value.reason == "url_invalid"
+    assert core._digits("12") and not core._digits("²") and not core._digits("") and not core._digits("١")
+
+
+def test_a_header_value_outside_latin1_is_refused_without_echo(servers):
+    """t18: http.client raised UnicodeEncodeError carrying the value ('Bearer tok-€-…')."""
+    server = servers()
+    with pytest.raises(core.GuardError) as caught:
+        local_upstream(server).get("/x", headers={"X-Token": "Bearer tok-€-0123456789"})
+    assert caught.value.reason == "header_invalid"
+    assert "tok-" not in str(caught.value) and "tok-" not in repr(caught.value.detail)
+    assert server.handler.log == []
+
+
+def test_the_host_header_cannot_be_set(servers):
+    server = servers()
+    with pytest.raises(core.GuardError) as caught:
+        local_upstream(server).get("/x", headers={"Host": "internal-admin.local"})
+    assert caught.value.reason == "header_invalid"
+
+
+@pytest.mark.parametrize("charset, decoded", [
+    ("utf-8", "hé"), ("latin-1", "hÃ©"), ("unicode_escape", "hé"), ("punycode", "hé"),
+    ("rot13", "hé"), ("x-no-such", "hé"),
+])
+def test_response_text_decodes_only_allowlisted_charsets(charset, decoded):
+    """t04 #3 / t05: an upstream charset of unicode_escape turned "\\x1b" text into escapes, and
+    punycode on 1 MB took 10 s of CPU; only UTF-8/16/32, Latin-1 and ASCII are honoured."""
+    response = core.Response(200, "OK", [("Content-Type", f"text/plain; charset={charset}")], "hé".encode(), "x")
+    started = time.monotonic()
+    assert response.text == decoded
+    slow = core.Response(200, "OK", [("Content-Type", "text/plain; charset=punycode")], b"a" * 1_000_000, "x")
+    slow.text
+    assert time.monotonic() - started < 1.0
+
+
+def test_connection_close_keeps_the_deadline(servers):
+    """wc-net t06: http.client hands the socket to a "Connection: close" response and drops
+    conn.sock, so the watchdog found nothing to shut and a drip ran to 15 s on timeout=2."""
+    server = servers()
+
+    def drip(h):
+        h.send_response(200)
+        h.send_header("Content-Length", "40")
+        h.send_header("Connection", "close")
+        h.end_headers()
+        for _ in range(40):
+            time.sleep(0.1)
+            try:
+                h.wfile.write(b"a")
+                h.wfile.flush()
+            except OSError:
+                return
+
+    server.handler.routes["/v1/drip"] = drip
+    started = time.monotonic()
+    with pytest.raises(core.GuardError) as caught:
+        local_upstream(server, timeout=0.6).get("/drip")
+    assert caught.value.reason == "timeout"
+    assert time.monotonic() - started < 2.0

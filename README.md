@@ -129,10 +129,14 @@ $ acme mcp serve --http --token-env ACME_MCP_TOKEN      # MCP only, a token, the
 $ acme doctor && webcortex check src/acme_tools/server.py
 ```
 
-Nothing in that file can reach a host other than `api.acme.com`, read outside `~/acme-data`, run
-a program, print the token, run for ever or return 100 MB. Results from the API are marked
-untrusted and stripped of invisible characters; every call can be written to a JSONL audit log;
-strict mode watches what the code does around the helpers (a tripwire, not a sandbox).
+Through its helpers that file can reach only `api.acme.com` and read only under `~/acme-data`;
+the token is masked in every result, error and log line it would appear in (its common encodings
+too); a call that runs past its timeout is answered (Python code cannot be stopped, so the answer
+says it may still be running and the body keeps its slot); a result over 1 MiB is refused. Results
+from the API are marked untrusted and stripped of invisible characters; every call can be written
+to a JSONL audit log. Strict mode catches the common ways around the helpers (a connection, a
+program, a write it did not declare), but it is a tripwire, not a sandbox: run code you do not
+trust in a container.
 `webcortex new acme -t tool-server` starts one. [Tool servers](docs/tool-servers.md).
 
 ---

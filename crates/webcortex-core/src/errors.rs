@@ -309,6 +309,10 @@ pub static CATALOGUE: &[ErrorInfo] = &[
        "A ToolServer with strict mode off and no capabilities declared: nothing limits what its tools reach. Declare what it uses (app.upstream, app.files, app.program) and keep strict mode on."),
     e!("WC754", "guard", None, "Tool server exposure or file permissions",
        "doctor found the audit log or env file readable by others, or an HTTP endpoint with tools and no token. Make the files 0600, and serve HTTP with --token-env (or bind 127.0.0.1)."),
+    e!("WC755", "guard", None, "Lint: a tool argument reaches a program before \"--\"",
+       "A value a model chooses is passed to a declared program's run() with no \"--\" before it, so a value starting with \"-\" is read as an option (sort -o<file> writes a file). Put \"--\" before the model's arguments: sort.run(\"-f\", \"--\", name), or refuse values that start with \"-\". A declared shell or interpreter run with -c is flagged too."),
+    e!("WC756", "guard", None, "Lint: a tool file could not be checked",
+       "webcortex check could not parse this file (an expression nested too deeply for the parser), so none of its lints ran; Python cannot import such a file either. Split the deeply nested expression into steps."),
 ];
 
 /// The entry for a code.

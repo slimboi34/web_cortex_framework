@@ -3,8 +3,8 @@
 The tripwire is a PEP 578 audit hook. Inside :func:`core.scope` with a strict policy it refuses
 connections, lookups, programs and file writes the policy doesn't declare; outside a scope (or
 inside a guard helper, :func:`core.trusted`) it does nothing. It is a tripwire, not a sandbox:
-ctypes, a C extension or a child process can step around it, and a thread started inside a
-tool call isn't watched unless it is started with the call's context.
+ctypes, a C extension, a function captured before installation or a permitted child process can
+step around it. A thread started inside a tool call carries the call's scope.
 
 Installing it is permanent for the process, so these tests install it once; every other test
 in the suite then runs with it installed (and must be unaffected: it only acts inside a scope).
@@ -40,6 +40,7 @@ def own_temp_dir(tmp_path, monkeypatch):
     temp = tmp_path / "process-temp"
     temp.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    monkeypatch.setitem(core._INSTALLED, "tempdir", os.path.realpath(temp))  # the tripwire captured it at install
 
 
 @pytest.fixture
@@ -227,7 +228,7 @@ def test_nothing_is_refused_outside_a_scope_or_in_helpers_mode(tmp_path, listene
         subprocess.run([sys.executable, "-c", "pass"], check=True)
 
 
-def test_threads_inherit_the_scope_only_through_the_context(tmp_path):
+def test_threads_inherit_the_scope(tmp_path):
     results = {}
 
     def write(key):
@@ -246,7 +247,7 @@ def test_threads_inherit_the_scope_only_through_the_context(tmp_path):
         carried = threading.Thread(target=context.run, args=(write, "carried"))
         carried.start()
         carried.join()
-    assert results == {"plain": "written", "carried": "refused"}
+    assert results == {"plain": "refused", "carried": "refused"}   # review round 1: threads carry the scope
 
 
 def test_the_message_says_it_is_not_a_sandbox(tmp_path):
@@ -271,3 +272,183 @@ def test_the_first_temp_dir_lookup_inside_a_call_does_not_deadlock(tmp_path):
     env = {k: v for k, v in os.environ.items() if k not in ("TMPDIR", "TEMP", "TMP")}
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30, env=env)
     assert done.stdout.strip() == "tripwire", done.stderr
+
+
+# -- review round 1: the bypasses found by FINDINGS-guard 5 and wc-exec 2 (repros t01, t14, t16) ----
+
+def refused_by_tripwire(policy, action):
+    with pytest.raises(core.GuardError) as caught:
+        with core.scope(policy):
+            action()
+    assert caught.value.reason == "tripwire", caught.value
+    return caught.value
+
+
+@pytest.fixture
+def outside(tmp_path):
+    path = tmp_path / "outside"
+    path.mkdir()
+    (tmp_path / "root").mkdir()
+    return path
+
+
+def test_dir_fd_relative_writes_are_judged_against_the_directory(tmp_path, outside):
+    """t01: os.open("x", O_CREAT, dir_fd=<outside>) was judged against the working directory."""
+    policy = strict(write_root=tmp_path / "root")
+    fd = os.open(outside, os.O_RDONLY)
+    try:
+        refused_by_tripwire(policy, lambda: os.close(os.open("x", os.O_CREAT | os.O_WRONLY, 0o600, dir_fd=fd)))
+        refused_by_tripwire(policy, lambda: os.mkdir("d", dir_fd=fd))
+        with core.scope(policy):   # inside the write root, relative to its descriptor: allowed
+            inside = os.open(tmp_path / "root", os.O_RDONLY)
+            os.close(os.open("ok", os.O_CREAT | os.O_WRONLY, 0o600, dir_fd=inside))
+            os.close(inside)
+    finally:
+        os.close(fd)
+    assert not (outside / "x").exists() and not (outside / "d").exists()
+    assert (tmp_path / "root" / "ok").exists()
+
+
+def test_chdir_is_refused(tmp_path, outside, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    refused_by_tripwire(strict(write_root=tmp_path / "root"), lambda: os.chdir(outside))
+    assert os.getcwd() == os.path.realpath(tmp_path)
+
+
+def test_a_planted_bytecode_cache_is_refused(tmp_path, monkeypatch):
+    """t16: the __pycache__ exemption let a call plant a .pyc that a later process ran."""
+    site = tmp_path / "site"
+    (site / "__pycache__").mkdir(parents=True)
+    (site / "victim_mod.py").write_text("VALUE = 'genuine'\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(site))
+    name = f"victim_mod.{sys.implementation.cache_tag}.pyc"
+    policy = strict()
+    refused_by_tripwire(policy, lambda: open(site / "__pycache__" / name, "wb").close())
+    refused_by_tripwire(policy, lambda: open(tmp_path / "__pycache__" / name, "wb").close() or None)
+    assert not (site / "__pycache__" / name).exists()
+
+
+def test_importlib_may_still_write_its_bytecode_cache(tmp_path, monkeypatch):
+    site = tmp_path / "site2"
+    site.mkdir()
+    (site / "fresh_module_r1.py").write_text("VALUE = 3\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(site))
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    with core.scope(strict()):
+        import fresh_module_r1  # noqa: F401
+    assert any(p.name.startswith("fresh_module_r1.") for p in (site / "__pycache__").iterdir())
+    sys.modules.pop("fresh_module_r1", None)
+
+
+def test_the_temp_dir_is_captured_at_install(tmp_path, outside, monkeypatch):
+    """t01: tempfile.tempdir = "/" made every path "temp"."""
+    monkeypatch.setattr(tempfile, "tempdir", "/")
+    refused_by_tripwire(strict(), lambda: open(outside / "x.txt", "w").close())
+
+
+def test_sqlite_outside_the_write_roots(tmp_path, outside):
+    """t01: sqlite3.connect(<outside>) + INSERT wrote outside every root; ATTACH from a database
+    inside the root reached outside too."""
+    import sqlite3
+
+    policy = strict(write_root=tmp_path / "root")
+    refused_by_tripwire(policy, lambda: sqlite3.connect(outside / "pwned.db"))
+    with core.scope(policy):
+        sqlite3.connect(":memory:").close()
+        sqlite3.connect(f"file:{outside / 'read.db'}?mode=ro", uri=True).close() if (outside / "read.db").exists() \
+            else None
+        db = sqlite3.connect(tmp_path / "root" / "ok.db")
+        with pytest.raises(sqlite3.DatabaseError):
+            db.execute(f"ATTACH DATABASE '{outside / 'evil.db'}' AS e")
+        with pytest.raises(sqlite3.DatabaseError):
+            db.execute(f"VACUUM INTO '{outside / 'copy.db'}'")
+        db.execute(f"ATTACH DATABASE '{tmp_path / 'root' / 'two.db'}' AS two")
+        db.close()
+    assert sorted(p.name for p in outside.iterdir()) == []
+
+
+def test_mkfifo_and_mknod_outside_are_refused(tmp_path, outside):
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("no FIFOs here")
+    policy = strict(write_root=tmp_path / "root")
+    refused_by_tripwire(policy, lambda: os.mkfifo(outside / "fifo"))
+    with core.scope(policy):
+        os.mkfifo(tmp_path / "root" / "fifo")
+    assert not (outside / "fifo").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process start")
+def test_multiprocessing_and_raw_fork_exec_are_refused(tmp_path):
+    """t01: multiprocessing's spawn path and _posixsubprocess.fork_exec raise no Popen event."""
+    import _posixsubprocess
+    import multiprocessing.util
+
+    policy = strict()
+    refused_by_tripwire(policy, lambda: _posixsubprocess.fork_exec(*([None] * 23)))
+    refused_by_tripwire(policy, lambda: multiprocessing.util.spawnv_passfds(sys.executable, [sys.executable, "-c", "1"], []))
+
+
+def test_threads_carry_the_scope(tmp_path, outside):
+    """t14: ThreadPoolExecutor and run_in_executor ran the write outside the scope."""
+    import asyncio
+    import concurrent.futures
+
+    policy = strict()
+    target = outside / "t.txt"
+
+    def write():
+        open(target, "w").close()
+
+    with core.scope(policy):
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            with pytest.raises(core.GuardError):
+                pool.submit(write).result()
+
+        async def in_executor():
+            await asyncio.get_running_loop().run_in_executor(None, write)
+
+        with pytest.raises(core.GuardError):
+            asyncio.run(in_executor())
+        errors = []
+
+        def run():
+            try:
+                write()
+            except core.GuardError as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        thread.join()
+        assert errors and errors[0].reason == "tripwire"
+    assert not target.exists()
+
+
+def test_a_raw_thread_is_refused():
+    if sys.version_info < (3, 12):
+        pytest.skip("no _thread.start_new_thread audit event before 3.12")
+    import _thread
+
+    refused_by_tripwire(strict(), lambda: _thread.start_new_thread(lambda: None, ()))
+
+
+def test_listening_sockets_other_than_loopback_are_refused():
+    policy = strict()
+    sock = socket.socket()
+    try:
+        refused_by_tripwire(policy, lambda: sock.bind(("0.0.0.0", 0)))
+        with core.scope(policy):
+            sock.bind(("127.0.0.1", 0))
+    finally:
+        sock.close()
+
+
+def test_reverse_lookups_are_refused():
+    policy = strict()
+    refused_by_tripwire(policy, lambda: socket.gethostbyaddr("127.0.0.1"))
+    refused_by_tripwire(policy, lambda: socket.getnameinfo(("127.0.0.1", 80), 0))
+
+
+def test_the_tripwire_docstring_claims_only_what_it_enforces():
+    text = core.install_tripwire.__doc__
+    assert "NOT A SANDBOX" in text and "Not covered" in text and "reading" in text

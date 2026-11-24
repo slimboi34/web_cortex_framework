@@ -11,10 +11,12 @@ $ acme mcp install --client claude-code --write        # a pinned, secret-free e
 $ acme doctor
 ```
 
-The framework, not the developer, supplies the dangerous parts: the outbound HTTP client, path
-handling, subprocesses, secrets, limits, the audit log and the transport defaults. Every helper
-refuses by default, every capability is declared in code and published in the manifest, and
-`webcortex check` names every bypass.
+The framework, not the developer, supplies the parts that are easy to get wrong: the outbound HTTP
+client, path handling, subprocesses, secrets, limits, the audit log and the transport defaults.
+Every helper refuses what was not declared, every capability is declared in code and published in
+the manifest, and `webcortex check` flags the common ways around the helpers (not every one: it
+reads source, it does not prove anything). What is enforced, and what is not, is listed under
+[Strict mode](#strict-mode-a-tripwire-not-a-sandbox) and [What is not protected](#what-is-not-protected).
 
 ```console
 $ webcortex new acme -t tool-server
@@ -108,17 +110,30 @@ The manifest (`acme manifest`) publishes the declaration (names, never a value):
 
 ### Strict mode: a tripwire, not a sandbox
 
-Python cannot sandbox itself. Strict mode adds a PEP 578 audit hook that, during a tool call,
-refuses (WC719) a connection to an origin the app does not declare (checked after name
-resolution, so a vendor SDK and a rebinding name are caught too), a program the app does not
-declare, and a file write outside the write roots (the process temp directory excepted). A refusal
-the tool catches and swallows still fails the call. Outside a tool call the hook costs one
-ContextVar read.
+Python cannot sandbox itself. Strict mode adds a PEP 578 audit hook (and wraps a few functions that
+raise no audit event) that, during a tool call and outside the guard's own helpers, refuses
+(WC719):
 
-What it does **not** stop: code that uses `ctypes`, a C extension that makes its own system calls,
-a child process the tool starts (it is checked when it starts, not afterwards), a thread the tool
-starts (threads do not inherit the call's scope), and anything the model is talked into doing with
-the capabilities the server does declare. For isolation, run the server in a container or under
+- a connection or UDP send to an address no declared origin covers (checked after name
+  resolution, so a vendor SDK and a rebinding name are caught), a lookup of an undeclared host,
+  every reverse lookup, and a listening socket on anything but loopback;
+- starting any program but a declared one (`subprocess`, `os.system`/`exec`/`spawn`/`fork`,
+  `multiprocessing`, a raw `fork_exec`);
+- a write, creation, rename, removal, mode change or FIFO outside the write roots and the temp
+  directory captured when strict mode starts, judged on the real path (a `dir_fd`-relative path
+  against that directory's real path), and `os.chdir`;
+- `sqlite3.connect` to a file outside the write roots, and `ATTACH` of one;
+- loading a native library.
+
+Threads the call starts (`threading.Thread`, a `ThreadPoolExecutor`, asyncio's executor) and the
+steps of a generator tool carry the call's scope. A refusal the tool catches and swallows still
+fails the call. Outside a tool call the hook costs one ContextVar read.
+
+What it does **not** stop: reading (strict mode does not limit reads; `app.files` does), C code
+that acts without an audit event (a C extension, `ctypes` after loading, writes to a descriptor
+opened before the call), functions captured before strict mode started, threads started before
+the call, whatever a permitted child process does, and anything the model is talked into doing
+with the capabilities the server does declare. For isolation, run the server in a container or under
 your platform's sandbox (a dedicated user, `sandbox-exec`, Landlock, a seccomp profile) with only
 the network and files it declares. The Rust proxy client does not pass through Python audit
 hooks; it is vetted by its own resolver.

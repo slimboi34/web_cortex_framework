@@ -96,7 +96,7 @@ def build(cls, port, tmp_path):
 
     @app.tool(read_only=True)
     def in_a_thread() -> str:
-        """A thread started in the call does not inherit its scope (documented)."""
+        """A thread started in the call inherits its scope (review round 1, decision D7)."""
         result = {}
 
         def work():
@@ -131,11 +131,21 @@ def test_strict_mode_refuses_what_the_server_does_not_declare(local_api, tmp_pat
             os.remove(outside)
 
 
-@pytest.mark.parametrize("tool", ["via_handle", "run_declared", "write_inside", "read_anything", "in_a_thread"])
+@pytest.mark.parametrize("tool", ["via_handle", "run_declared", "write_inside", "read_anything"])
 def test_strict_mode_lets_declared_things_through(local_api, tmp_path, tool):
     with MCPTestClient(build(ToolServer, local_api, tmp_path)) as mcp:
         res = mcp.call(tool)
     assert not res.is_error, res.error
+
+
+def test_a_thread_started_in_the_call_is_watched_too(local_api, tmp_path):
+    """Through 2.11's first cut a thread escaped the call's scope; the shared core now copies
+    the context into threads started inside a strict call (decision D7), so the thread's write
+    to /dev/null (outside the write roots) is refused and fails the call even though the
+    thread swallowed it."""
+    with MCPTestClient(build(ToolServer, local_api, tmp_path)) as mcp:
+        res = mcp.call("in_a_thread")
+    assert res.is_error and res.error["code"] == "WC719", res.error
 
 
 def test_a_plain_app_is_not_watched(local_api, tmp_path):

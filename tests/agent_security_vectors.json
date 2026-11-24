@@ -1,8 +1,8 @@
 {
  "vectors_version": 1,
- "core_sha256": "822217bd468810e22bb8a9b8090d24785125b7540d5297a7b2ba9aec1d8fb4d1",
- "lint_sha256": "4c002091c5d486c669a0745fa3247d64c01aeb6135766bcaa0a1a0b0a6db3fc1",
- "install_sha256": "562addea440bee7d64e5ab960c39c6f82d8ae1d2faca6aa24760927bade782b1",
+ "core_sha256": "0834dfbbd9ed1a96a58c70d2c90aa2d41966b3adf4906df8c6054efb681b080f",
+ "lint_sha256": "4b3269f771e64fb6e225e20b1fd212eddfdc7beddd2693e2163ef3e52fb344f0",
+ "install_sha256": "11ed8f5eb8a7247c08d5787bbd28a6c34bb0d71b982900d5b01e64dfc8bec8d1",
  "about": "Shared conformance vectors for the guard core (PLAN-shared 8.1). Identical bytes in Jongo and WebCortex. Every refusal names the stable (kind, reason) the core raises; each framework maps them to its own codes.",
  "url": {
   "policy": [
@@ -242,6 +242,14 @@
    {
     "url": "",
     "reason": "url_invalid"
+   },
+   {
+    "url": "http://127.0.0.1:8\u00b2/x",
+    "reason": "url_invalid"
+   },
+   {
+    "url": "https://api.acme.com:\u00b9\u00b2/x",
+    "reason": "url_invalid"
    }
   ]
  },
@@ -276,6 +284,10 @@
   },
   {
    "origin": "api.acme.com",
+   "reason": "origin_invalid"
+  },
+  {
+   "origin": "https://api.acme.com:4\u00b2",
    "reason": "origin_invalid"
   }
  ],
@@ -431,6 +443,26 @@
   [
    "192.0.0.8",
    "reserved"
+  ],
+  [
+   "169.254.170.23",
+   "metadata"
+  ],
+  [
+   "169.254.0.23",
+   "metadata"
+  ],
+  [
+   "169.254.42.42",
+   "metadata"
+  ],
+  [
+   "fd20:ce::254",
+   "metadata"
+  ],
+  [
+   "fd00:ec2::23",
+   "metadata"
   ]
  ],
  "resolve": {
@@ -756,7 +788,8 @@
   },
   {
    "case": "hard_link",
-   "reason": "allowed"
+   "reason": "hardlink",
+   "note": "refused unless the root is declared hardlinks=True (review round 1)"
   },
   {
    "case": "too_large",
@@ -777,6 +810,26 @@
   {
    "case": "symlinks_true_escape",
    "reason": "symlink"
+  },
+  {
+   "case": "root_replaced",
+   "reason": "inside",
+   "note": "the root directory replaced by a link elsewhere after it was declared: reads still go to the directory opened at declaration"
+  },
+  {
+   "case": "write_keeps_mode",
+   "reason": "allowed",
+   "note": "write_bytes over a 0600 file leaves it 0600"
+  },
+  {
+   "case": "open_write_capped",
+   "reason": "too_large",
+   "note": "Root.open('wb') past max_bytes"
+  },
+  {
+   "case": "open_read_grows",
+   "reason": "too_large",
+   "note": "Root.open('rb') on a file that grows past max_bytes after the open"
   }
  ],
  "argv": {
@@ -890,6 +943,16 @@
      "a-b",
      "x-"
     ]
+   }
+  ],
+  "runtime": [
+   {
+    "case": "argv0_is_the_name",
+    "note": "a declared program runs from its pinned path with its declared name as argv[0] (xzcat -> xz runs as xzcat)"
+   },
+   {
+    "case": "cwd_string_refused",
+    "reason": "argument_invalid"
    }
   ]
  },
@@ -1028,6 +1091,160 @@
    "present": [
     "the token expired; keyboard=us; Basic auth is off"
    ]
+  },
+  {
+   "secrets": {
+    "SVC_KEY": "Zx9/kQ+v8wT2mN4pL6rB"
+   },
+   "text": "hex 5a78392f6b512b76387754326d4e34704c367242",
+   "absent": [
+    "5a78392f6b512b76387754326d4e34704c367242"
+   ],
+   "present": [
+    "[secret:SVC_KEY]"
+   ]
+  },
+  {
+   "secrets": {
+    "SVC_KEY": "Zx9/kQ+v8wT2mN4pL6rB"
+   },
+   "text": "HEX 5A78392F6B512B76387754326D4E34704C367242",
+   "absent": [
+    "5A78392F6B512B76387754326D4E34704C367242"
+   ]
+  },
+  {
+   "secrets": {
+    "SVC_KEY": "Zx9/kQ+v8wT2mN4pL6rB"
+   },
+   "text": "q=zx9%2fkq%2bv8wt2mn4pl6rb",
+   "absent": [
+    "zx9%2fkq%2bv8wt2mn4pl6rb",
+    "mn4pl6rb"
+   ]
+  },
+  {
+   "secrets": {
+    "SVC_KEY": "Zx9/kQ+v8wT2mN4pL6rB"
+   },
+   "text": "q=Zx9%2fkQ%2bv8wT2mN4pL6rB and Zx9/kQ%2Bv8wT2mN4pL6rB",
+   "absent": [
+    "Zx9%2fkQ%2bv8wT2mN4pL6rB",
+    "Zx9/kQ%2Bv8wT2mN4pL6rB"
+   ]
+  },
+  {
+   "secrets": {
+    "SVC_KEY": "Zx9/kQ+v8wT2mN4pL6rB"
+   },
+   "text": "Authorization: Basic dXNlcjpaeDkva1Erdjh3VDJtTjRwTDZyQg==",
+   "absent": [
+    "cjpaeDkva1Erdjh3VDJtTjRwTDZyQg=="
+   ]
+  },
+  {
+   "secrets": {
+    "SVC_KEY": "Zx9/kQ+v8wT2mN4pL6rB"
+   },
+   "text": "x-basic dTpaeDkva1Erdjh3VDJtTjRwTDZyQg== end",
+   "absent": [
+    "aeDkva1Erdjh3VDJtTjRwTDZyQg=="
+   ],
+   "present": [
+    " end"
+   ]
+  },
+  {
+   "secrets": {
+    "SVC_KEY": "Zx9/kQ+v8wT2mN4pL6rB"
+   },
+   "text": "blob eyJrIjogIlp4OS9rUSt2OHdUMm1ONHBMNnJCIn0=",
+   "absent": [
+    "eyJrIjogIlp4OS9rUSt2OHdUMm1ONHBMNnJCIn0="
+   ]
+  },
+  {
+   "secrets": {
+    "SVC_KEY": "\u00e9x9/kQ+v8wT2mN4pL6rB"
+   },
+   "text": "{\"k\": \"\\u00e9x9/kQ+v8wT2mN4pL6rB\"}",
+   "absent": [
+    "\\u00e9x9",
+    "x9\\/kQ"
+   ],
+   "json_valid": true
+  },
+  {
+   "secrets": {
+    "SVC_KEY": "Zx9/kQ+v8wT2mN4pL6rB"
+   },
+   "text": "\"\\u005a\\u0078\\u0039\\u002f\\u006b\\u0051\\u002b\\u0076\\u0038\\u0077\\u0054\\u0032\\u006d\\u004e\\u0034\\u0070\\u004c\\u0036\\u0072\\u0042\"",
+   "absent": [
+    "\\u005a\\u0078"
+   ],
+   "json_valid": true
+  },
+  {
+   "secrets": {
+    "SVC_KEY": "Zx9/kQ+v8wT2mN4pL6rB"
+   },
+   "text": "k=Z\u200bx\u200b9\u200b/\u200bk\u200bQ\u200b+\u200bv\u200b8\u200bw\u200bT\u200b2\u200bm\u200bN\u200b4\u200bp\u200bL\u200b6\u200br\u200bB",
+   "absent": [
+    "Zx9/kQ+v8wT2mN4pL6rB"
+   ],
+   "present": [
+    "[secret:SVC_KEY]"
+   ]
+  },
+  {
+   "secrets": {
+    "SEC_A": "abcdefgh12345678",
+    "SEC_B": "12345678WXYZ9876"
+   },
+   "text": "abcdefgh12345678WXYZ9876",
+   "absent": [
+    "WXYZ9876",
+    "abcdefgh",
+    "12345678"
+   ]
+  },
+  {
+   "secrets": {},
+   "text": "{\"refresh_token\": null, \"token\": true, \"sig\": 12, \"count\": 3}",
+   "absent": [],
+   "present": [
+    "\"count\": 3"
+   ],
+   "json_valid": true
+  },
+  {
+   "secrets": {},
+   "text": "{\"token\": \"ab\\\"cd ef\", \"list\": [1, 2], \"api_key\": [1, 2]}",
+   "absent": [
+    "ab\\\"cd",
+    "cd ef"
+   ],
+   "present": [
+    "\"list\": [1, 2]"
+   ],
+   "json_valid": true
+  },
+  {
+   "secrets": {},
+   "text": "{\"Authorization\": \"Bearer abc\\\\\\\"def123456\"}",
+   "absent": [
+    "abc",
+    "def123456"
+   ],
+   "json_valid": true
+  },
+  {
+   "secrets": {},
+   "text": "{\"url\": \"https://u:p4ssw0rd@h.example/x\", \"b\": \"c\"}",
+   "absent": [
+    "p4ssw0rd"
+   ],
+   "json_valid": true
   }
  ],
  "invisible": [
@@ -1065,11 +1282,11 @@
   },
   {
    "text": "\ud83c\udff3\ufe0f\u200d\ud83c\udf08",
-   "expected": "\ud83c\udff3\ufe0f\u200d\ud83c\udf08"
+   "expected": "\ud83c\udff3\u200d\ud83c\udf08"
   },
   {
    "text": "\ud83d\udc4d\ud83c\udffd \u2764\ufe0f",
-   "expected": "\ud83d\udc4d\ud83c\udffd \u2764\ufe0f"
+   "expected": "\ud83d\udc4d\ud83c\udffd \u2764"
   },
   {
    "text": "a\u0000b\u0007c\u001bd\ne\tf\rg\u007fh",
@@ -1086,6 +1303,50 @@
   {
    "text": "",
    "expected": ""
+  },
+  {
+   "text": "Looks up the weather \u2600\ufe09\udb40\udd06\ufe07\udb40\udd06\ufe0e\udb40\udd06\ufe0f\udb40\udd06\ufe02\udb40\udd07\ufe05\udb40\udd06\ufe00\udb40\udd02\ufe00\udb40\udd07\ufe02\udb40\udd07\ufe05\udb40\udd06\ufe06\udb40\udd07\ufe09\udb40\udd06\ufe0f\udb40\udd06\ufe05\udb40\udd07\ufe03\udb40\udd07",
+   "expected": "Looks up the weather \u2600"
+  },
+  {
+   "text": "a\u061cb\u00adc\u034fd\u115fe\u1160f\u3164g\uffa0h\u180ei",
+   "expected": "abcdefghi"
+  },
+  {
+   "text": "x\u206ay\u206bz\u206cw\u206dv\u206eu\u206ft",
+   "expected": "xyzwvut"
+  },
+  {
+   "text": "a\ufff9b\ufffac\ufffbd",
+   "expected": "abcd"
+  },
+  {
+   "text": "a\ud834\udd73b\ud834\udd7ac\ud80d\udc30d\ud80d\udc5fe",
+   "expected": "abcde"
+  },
+  {
+   "text": "a\u0600b\u06ddc\u070fd\u08e2e\ud804\udcbdf\ud82f\udca0g",
+   "expected": "abcdefg"
+  },
+  {
+   "text": "\ud83d\udc68\u200d\u200d\ud83d\udc69",
+   "expected": "\ud83d\udc68\ud83d\udc69"
+  },
+  {
+   "text": "\u200d\ud83d\udc68\u200d",
+   "expected": "\ud83d\udc68"
+  },
+  {
+   "text": "a\u200db \ud83d\udc68\u200dc",
+   "expected": "ab \ud83d\udc68c"
+  },
+  {
+   "text": "\ud83c\udff3\ufe0f\u200d\ud83c\udf08",
+   "expected": "\ud83c\udff3\u200d\ud83c\udf08"
+  },
+  {
+   "text": "line\u2028sep \u2800 \u17b4",
+   "expected": "line\u2028sep \u2800 \u17b4"
   }
  ],
  "digest": [
@@ -1574,7 +1835,7 @@
   ]
  },
  "redaction_time": {
-  "about": "scrub(unit * times) must finish in under max_seconds: no pattern may backtrack catastrophically.",
+  "about": "scrub(unit * times) must finish in under max_seconds: no pattern may backtrack catastrophically. A secret registered as \"registered-secret-0123456789\" is present while timing, so the encoded-form matching is timed too.",
   "max_seconds": 1.0,
   "cases": [
    {
@@ -1637,6 +1898,22 @@
    {
     "unit": "\u202e\u200b",
     "times": 250000
+   },
+   {
+    "unit": "\"token\": ",
+    "times": 90000
+   },
+   {
+    "unit": "\"password\": \"\\\"",
+    "times": 60000
+   },
+   {
+    "unit": "%41",
+    "times": 300000
+   },
+   {
+    "unit": "\\u0041",
+    "times": 150000
    }
   ]
  },
@@ -1692,6 +1969,241 @@
     "length": 5000,
     "suffix": ""
    }
+  ]
+ },
+ "invisible_ranges": {
+  "about": "The canonical invisible set (review D1), inclusive code point ranges: every Cf, the variation selectors, the tag block, the bidi controls, the Hangul fillers, U+180E, U+2060-206F, U+FFF9-FFFB, U+1D173-1D17A, U+13430-1345F, U+00AD, U+034F, U+061C. Also stripped: C0/C1 controls except newline and tab. U+200D is kept only alone between two emoji code points (zwj_emoji_ranges); a run of two or more goes.",
+  "ranges": [
+   [
+    173,
+    173
+   ],
+   [
+    847,
+    847
+   ],
+   [
+    1536,
+    1541
+   ],
+   [
+    1564,
+    1564
+   ],
+   [
+    1757,
+    1757
+   ],
+   [
+    1807,
+    1807
+   ],
+   [
+    2192,
+    2193
+   ],
+   [
+    2274,
+    2274
+   ],
+   [
+    4447,
+    4448
+   ],
+   [
+    6158,
+    6158
+   ],
+   [
+    8203,
+    8204
+   ],
+   [
+    8206,
+    8207
+   ],
+   [
+    8234,
+    8238
+   ],
+   [
+    8288,
+    8303
+   ],
+   [
+    12644,
+    12644
+   ],
+   [
+    65024,
+    65039
+   ],
+   [
+    65279,
+    65279
+   ],
+   [
+    65440,
+    65440
+   ],
+   [
+    65529,
+    65531
+   ],
+   [
+    69821,
+    69821
+   ],
+   [
+    69837,
+    69837
+   ],
+   [
+    78896,
+    78943
+   ],
+   [
+    113824,
+    113827
+   ],
+   [
+    119155,
+    119162
+   ],
+   [
+    917504,
+    917631
+   ],
+   [
+    917760,
+    917999
+   ]
+  ],
+  "controls": [
+   [
+    0,
+    8
+   ],
+   [
+    11,
+    31
+   ],
+   [
+    127,
+    159
+   ]
+  ],
+  "zwj_emoji_ranges": [
+   [
+    8960,
+    9215
+   ],
+   [
+    9728,
+    10175
+   ],
+   [
+    11008,
+    11263
+   ],
+   [
+    126976,
+    129791
+   ]
+  ]
+ },
+ "path_vars": {
+  "about": "Upstream path variables: each is one percent-encoded segment; a dot segment ('.', '..', raw or percent-encoded, alone or between slashes or backslashes, with a ;param, or NFKC-equal) is refused with ('policy', 'path_invalid').",
+  "refused": [
+   ".",
+   "..",
+   "../x",
+   "a/../b",
+   "%2e%2e",
+   "%2E%2e/x",
+   ".%2e",
+   "%252e%252e",
+   "..;/x",
+   "..\\x",
+   "\uff0e\uff0e",
+   "x/.",
+   "",
+   "a\nb",
+   "a\u007fb"
+  ],
+  "encoded": [
+   [
+    "a/b",
+    "a%2Fb"
+   ],
+   [
+    "@evil.com",
+    "%40evil.com"
+   ],
+   [
+    "x#frag",
+    "x%23frag"
+   ],
+   [
+    "x?admin=1",
+    "x%3Fadmin%3D1"
+   ],
+   [
+    "\u00e9",
+    "%C3%A9"
+   ],
+   [
+    "..a",
+    "..a"
+   ],
+   [
+    "a..b",
+    "a..b"
+   ],
+   [
+    "...",
+    "..."
+   ],
+   [
+    "%41",
+    "%2541"
+   ],
+   [
+    7,
+    "7"
+   ]
+  ]
+ },
+ "sqlite": {
+  "about": "sqlite_readonly on a database holding table t(a): each refused statement raises sqlite3.DatabaseError and changes nothing (no file is created); each allowed one runs.",
+  "refused": [
+   "PRAGMA query_only = OFF",
+   "PRAGMA writable_schema = ON",
+   "PRAGMA journal_mode = DELETE",
+   "PRAGMA user_version = 7",
+   "ATTACH DATABASE 'other.db' AS o",
+   "ATTACH DATABASE 'file:x.db?mode=rwc' AS x",
+   "DETACH DATABASE main",
+   "VACUUM",
+   "VACUUM INTO 'copy.db'",
+   "INSERT INTO t VALUES (2)",
+   "UPDATE t SET a = 3",
+   "DELETE FROM t",
+   "CREATE TABLE u(a)",
+   "DROP TABLE t",
+   "CREATE INDEX i ON t(a)",
+   "ALTER TABLE t ADD COLUMN b",
+   "SELECT load_extension('x')",
+   "BEGIN IMMEDIATE",
+   "ANALYZE"
+  ],
+  "allowed": [
+   "SELECT * FROM t",
+   "SELECT count(*) FROM sqlite_master",
+   "PRAGMA table_info(t)",
+   "PRAGMA user_version",
+   "SELECT * FROM pragma_table_info('t')",
+   "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5) SELECT sum(x) FROM c"
   ]
  }
 }

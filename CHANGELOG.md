@@ -165,8 +165,8 @@ Changed comes first: items 18 to 22 change what an existing app's tools return o
   call a PEP 578 audit hook refuses a connection, a program or a file write the app does not declare,
   even when the code bypasses the helpers (WC719); a refusal the tool swallows still fails the call.
   It is a tripwire, not a sandbox: ctypes, a C extension or a child process can step around it, and
-  the Rust proxy client is not watched (it is vetted by its own resolver). Threads a tool starts do
-  not inherit the scope.
+  the Rust proxy client is not watched (it is vetted by its own resolver). Threads a tool starts
+  carry the call's scope. What it covers is listed in docs/tool-servers.md.
 - **The audit log**: `WebCortex(audit=PATH)` / `--audit-log` / `WEBCORTEX_AUDIT_LOG` writes one
   JSON line per tool call, resource read and prompt get on an agent surface (the shared contract's
   `"audit": 1` record: surface, principal, target, argument digest and keys, outcome, code,
@@ -209,6 +209,15 @@ Changed comes first: items 18 to 22 change what an existing app's tools return o
 
 ### Security
 
+- **Review round 1, shared guard (Jongo 6850327, re-synced byte for byte).** The tripwire covers
+  reverse lookups, binds, `os.chdir`, `dir_fd` paths, `sqlite3`, raw `fork_exec` and native
+  libraries, and threads started in a call carry its scope. `app.files` refuses hard-linked files
+  unless `hardlinks=True` (WC708), holds the root open and caps open streams. Dot-segment path
+  variables are refused (WC722). There are new lints WC755 (a model's value before `--` in a
+  program's arguments) and WC756 (an unparsable file), and installs write through no symlinked
+  directory. In Rust, the invisible set is the canonical D1 set, the redactor matches the shared
+  vectors (forms, JSON-safe masks, timings), and proxy path values are encoded exactly as Python's
+  `quote(safe="")` (`@`, `:`, `=` and the rest now percent-encoded).
 - **Review round 1, tool execution.** A timed-out tool body keeps its concurrency slot until it
   returns (Python cannot be stopped), so `tool_max_concurrent` bounds running code. The WC203
   answer says it may still be running and is retryable only for read-only or idempotent tools.

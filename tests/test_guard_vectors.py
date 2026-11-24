@@ -129,6 +129,8 @@ def test_redaction(case):
         assert text in shown, (text, shown)
     if case.get("limit"):
         assert len(shown) <= case["limit"]
+    if case.get("json_valid"):
+        json.loads(shown)   # masking JSON text leaves valid JSON
 
 
 @pytest.mark.parametrize("case", VECTORS["redaction"], ids=lambda c: c["text"][:40])
@@ -168,6 +170,9 @@ def test_every_runtime_vector_has_a_test():
         assert f'"{case["case"]}"' in http_tests, f"no test for the redirect vector {case['case']}"
     for case in VECTORS["path_runtime"]:
         assert f'"{case["case"]}"' in fs_tests, f"no test for the path vector {case['case']}"
+    proc_tests = (here / "test_guard_proc.py").read_text(encoding="utf-8")
+    for case in VECTORS["argv"]["runtime"]:
+        assert f'"{case["case"]}"' in proc_tests, f"no test for the argv vector {case['case']}"
 
 
 @pytest.mark.parametrize("case", VECTORS["redaction_time"]["cases"], ids=lambda c: f"{c['unit'][:20]}x{c['times']}")
@@ -191,3 +196,92 @@ def test_a_long_secret_is_masked_whole(case):
         assert "pw12345" not in shown
     else:
         assert case["char"] * 16 not in shown, shown[:200]
+
+
+# -- review round 1 -----------------------------------------------------------------------------
+
+def _in_ranges(code, ranges):
+    return any(lo <= code <= hi for lo, hi in ranges)
+
+
+def test_the_invisible_set_is_the_shared_one():
+    shared = VECTORS["invisible_ranges"]
+    assert [list(r) for r in core.INVISIBLE_RANGES] == shared["ranges"]
+    assert [list(r) for r in core.EMOJI_RANGES] == shared["zwj_emoji_ranges"]
+
+
+def test_the_invisible_set_covers_every_format_character():
+    """Derived from unicodedata: every Cf (except U+200D, handled on its own) is in the set, and
+    every code point in the set is a Cf, a variation selector, a filler or one the set names."""
+    import unicodedata
+
+    ranges = VECTORS["invisible_ranges"]["ranges"]
+    named = [(0xFE00, 0xFE0F), (0xE0100, 0xE01EF), (0xE0000, 0xE007F), (0x115F, 0x1160), (0x3164, 0x3164),
+             (0xFFA0, 0xFFA0), (0x180E, 0x180E), (0x2060, 0x206F), (0xFFF9, 0xFFFB), (0x1D173, 0x1D17A),
+             (0x13430, 0x1345F), (0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C)]
+    for code in range(0x110000):
+        char = chr(code)
+        category = unicodedata.category(char)
+        inside = _in_ranges(code, ranges)
+        if category == "Cf" and code != 0x200D:
+            assert inside, f"U+{code:04X} is a format character the set misses"
+        if inside:
+            assert category in ("Cf", "Cn") or _in_ranges(code, named), f"U+{code:04X} ({category}) is in the set"
+        if inside or (category == "Cc" and char not in "\n\t"):
+            assert core.strip_invisible("a" + char + "b") == "ab", f"U+{code:04X}"
+
+
+def test_the_lint_uses_the_same_invisible_set():
+    from webcortex.guard import _lint
+
+    if hasattr(_lint, "INVISIBLE_RANGES"):
+        assert [list(r) for r in _lint.INVISIBLE_RANGES] == VECTORS["invisible_ranges"]["ranges"]
+
+
+@pytest.mark.parametrize("value", VECTORS["path_vars"]["refused"], ids=lambda v: repr(v)[:30])
+def test_path_var_refused(value):
+    with pytest.raises(core.GuardError) as caught:
+        core._segment("v", value)
+    assert (caught.value.kind, caught.value.reason) == ("policy", "path_invalid")
+
+
+@pytest.mark.parametrize("value, expected", VECTORS["path_vars"]["encoded"], ids=lambda v: repr(v)[:30])
+def test_path_var_encoded(value, expected):
+    assert core._segment("v", value) == expected
+
+
+@pytest.fixture
+def sqlite_root(tmp_path):
+    import sqlite3
+
+    base = tmp_path / "db"
+    base.mkdir()
+    connection = sqlite3.connect(base / "app.db")
+    connection.execute("CREATE TABLE t(a)")
+    connection.execute("INSERT INTO t VALUES (1)")
+    connection.commit()
+    connection.close()
+    return core.Root("db", base)
+
+
+@pytest.mark.parametrize("sql", VECTORS["sqlite"]["refused"])
+def test_sqlite_refused(sqlite_root, sql, monkeypatch):
+    import sqlite3
+
+    monkeypatch.chdir(sqlite_root.path)
+    before = sorted(__import__("os").listdir(sqlite_root.path))
+    connection = core.sqlite_readonly(sqlite_root, "app.db")
+    with pytest.raises(sqlite3.DatabaseError):
+        connection.execute(sql).fetchall()
+    connection.close()
+    assert sorted(__import__("os").listdir(sqlite_root.path)) == before
+    check = sqlite3.connect(Path(sqlite_root.path) / "app.db")
+    assert check.execute("SELECT a FROM t").fetchall() == [(1,)]
+    check.close()
+
+
+@pytest.mark.parametrize("sql", VECTORS["sqlite"]["allowed"])
+def test_sqlite_allowed(sqlite_root, sql):
+    connection = core.sqlite_readonly(sqlite_root, "app.db")
+    connection.execute(sql).fetchall()
+    connection.close()

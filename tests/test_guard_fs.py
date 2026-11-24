@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import socket
+import stat
 import threading
 
 import pytest
@@ -202,13 +203,21 @@ def test_missing(tree):
 
 @posix
 def test_hard_link(tree):
-    """vector "hard_link": documented as allowed (a hard link is the same file, not a pointer)."""
+    """vector "hard_link": a file with more than one link is refused (one may be outside the root:
+    review round 1, FINDINGS-guard 6), for reads, appends and truncating opens alike, unless the
+    root opts in with hardlinks=True. A refused "w" open doesn't empty the outside file."""
     root, outside = tree
     try:
         os.link(outside / "secret.txt", root / "hard.txt")
     except OSError:
         pytest.skip("hard links unsupported here")
-    assert core.Root("data", root).read_text("hard.txt") == "top secret outside the root"
+    data = core.Root("data", root, write=True)
+    assert refused(data.read_text, "hard.txt").reason == "hardlink"
+    assert refused(data.open, "hard.txt", "a").reason == "hardlink"
+    assert refused(data.open, "hard.txt", "w").reason == "hardlink"
+    assert refused(data.resolve, "hard.txt").reason == "hardlink"
+    assert (outside / "secret.txt").read_text() == "top secret outside the root"
+    assert core.Root("data", root, hardlinks=True).read_text("hard.txt") == "top secret outside the root"
 
 
 def test_too_large(tree):
@@ -312,7 +321,90 @@ def test_sqlite_readonly(tree):
     db.close()
     connection = core.sqlite_readonly(core.Root("data", root), "app.sqlite3")
     assert connection.execute("SELECT x FROM t").fetchall() == [(1,)]
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(sqlite3.DatabaseError):
         connection.execute("INSERT INTO t VALUES (2)")
     connection.close()
     assert refused(core.sqlite_readonly, core.Root("data", root), "../x.db").reason == "path_refused"
+
+
+# -- review round 1 (FINDINGS-guard 6, wc-exec 6) ------------------------------------------------
+
+@pytest.mark.skipif(os.name != "posix", reason="the root is held open on POSIX")
+def test_root_replaced_by_a_link(tree, tmp_path):
+    """vector "root_replaced": the root directory replaced by a link elsewhere after declaration;
+    reads still go to the directory opened then, and resolve() (a path) is refused."""
+    root, outside = tree
+    data = core.Root("data", root)
+    (outside / "notes.txt").write_text("ESCAPED", encoding="utf-8")
+    root.rename(tmp_path / "moved")
+    root.symlink_to(outside)
+    assert data.read_text("notes.txt") == "inside"
+    assert refused(data.resolve, "notes.txt").reason == "symlink"
+
+
+def test_write_keeps_mode(tree):
+    """vector "write_keeps_mode": an overwrite keeps a 0600 file 0600 (it was 0644 after)."""
+    root, _ = tree
+    secret = root / "key.txt"
+    secret.write_text("old", encoding="utf-8")
+    os.chmod(secret, 0o600)
+    core.Root("data", root, write=True).write_text("key.txt", "new")
+    assert secret.read_text(encoding="utf-8") == "new"
+    if os.name == "posix":
+        assert stat.S_IMODE(os.stat(secret).st_mode) == 0o600
+
+
+def test_open_write_capped(tree):
+    """vector "open_write_capped": a stream from open("wb"/"ab"/"w") stops at max_bytes."""
+    root, _ = tree
+    data = core.Root("data", root, write=True, max_bytes=100)
+    with pytest.raises(core.GuardError) as caught:
+        with data.open("out.bin", "wb") as stream:
+            stream.write(b"x" * 100)
+            stream.write(b"y")
+    assert caught.value.reason == "too_large"
+    assert (root / "out.bin").stat().st_size <= 100
+    (root / "log.txt").write_text("a" * 90, encoding="utf-8")
+    with pytest.raises(core.GuardError):
+        with data.open("log.txt", "a") as stream:
+            stream.write("b" * 20)
+    with pytest.raises(core.GuardError):
+        with data.open("text.txt", "w") as stream:
+            stream.write("z" * 200)
+
+
+def test_open_read_grows(tree):
+    """vector "open_read_grows": a file small at the open, grown past max_bytes before the read."""
+    root, _ = tree
+    (root / "grow.bin").write_bytes(b"x" * 10)
+    data = core.Root("data", root, max_bytes=100)
+    stream = data.open("grow.bin", "rb")
+    (root / "grow.bin").write_bytes(b"x" * 1000)
+    with pytest.raises(core.GuardError) as caught:
+        stream.read()
+    stream.close()
+    assert caught.value.reason == "too_large"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX links")
+def test_sqlite_readonly_checks_the_file_it_opened(tree, monkeypatch):
+    """The database is checked after connecting: a link swapped in between the root's walk and
+    sqlite's open is refused (sqlite resolves links, so its file would be outside)."""
+    import sqlite3
+
+    root, outside = tree
+    for where in (root / "app.db", outside / "other.db"):
+        db = sqlite3.connect(where)
+        db.execute("CREATE TABLE t (x)")
+        db.commit()
+        db.close()
+    data = core.Root("data", root)
+    real_check = data._check_path
+
+    def swap():
+        (root / "app.db").unlink()
+        (root / "app.db").symlink_to(outside / "other.db")
+        return real_check()
+
+    monkeypatch.setattr(data, "_check_path", swap)
+    assert refused(core.sqlite_readonly, data, "app.db").reason == "symlink"

@@ -717,6 +717,28 @@ Rust units in `hygiene.rs` and `http.rs`.
 - `--text` output dropped the untrusted marker. It now starts with `[untrusted: ...]`, and
   `--raw` prints the notice on stderr.
 
+**Review round 1 (2.11): the shared guard, re-synced.** The shared core, lint engine, install
+emitters and vectors are Jongo's review-round-1 re-freeze (6850327), byte-identical. Changes:
+- **Tripwire:** it also judges reverse lookups, binds, `os.chdir`, `dir_fd` paths, `sqlite3`,
+  raw `fork_exec` and native libraries. The temp directory is fixed when strict mode starts.
+  Threads started in a call carry its scope.
+- **Root:** hard links are refused unless `hardlinks=True` (WC708). The root is held as an open
+  directory. Open streams are capped.
+- **Program:** argv[0] is the declared name.
+- **Upstream:** dot-segment path variables are refused (WC722). Every header that carries a secret
+  is dropped on an origin change.
+- **sqlite:** read-only sqlite has an authorizer.
+- **Lints:** new WC755 (a model's value reaches a program before `--`) and WC756 (a file the lint
+  can't parse). The walk is non-recursive.
+- **Install:** writes go through no symlinked directory.
+
+The Rust side follows the same vectors:
+- the D1 invisible set (`hygiene.rs`, tested against `invisible_ranges`);
+- the redactor's forms, JSON-safe masks and timings (the `redaction*` vectors);
+- path variables (`path_vars`), with `@ : = & + , $ ! ' ( ) *` now encoded as Python's
+  `quote(safe="")` does;
+- the new metadata addresses.
+
 **Log output cannot stop a server (2.11).** The raw-socket fuzz of `mcp serve --http` found that
 every log line was written on the request's own thread, so once stdout or stderr was a pipe nobody
 read (a harness that never drains it), a few hundred unauthenticated requests (one refusal line

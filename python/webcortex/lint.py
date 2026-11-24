@@ -27,8 +27,9 @@ RULE_CODES = {
     "shell": "WC740", "net_bypass": "WC741", "path_taint": "WC742", "sql_string": "WC743", "unsafe_eval": "WC744",
     "secret_env": "WC745", "stdout": "WC746", "description": "WC747", "read_only_writes": "WC748",
     "open_world": "WC749", "lock": "WC750", "pin": "WC751", "passthrough": "WC752", "undeclared": "WC753",
+    "program_args": "WC755", "unparsed": "WC756",
 }
-PROBLEM_CODES = frozenset({"WC740", "WC743", "WC744", "WC746", "WC752"})
+PROBLEM_CODES = frozenset({"WC740", "WC743", "WC744", "WC746", "WC752", "WC755", "WC756"})
 CONFIG_DECORATORS = {"tool": ["tool"], "resource": ["mcp_resource", "resource"], "prompt": ["mcp_prompt", "prompt"]}
 
 

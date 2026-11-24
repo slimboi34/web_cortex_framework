@@ -163,13 +163,16 @@ It never prints; its value (and its base64 and URL-encoded forms) is scrubbed fr
 and logs; the manifest, install entries and `doctor` name it, never its value. Missing, shorter
 than `min_length` or a placeholder: the call that needs it fails with `WC106` (exit 8).
 
-### `app.files(name, path, *, write=False, max_bytes=1_048_576, symlinks=False, create=False) -> guard.Root`
+### `app.files(name, path, *, write=False, max_bytes=1_048_576, symlinks=False, create=False, hardlinks=False) -> guard.Root`
 
 A directory tools may use by name: `read_text`, `read_bytes`, `write_text`, `write_bytes`, `list`,
 `exists`, `open`, `resolve`. Names are relative: `..`, absolute paths, drives, streams, `~` and
 reserved device names are `WC707`. Opened one component at a time without following links
 (`WC708`; `symlinks=True` follows links that stay inside), regular files only, up to `max_bytes`
-(`WC709`), read-only unless `write=True` (`WC710`). `create=True` makes the directory (0700).
+(`WC709`; an open stream and a file that grows while read too), read-only unless `write=True`
+(`WC710`; an overwrite keeps the file's mode). A file with other hard links is `WC708` unless
+`hardlinks=True` (it may be a file outside the root). The root is held open from the start, so
+replacing the directory later does not redirect it. `create=True` makes the directory (0700).
 
 ### `app.program(name, path=None) -> guard.Program`
 
@@ -180,9 +183,10 @@ environment, its process group killed at the timeout, and capped output (`WC712`
 ### `app.capabilities(*, strict=None)`
 
 `strict=True` adds the strict-mode tripwire (a Python audit hook): during a tool call a connection,
-program or file write the app does not declare is refused with `WC719`, even when the code bypasses
-the helpers. It is a tripwire, not a sandbox (ctypes, a C extension or a child process can step
-around it). Default: strict on a `ToolServer`, helpers-only on a plain app. Called once.
+lookup, listener, program, file write or sqlite file the app does not declare is refused with
+`WC719`, in the common ways code goes around the helpers ([the list](tool-servers.md#strict-mode-a-tripwire-not-a-sandbox)).
+It is a tripwire, not a sandbox: C code without an audit event, ctypes and what a permitted child
+process does step around it. Default: strict on a `ToolServer`, helpers-only on a plain app. Called once.
 
 ### `app.proxy(method, path, *, upstream, rewrite=None, **opts)`
 

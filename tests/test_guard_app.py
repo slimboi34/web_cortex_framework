@@ -153,10 +153,14 @@ def test_a_symlink_out_of_the_root_is_refused(app):
 def test_the_upstream_handle_works_and_sends_the_token_only_to_its_origin(app, upstream):
     _, log, other_port = upstream
     with MCPTestClient(app) as mcp:
-        res = mcp.call("get_issue", issue_id="../admin")
+        res = mcp.call("get_issue", issue_id="a/admin")
         assert not res.is_error, res.error
+        # A dot segment is refused outright (review round 1, decision D5), never sent encoded.
+        dots = mcp.call("get_issue", issue_id="../admin")
+        assert dots.is_error and dots.error["code"] == "WC722"
         assert mcp.call("fetch", path="/moved").error_code == "WC703"
-    assert log[0]["path"] == "/v1/issues/..%2Fadmin", "a path variable is one encoded segment"
+    assert log[0]["path"] == "/v1/issues/a%2Fadmin", "a path variable is one encoded segment"
+    assert len([e for e in log if "admin" in e["path"]]) == 1, "the dot-segment call sent nothing"
     assert log[0]["authorization"] == f"Bearer {TOKEN}"
     assert not [e for e in log if e["port"] == other_port], "the redirect target got a request"
 

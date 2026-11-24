@@ -893,22 +893,24 @@ class WebCortex:
         return secret
 
     def files(self, name: str, path: Any, *, write: bool = False, max_bytes: int = 1_048_576,
-              symlinks: bool = False, create: bool = False) -> _guard.Root:
+              symlinks: bool = False, create: bool = False, hardlinks: bool = False) -> _guard.Root:
         """A directory tools may use, by name: ``data = app.files("data",
         "~/acme-data")``, then ``data.read_text("notes/today.md")``.
 
         Names are relative (no ``..``, no absolute paths) and opened one
         component at a time without following links, regular files only, up to
-        ``max_bytes``. Read-only unless ``write=True``. ``symlinks=True``
-        follows links whose every hop stays inside. ``create=True`` makes the
-        directory (0700) if it is missing.
+        ``max_bytes`` (open streams too, and a file that grows while read).
+        Read-only unless ``write=True``. ``symlinks=True`` follows links whose
+        every hop stays inside. A file with other hard links is refused unless
+        ``hardlinks=True`` (it may be a file outside the root). ``create=True``
+        makes the directory (0700) if it is missing.
         """
         self._declaring("app.files()")
         if name in self._policy.roots:
             raise ValueError(f"app.files({name!r}) is declared twice")
         try:
             root = _guard.Root(name, path, write=write, max_bytes=_positive_int("files", "max_bytes", max_bytes),
-                               symlinks=symlinks, create=create)
+                               symlinks=symlinks, create=create, hardlinks=hardlinks)
         except _guard.GuardError as e:
             raise ValueError(f"app.files: {e.message}") from None
         self._policy.roots[name] = root
