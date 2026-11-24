@@ -79,6 +79,7 @@ pub struct App {
     /// client): no control plane, so nobody could halt it. Permanently
     /// halted, and actuators are left out of its tool lists.
     in_process: bool,
+    mcp_in_flight: McpInFlight,
 }
 
 /// Why an in-process app refuses actuators: the emergency stop that governs
@@ -110,7 +111,14 @@ pub fn load_templates(manifest: &Manifest) -> Result<Option<Templates>, String> 
 pub enum Reply {
     Full(WebCortexResponse),
     File { head: WebCortexResponse, file: std::fs::File, len: u64 },
+    /// A body produced as it goes (MCP's SSE response): frames arrive on
+    /// `rx`, and `task`, which produces them, is aborted if the client leaves.
+    Stream { head: WebCortexResponse, rx: tokio::sync::mpsc::Receiver<bytes::Bytes>, task: tokio::task::AbortHandle },
 }
+
+/// MCP calls a legacy client may cancel with `notifications/cancelled`, by
+/// (principal id, JSON-RPC id), so one caller cannot cancel another's.
+pub type McpInFlight = Mutex<HashMap<(String, String), tokio::task::AbortHandle>>;
 
 /// Most runs waiting on a human at once, across every caller.
 const MAX_APPROVALS: usize = 1000;
@@ -299,7 +307,13 @@ impl App {
             recorder,
             tracer,
             in_process: false,
+            mcp_in_flight: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// MCP calls over HTTP that their (authenticated) caller may cancel.
+    pub fn mcp_in_flight(&self) -> &McpInFlight {
+        &self.mcp_in_flight
     }
 
     /// This app, for an in-process surface: halted for good (a release does
@@ -1208,6 +1222,9 @@ impl App {
             Err(e) => return Ok(WebCortexResponse::coded(400, "WC313", e)),
         };
 
+        // A surface caller that asked for progress (MCP progressToken) hears
+        // about each step of a run it started at the edge, never a nested one.
+        let progress = if req.depth == 0 { crate::surface::current_progress() } else { None };
         let opts = RunOptions {
             depth: req.depth,
             budget: req.budget.clone(),
@@ -1215,6 +1232,7 @@ impl App {
             reset_session,
             images,
             events: None,
+            progress,
             traceparent: if req.trace.is_none() { req.headers.get("traceparent").cloned() } else { None },
             trace: req.trace.clone(),
         };

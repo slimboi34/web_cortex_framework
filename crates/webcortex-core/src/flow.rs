@@ -48,6 +48,21 @@ pub async fn run(
 
     let mut records: Vec<StepRecord> = Vec::new();
     let mut status = "completed";
+    // Progress for a surface caller that asked, at the edge only: the step
+    // index and the step's tool name.
+    let progress = if depth == 0 { crate::surface::current_progress() } else { None };
+    let total = match &def.kind {
+        FlowKind::Pipeline { steps } => steps.len(),
+        FlowKind::Parallel { branches, .. } => branches.len(),
+        FlowKind::Route { .. } => 1,
+    };
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let report = |tool: &str| {
+        if let Some(sink) = &progress {
+            let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            sink.send(n as f64, Some(total.max(n) as f64), format!("step {n}: {tool}"));
+        }
+    };
 
     let output = match &def.kind {
         FlowKind::Pipeline { steps } => {
@@ -60,6 +75,7 @@ pub async fn run(
                     break;
                 }
                 let (rec, result) = call_step(app, step, &value, &input, &actor, depth, &budget, span).await;
+                report(&step.tool);
                 records.push(rec);
                 value = match result {
                     Ok(v) => v,
@@ -83,9 +99,12 @@ pub async fn run(
             Value::Null
         }
         FlowKind::Parallel { branches, merge } => {
-            let futures = branches
-                .iter()
-                .map(|b| call_step(app, b, &input, &input, &actor, depth, &budget, span));
+            let (input_ref, actor_ref, budget_ref, report_ref) = (&input, &actor, &budget, &report);
+            let futures = branches.iter().map(|b| async move {
+                let out = call_step(app, b, input_ref, input_ref, actor_ref, depth, budget_ref, span).await;
+                report_ref(&b.tool);
+                out
+            });
             let results = futures::future::join_all(futures).await;
             let mut outputs = Vec::with_capacity(results.len());
             let mut first_err = None;
@@ -144,6 +163,7 @@ pub async fn run(
                 }
             };
             let (rec, result) = call_step(app, step, &input, &input, &actor, depth, &budget, span).await;
+            report(&step.tool);
             records.push(rec);
             match result {
                 Ok(v) => v,

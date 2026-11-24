@@ -330,7 +330,11 @@ impl PyBridge for PythonBridge {
             trace,
             limit,
             caller,
-        );
+        )
+        // A run started at the edge of a surface call (depth 1: the
+        // behaviour's own calls are one deeper than its route) reports
+        // `ctx.progress` to the caller that asked; nested runs never do.
+        .with_progress(if depth == 1 { webcortex_core::surface::current_progress() } else { None });
         // Admitted here, without attaching: past the cap it is refused at once
         // with the WC215 text the Python dispatcher made.
         let admitted = dispatch::submit_behaviour(&self.dispatch, def.handler as usize, ctx, input, tx);

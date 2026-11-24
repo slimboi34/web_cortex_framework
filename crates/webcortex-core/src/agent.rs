@@ -288,6 +288,9 @@ pub struct RunOptions {
     /// Receives `{"type": "step", …}` as each step happens, for a client that
     /// wants to watch the run rather than wait for it (the agent WebSocket).
     pub events: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
+    /// Receives each step as MCP progress (its number of `max_steps`, and its
+    /// tool's name), synchronously, so every update precedes the result.
+    pub progress: Option<crate::surface::ProgressSink>,
     /// The span this run is a child of, when it was started inside a traced
     /// request tree (see [`crate::trace`]). `None` starts a new trace.
     pub trace: Option<crate::trace::TraceCtx>,
@@ -386,6 +389,7 @@ struct RunState {
     turn_start: usize,
     /// Where step events go, and how many steps have been sent.
     events: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
+    progress: Option<crate::surface::ProgressSink>,
     emitted: usize,
     /// What this run's own model calls cost at the declared prices; `None`
     /// once any of them used an unpriced model (never reported as free).
@@ -405,11 +409,22 @@ impl RunState {
     /// Send every step not yet sent. A closed receiver is not an error: the
     /// client went away, and the run still finishes and is still recorded.
     fn emit(&mut self) {
+        let start = self.emitted.min(self.steps.len());
         if let Some(tx) = &self.events {
-            for step in &self.steps[self.emitted.min(self.steps.len())..] {
+            for step in &self.steps[start..] {
                 let _ = tx.send(json!({
                     "type": "step", "run_id": self.run_id, "agent": self.def.name, "step": step,
                 }));
+            }
+        }
+        if let Some(sink) = &self.progress {
+            let max = self.entry.max_steps.unwrap_or(12) as usize;
+            for (i, step) in self.steps[start..].iter().enumerate() {
+                let n = start + i + 1;
+                let what = step.tool.clone().unwrap_or_else(|| {
+                    serde_json::to_value(step.kind).ok().and_then(|k| k.as_str().map(|k| k.replace('_', " "))).unwrap_or_default()
+                });
+                sink.send(n as f64, Some(max.max(n) as f64), format!("step {n}: {what}"));
             }
         }
         self.emitted = self.steps.len();
@@ -567,6 +582,7 @@ impl AgentRuntime {
             session_rev,
             turn_start,
             events: opts.events,
+            progress: opts.progress,
             emitted: 0,
             cost_usd: Some(0.0),
             span,

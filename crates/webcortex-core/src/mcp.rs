@@ -226,6 +226,44 @@ pub async fn handle_message(app: &App, msg: Value, conn: &Conn<'_>) -> Option<Va
     one(app, msg, conn, &mut calls).await.map(|(v, _)| v)
 }
 
+/// Whether an HTTP POST should be answered as SSE: one `tools/call` with a
+/// `progressToken`, from a client whose `Accept` lists `text/event-stream`,
+/// of a tool that runs a model loop (agent, behaviour, flow), and otherwise
+/// a request this server will answer normally (era and headers in order).
+pub fn wants_stream(app: &App, body: &[u8], headers: &BTreeMap<String, String>) -> bool {
+    let accepts = headers.get("accept").is_some_and(|a| a.to_ascii_lowercase().contains("text/event-stream"));
+    if !accepts {
+        return false;
+    }
+    let Ok(msg) = serde_json::from_slice::<Value>(body) else { return false };
+    if msg.get("method").and_then(|m| m.as_str()) != Some("tools/call") || request_id_of(&msg).is_none() {
+        return false;
+    }
+    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+    let token = params.get("_meta").and_then(|m| m.get("progressToken"));
+    if !token.is_some_and(|t| t.is_string() || t.is_i64() || t.is_u64()) {
+        return false;
+    }
+    let Some(route) = params.get("name").and_then(|n| n.as_str()).and_then(|n| app.route_for_tool(n)) else {
+        return false;
+    };
+    if !crate::surface::runs_a_model_loop(route) {
+        return false;
+    }
+    match era::detect("tools/call", &params) {
+        Ok(Era::Modern) => era::check_headers(headers, "tools/call", &params).is_ok(),
+        Ok(Era::Legacy) => true,
+        Err(_) => false,
+    }
+}
+
+/// The JSON-RPC id of a single `tools/call` body, as a key.
+pub fn call_id(body: &[u8]) -> Option<String> {
+    let msg: Value = serde_json::from_slice(body).ok()?;
+    (msg.get("method")?.as_str()? == "tools/call").then_some(())?;
+    request_id_of(&msg).map(|id| id.to_string())
+}
+
 /// The id of a request message, when it is one this server would answer.
 pub fn request_id_of(msg: &Value) -> Option<Value> {
     let obj = msg.as_object()?;
@@ -254,8 +292,19 @@ async fn one(app: &App, req: Value, conn: &Conn<'_>, calls: &mut usize) -> Optio
     };
 
     let Some(id) = id else {
-        // A notification: `notifications/cancelled` is handled by the
-        // transport that owns the in-flight call; nothing else needs a reaction.
+        // A notification. Over HTTP, `notifications/cancelled` stops a call
+        // the same authenticated caller started (stdio handles its own);
+        // nothing else needs a reaction.
+        if method == "notifications/cancelled"
+            && conn.surface == Surface::McpHttp
+            && !conn.caller.is_anonymous()
+            && let Some(rid) = obj.get("params").and_then(|p| p.get("requestId"))
+        {
+            let key = (conn.caller.id.clone(), rid.to_string());
+            if let Some(task) = app.mcp_in_flight().lock().unwrap_or_else(|p| p.into_inner()).remove(&key) {
+                task.abort();
+            }
+        }
         tracing::debug!(method, "mcp notification");
         return None;
     };

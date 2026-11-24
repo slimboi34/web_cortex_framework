@@ -442,6 +442,18 @@ pub struct OutBody {
 enum Source {
     Bytes(Bytes),
     File { file: tokio::fs::File, buf: Vec<u8> },
+    /// Frames as they are produced; the producing task is aborted when the
+    /// body is dropped (the client left), so the call stops.
+    Stream { rx: tokio::sync::mpsc::Receiver<Bytes>, _task: AbortOnDrop },
+}
+
+/// Aborts a task when dropped.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl OutBody {
@@ -455,6 +467,11 @@ impl OutBody {
             source: Source::File { file: tokio::fs::File::from_std(file), buf: Vec::new() },
             sending: None,
         }
+    }
+
+    /// A body of unknown length, sent frame by frame as `rx` yields them.
+    fn stream(rx: tokio::sync::mpsc::Receiver<Bytes>, task: tokio::task::AbortHandle) -> Self {
+        Self { remaining: u64::MAX, source: Source::Stream { rx, _task: AbortOnDrop(task) }, sending: None }
     }
 
     /// Hold the connection's send clock until the body is done.
@@ -489,8 +506,32 @@ impl hyper::body::Body for OutBody {
             this.sending = None;
             return Poll::Ready(None);
         }
+        if let Source::Stream { rx, .. } = &mut this.source {
+            return match rx.poll_recv(cx) {
+                Poll::Ready(Some(frame)) => {
+                    if let Some(s) = &this.sending {
+                        s.progress();
+                    }
+                    Poll::Ready(Some(Ok(hyper::body::Frame::data(frame))))
+                }
+                Poll::Ready(None) => {
+                    this.remaining = 0;
+                    this.sending = None;
+                    Poll::Ready(None)
+                }
+                // Polled, so the client is taking what is sent; the wait is
+                // the producer's. Keep-alive frames cover a long wait.
+                Poll::Pending => {
+                    if let Some(s) = &this.sending {
+                        s.progress();
+                    }
+                    Poll::Pending
+                }
+            };
+        }
         let want = BODY_CHUNK.min(usize::try_from(this.remaining).unwrap_or(BODY_CHUNK));
         let chunk = match &mut this.source {
+            Source::Stream { .. } => return Poll::Ready(None),
             Source::Bytes(bytes) => bytes.split_to(want.min(bytes.len())),
             Source::File { file, buf } => {
                 buf.resize(want, 0);
@@ -518,6 +559,9 @@ impl hyper::body::Body for OutBody {
     }
 
     fn size_hint(&self) -> hyper::body::SizeHint {
+        if matches!(self.source, Source::Stream { .. }) {
+            return hyper::body::SizeHint::default();
+        }
         hyper::body::SizeHint::with_exact(self.remaining)
     }
 }
@@ -683,8 +727,9 @@ async fn handle(app: Arc<App>, req: Request<Incoming>, client_ip: String) -> Res
         }
     };
     let (mut res, mut file) = match reply {
-        Reply::Full(res) => (res, None),
-        Reply::File { head, file, len } => (head, Some((file, len))),
+        Reply::Full(res) => (res, Body::None),
+        Reply::File { head, file, len } => (head, Body::File(file, len)),
+        Reply::Stream { head, rx, task } => (head, Body::Stream(rx, task)),
     };
 
     strip_framing_headers(&mut res);
@@ -702,7 +747,7 @@ async fn handle(app: Arc<App>, req: Request<Incoming>, client_ip: String) -> Res
             "handler produced a response that cannot be sent; returning 500"
         );
         res = WebCortexResponse::coded(500, "WC001", format!("the handler's response could not be sent: {problem}"));
-        file = None;
+        file = Body::None;
     }
 
     // Applied on every exit path, including errors and rejections. The id is
@@ -924,8 +969,13 @@ async fn route_request(
     };
 
     let mut reply = if let Some(rest) = control {
-        let mcp = McpRequest { headers: &headers, rate_key: app.rate_limiter.is_some().then(|| rate_key.clone()) };
-        Reply::Full(control_plane(app, &method, rest, &body, &principal, request_id, mcp).await)
+        let rate_key = app.rate_limiter.is_some().then(|| rate_key.clone());
+        if rest == "/mcp" && method == "POST" {
+            mcp_post(app, body, headers, principal, request_id, rate_key).await
+        } else {
+            let mcp = McpRequest { headers: &headers, rate_key };
+            Reply::Full(control_plane(app, &method, rest, &body, &principal, request_id, mcp).await)
+        }
     } else {
         let timeout = std::time::Duration::from_secs(secs);
         // The run a request starts writes its trace id here, so a 504 can
@@ -957,7 +1007,9 @@ async fn route_request(
     };
 
     match &mut reply {
-        Reply::Full(res) | Reply::File { head: res, .. } => finish_cors(app, res, origin.as_deref()),
+        Reply::Full(res) | Reply::File { head: res, .. } | Reply::Stream { head: res, .. } => {
+            finish_cors(app, res, origin.as_deref())
+        }
     }
     (reply, principal_id)
 }
@@ -1209,6 +1261,129 @@ async fn drain(body: &mut Incoming) {
 /// Everything except `/health` requires the `webcortex:admin` scope when any
 /// authentication is configured. An open MCP endpoint is an open door to every
 /// tool in the app.
+/// `POST {control}/mcp`. A `tools/call` that asked for progress, from a
+/// client that accepts `text/event-stream`, of an agent, behaviour or flow,
+/// is answered as SSE: progress notifications, then the result, with a
+/// keep-alive comment inside the send-stall window; the client closing the
+/// stream aborts the call. A `tools/call` from an authenticated caller runs as
+/// its own task, so a legacy `notifications/cancelled` from that caller can
+/// stop it. Everything else is one JSON answer.
+async fn mcp_post(
+    app: &Arc<App>,
+    body: Bytes,
+    headers: std::collections::BTreeMap<String, String>,
+    principal: Principal,
+    request_id: &str,
+    rate_key: Option<String>,
+) -> Reply {
+    if mcp::wants_stream(app, &body, &headers) {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+        let app = app.clone();
+        let request_id = request_id.to_string();
+        let every = header_read_timeout(app.manifest.server.request_timeout_secs)
+            .div_f64(3.0)
+            .min(std::time::Duration::from_secs(15))
+            .max(std::time::Duration::from_millis(200));
+        let task = tokio::spawn(async move {
+            let progress_tx = tx.clone();
+            let factory = move |token: &serde_json::Value| {
+                let (token, tx) = (token.clone(), progress_tx.clone());
+                Some(crate::surface::ProgressSink::new(move |p| {
+                    // Best effort: a client not reading loses progress, not the result.
+                    let _ = tx.try_send(sse_frame(&crate::surface::progress_notification(&token, &p)));
+                }))
+            };
+            let conn = mcp::Conn {
+                caller: &principal,
+                surface: crate::surface::Surface::McpHttp,
+                request_id: &request_id,
+                headers: Some(&headers),
+                rate_key,
+                prepaid: true,
+                progress: Some(&factory),
+            };
+            let work = Box::pin(mcp::process(&app, &body, &conn));
+            tokio::pin!(work);
+            let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+            let answer = loop {
+                tokio::select! {
+                    answer = &mut work => break answer,
+                    _ = tick.tick() => {
+                        if tx.send(Bytes::from_static(b": keep-alive\n\n")).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            };
+            if let Some(v) = answer.body {
+                let _ = tx.send(sse_frame(&v)).await;
+            }
+        });
+        let head = WebCortexResponse {
+            status: 200,
+            headers: vec![
+                ("content-type".into(), "text/event-stream".into()),
+                ("cache-control".into(), "no-cache".into()),
+                ("x-accel-buffering".into(), "no".into()),
+            ],
+            body: Bytes::new(),
+        };
+        return Reply::Stream { head, rx, task: task.abort_handle() };
+    }
+
+    let conn_parts = (principal, headers, request_id.to_string(), rate_key);
+    let cancel_key = mcp::call_id(&body)
+        .filter(|_| !conn_parts.0.is_anonymous())
+        .map(|id| (conn_parts.0.id.clone(), id));
+    let Some(key) = cancel_key else {
+        let (principal, headers, request_id, rate_key) = &conn_parts;
+        let conn = mcp::Conn {
+            caller: principal,
+            surface: crate::surface::Surface::McpHttp,
+            request_id,
+            headers: Some(headers),
+            rate_key: rate_key.clone(),
+            prepaid: true,
+            progress: None,
+        };
+        return Reply::Full(Box::pin(mcp::handle_http(app, &body, &conn)).await);
+    };
+    let task_app = app.clone();
+    let task = tokio::spawn(async move {
+        let (principal, headers, request_id, rate_key) = conn_parts;
+        let conn = mcp::Conn {
+            caller: &principal,
+            surface: crate::surface::Surface::McpHttp,
+            request_id: &request_id,
+            headers: Some(&headers),
+            rate_key,
+            prepaid: true,
+            progress: None,
+        };
+        Box::pin(mcp::handle_http(&task_app, &body, &conn)).await
+    });
+    app.mcp_in_flight().lock().unwrap_or_else(|p| p.into_inner()).insert(key.clone(), task.abort_handle());
+    // Dropped with this request (the client left): the call stops too.
+    let guard = AbortOnDrop(task.abort_handle());
+    let outcome = task.await;
+    drop(guard); // aborting a finished task does nothing
+    app.mcp_in_flight().lock().unwrap_or_else(|p| p.into_inner()).remove(&key);
+    Reply::Full(match outcome {
+        Ok(res) => res,
+        // Cancelled by its caller: no answer is owed (202, empty).
+        Err(e) if e.is_cancelled() => WebCortexResponse { status: 202, headers: vec![], body: Bytes::new() },
+        Err(_) => WebCortexResponse::coded(500, "WC001", "internal error"),
+    })
+}
+
+/// One JSON-RPC message as an SSE event.
+fn sse_frame(msg: &serde_json::Value) -> Bytes {
+    let mut out = b"event: message\ndata: ".to_vec();
+    out.extend(serde_json::to_vec(msg).unwrap_or_default());
+    out.extend_from_slice(b"\n\n");
+    Bytes::from(out)
+}
+
 /// What the MCP endpoint needs from the HTTP request beyond the body.
 struct McpRequest<'a> {
     headers: &'a std::collections::BTreeMap<String, String>,
@@ -1516,14 +1691,22 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     "non-string panic payload".to_string()
 }
 
-fn to_hyper(res: WebCortexResponse, file: Option<(std::fs::File, u64)>) -> Response<OutBody> {
+/// Where a response's body comes from, beyond the bytes in the response.
+enum Body {
+    None,
+    File(std::fs::File, u64),
+    Stream(tokio::sync::mpsc::Receiver<Bytes>, tokio::task::AbortHandle),
+}
+
+fn to_hyper(res: WebCortexResponse, source: Body) -> Response<OutBody> {
     let mut builder = Response::builder().status(res.status);
     for (k, v) in &res.headers {
         builder = builder.header(k.as_str(), v.as_str());
     }
-    let body = match file {
-        Some((file, len)) => OutBody::file(file, len),
-        None => OutBody::bytes(res.body),
+    let body = match source {
+        Body::File(file, len) => OutBody::file(file, len),
+        Body::Stream(rx, task) => OutBody::stream(rx, task),
+        Body::None => OutBody::bytes(res.body),
     };
     builder.body(body).unwrap_or_else(|e| {
         Response::builder()

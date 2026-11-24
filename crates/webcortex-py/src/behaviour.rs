@@ -112,6 +112,9 @@ pub struct BehaviourContext {
     caller: tokio::sync::watch::Receiver<()>,
 
     trace: Mutex<Vec<TraceEntry>>,
+    /// Where `ctx.progress(...)` goes: set only for a run an MCP caller
+    /// started at the edge and asked progress of.
+    progress: Option<webcortex_core::surface::ProgressSink>,
 }
 
 #[derive(Clone)]
@@ -180,7 +183,14 @@ impl BehaviourContext {
             limit,
             caller,
             trace: Mutex::new(Vec::new()),
+            progress: None,
         }
+    }
+
+    /// Report `ctx.progress(...)` to this sink.
+    pub fn with_progress(mut self, sink: Option<webcortex_core::surface::ProgressSink>) -> Self {
+        self.progress = sink;
+        self
     }
 
     /// Wait on the runtime for `work`, from this worker thread, but only for
@@ -985,6 +995,16 @@ impl BehaviourContext {
             "{message}"
         );
         self.record("log", message, serde_json::Value::Null, 0);
+    }
+
+    /// Tell an MCP caller how far along the run is: `done` of `total`, and a
+    /// short message (keep runtime data out of it). A no-op unless the caller
+    /// asked for progress; `done` must increase, smaller values are dropped.
+    #[pyo3(signature = (done, total = None, message = ""))]
+    fn progress(&self, done: f64, total: Option<f64>, message: &str) {
+        if let Some(sink) = &self.progress {
+            sink.send(done, total, message);
+        }
     }
 
     /// Stop the behaviour deliberately, with a reason recorded in the trace.
