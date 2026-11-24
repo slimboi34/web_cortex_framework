@@ -151,6 +151,12 @@ code, capability, duration and output size. Argument values are written only for
 `audit_args="redacted"`, cleaned like a result. Never a secret, never a result body. The file is
 created 0600 and appended to. See [MCP server](mcp.md#the-audit-log).
 
+Not yet recorded: the requests a tool makes through an `app.upstream(...)` handle (the record's
+optional `upstream` list in the shared shape). The record says which tool ran, with which
+arguments' digest, and how it ended; what it fetched is in the upstream's own logs. Written to
+`-`, the log shares stderr's writer and drops records under a flood (counted); a file keeps them
+all.
+
 ## Serving
 
 ```console

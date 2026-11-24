@@ -646,8 +646,10 @@ to build MCP servers and agent CLIs for other systems. Threats, highest first, a
 processes, threads a tool starts); a malicious dependency runs with the server's authority; no
 framework can stop a model obeying text it was shown; Windows file checks are lexical plus a
 real-path check before and after the open; under a flood, log lines about refused requests are
-budgeted and may be dropped (counted and reported), so the log is not a complete record of them.
-Run untrusted servers in a container or an OS sandbox.
+budgeted and may be dropped (counted and reported), so the log is not a complete record of them;
+the audit log does not yet list the requests a tool made through its upstream handle (the
+record's optional `upstream` list), only that the tool ran and how it ended. Run untrusted servers
+in a container or an OS sandbox.
 
 **Log output cannot stop a server (2.11).** The raw-socket fuzz of `mcp serve --http` found that
 every log line was written on the request's own thread, so once stdout or stderr was a pipe nobody

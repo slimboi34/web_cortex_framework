@@ -252,6 +252,9 @@ Changed comes first: items 18 to 22 change what an existing app's tools return o
 - An app with no authentication answers a request that carries an API key with 401 (WC603), as
   every route does; the official SDK reports that as a generic HTTP error.
 - Typed parameters are still converted, not validated (`strict_params` deferred).
+- The audit log does not yet list the requests a tool made through an `app.upstream(...)` handle
+  (the shared record's optional `upstream` list): the handle runs in Python and the record is
+  written by the runtime, which do not share the call's id yet.
 - An integer outside the 64-bit range in a JSON argument or body crosses the Rust core as a
   float (serde_json without arbitrary precision), on every surface; send such values as strings.
 - The Windows code paths (stdio OS handles, closed pipes) are covered by a new CI job and were
