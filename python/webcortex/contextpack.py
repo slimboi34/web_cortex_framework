@@ -60,7 +60,7 @@ app.watch("dock_watch", device="dock", agent="inspector", input="Anything unsafe
 # python client (stdlib): from webcortex.client import DeviceConnection, subscribe, AgentSocket
 
 # models: tiers and providers (prefix picks the wire format: ollama/, openai/, anthropic/, <provider>/)
-app.models(default="claude-opus-5", fast="claude-haiku-4-5-20251001", local="ollama/qwen3.5:9b")
+app.models(default="claude-opus-5", fast="claude-haiku-4-5", local="ollama/qwen3.5:9b")
 app.provider("groq", base_url="https://api.groq.com/openai/v1", api_key_env="GROQ_API_KEY")
 app.pricing("claude-opus-5", input_per_mtok=..., output_per_mtok=...)
 

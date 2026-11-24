@@ -11,7 +11,7 @@ made. WebCortex gives each a declaration.
 ```python
 app.models(
     default="claude-opus-5",
-    fast="claude-haiku-4-5-20251001",
+    fast="claude-haiku-4-5",
     local="ollama/qwen3.5:9b",
 )
 ```
@@ -90,8 +90,10 @@ app.models(fast="ollama/qwen3.5:9b")
 
 That is the whole setup. Structured output (`ctx.ask(schema=...)`, flow
 routing) is requested through a forced tool call, which hosted providers
-honour; smaller local models often answer in text instead, so the runtime
-recovers JSON from prose and code fences before reporting a failure. In
+honour (the newest Claude models are asked instead; see
+[Claude models](#claude-models)); smaller local models often answer in text
+instead, so the runtime recovers JSON from prose and code fences before
+reporting a failure. In
 practice a 9B model is a dependable classifier, and running fifty
 classification leaves on it costs nothing.
 
@@ -111,6 +113,94 @@ camera frame in about a second. The Anthropic provider ignores the setting.
 An app that declares agents but sets no hosted key still boots; a run that
 needs a missing key fails with a message naming the variable, and everything
 else keeps serving.
+
+---
+
+## Claude models
+
+The current lineup, by its Claude API IDs (verified against the Claude docs' models overview,
+November 2026):
+
+| Model | ID | Notes |
+|---|---|---|
+| Claude Fable 5.2 | `claude-fable-5-2` | demanding reasoning and long-horizon agentic work |
+| Claude Opus 5.5 | `claude-opus-5-5` | the default recommendation for most workloads |
+| Claude Sonnet 5.5 | `claude-sonnet-5-5` | speed and intelligence |
+| Claude Haiku 5.5 | `claude-haiku-5-5` | high-volume classification, extraction and routing |
+
+Claude Mythos 5.2 and 5.1 (`claude-mythos-5-2`, `claude-mythos-5-1`) are limited availability.
+Earlier models keep working by their IDs (`claude-opus-5`, `claude-sonnet-5`, `claude-haiku-4-5`,
+…). The built-in `fast` alias is `claude-haiku-4-5`, the undated alias of the dated
+`claude-haiku-4-5-20251001` it named through 2.10: the same model. WebCortex keeps no model
+list beyond the one fact below, and no prices.
+
+**Forced tool use.** Opus 5.5, Sonnet 5.5, Fable 5.1/5.2 and Mythos 5.1/5.2 refuse a forced
+`tool_choice` with a 400. Structured output (`output=`, `ctx.ask(schema=...)`, a flow's
+classifier) forces a tool, so on those models the runtime asks instead: `tool_choice: auto`, an
+instruction, `strict: true` when the schema allows it, one more ask if the model answers in text,
+then `WC324`. A model that answers a forced call with that 400 and is not on the list is retried
+unforced and remembered. See [Structured output](structured-output.md#models-that-refuse-forced-tool-use).
+
+**Sampling parameters.** Opus 4.7 and later, Sonnet 5 and later, Fable and Mythos accept only the
+default sampling: `temperature`, `top_p` and `top_k` are a 400 on every call. `webcortex check`
+warns (`model.sampling_rejected`) when an agent or behaviour sets one for such a model.
+
+### Refusals and server-side fallback
+
+The Fable, Opus 5/5.5, Sonnet 5.5 and Haiku 5.5 models can decline a request: an HTTP 200 with
+`stop_reason: "refusal"` and a `stop_details.category` (`cyber`, `bio`, `frontier_llm`,
+`reasoning_extraction`, `general_harms`). The runtime never takes a refusal for an answer: an
+agent run fails with `WC323` and the category in its last step's error, `ctx.ask` raises
+(`e.code == "WC323"`, `e.category`), and a refused flow classifier fails the flow. Its tokens are
+still charged.
+
+On the Claude API the request can be retried on a recommended model by the API itself. That
+needs a beta header and a body field, which an agent sends with `betas=` and `options=`:
+
+```python
+app.agent(
+    "desk",
+    model="claude-opus-5-5",
+    betas=["server-side-fallback-2026-07-01"],
+    options={"fallbacks": "default"},
+)
+```
+
+`fallbacks: "default"` lets the API pick the fallback by refusal category; the explicit form is
+`options={"fallbacks": [{"model": "claude-opus-4-8"}]}`. The answer then comes from the fallback
+model; the ledger still files the call under the model the agent named, and every attempt in
+`usage.iterations`, the declined one included, is charged to the budget. The `fallback` block the
+API puts in the content is replayed where it appeared, as the API requires. Haiku 5.5 has no
+server-side fallback.
+
+`betas` is a list of beta names sent as the `anthropic-beta` header, for any Anthropic beta (a
+compaction or task-budget beta works the same way, with its body fields in `options`). It is
+refused at boot on an agent whose model another provider serves, each name must be `[a-z0-9-]`
+(so no value can break out of the header), it is part of a cassette's fingerprint, and
+`GET /_webcortex/agents` lists it.
+
+### The API version
+
+The Anthropic provider sends `anthropic-version: 2023-06-01`. API version `2026-10-21` exists;
+WebCortex reads its responses the same way, but it refuses `temperature`, `top_p` and `top_k` on
+every model, even at their defaults, so moving the default would turn every app that sets
+`temperature=` into a stream of 400s. It is opt-in:
+
+```bash
+export WEBCORTEX_ANTHROPIC_VERSION=2026-10-21     # the built-in provider
+```
+
+```python
+app.provider("gw", base_url="https://gateway.example", kind="anthropic",
+             api_key_env="GW_KEY", api_version="2026-10-21")   # one declared provider
+```
+
+A declared provider without `api_version` follows the environment variable. A value that is not
+`YYYY-MM-DD` is refused: at declaration for `api_version=`, and on every call (`WC101`, and by
+`webcortex doctor`) for the variable. Under `2026-10-21` a call that would send a sampling
+parameter fails before it is sent, with `WC101` naming the agent. Its other Messages changes (no
+`document` block in an assistant turn, no `citations` on user text) concern blocks WebCortex
+never writes.
 
 ---
 

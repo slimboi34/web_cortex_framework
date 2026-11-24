@@ -389,6 +389,12 @@ What 2.8 adds to the surface, and how each piece is bounded.
   tool list. Options come from the app's source, never from a request. They are sent to
   the provider as written: do not put a secret in one, since they are part of the
   manifest.
+- **Anthropic betas cannot inject headers.** An agent's `betas` (2.11) become the
+  `anthropic-beta` header. Each name must match `[a-z0-9-]{1,64}`: checked at declaration
+  in Python, again by `Manifest::validate` at boot, and again by the provider before the
+  header is set, so no value can end the header or add another (an `x-api-key`, say).
+  `betas` on an agent whose model another provider serves is a boot error, so they never
+  reach a non-Anthropic endpoint. They come from the app's source, never from a request.
 - **Structured output is validated in the runtime**, not trusted from the provider. The
   validator is a subset of JSON Schema and ignores `pattern`, `format` and `$ref`; do not
   rely on those keywords as a security control on an agent's answer.

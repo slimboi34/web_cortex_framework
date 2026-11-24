@@ -396,7 +396,7 @@ U+2029 come out as `\uXXXX`, and it returns a safe string. **Never generate
 
 ```python
 app.models(**aliases)                      # e.g. default=..., fast=..., local="ollama/qwen3.5:9b"
-app.provider(name, *, base_url, kind="openai", api_key_env=None, options=None)
+app.provider(name, *, base_url, kind="openai", api_key_env=None, options=None, api_version=None)
 app.request_options(provider, /, **options)   # extra request-body fields per provider (§8c); provider is positional-only
 app.pricing(model, *, input_per_mtok, output_per_mtok,
             cache_read_per_mtok=0.0, cache_write_per_mtok=0.0)
@@ -411,9 +411,27 @@ wire formats exist — Anthropic Messages and OpenAI Chat Completions — and
 layer.** The spend ledger groups by the resolved name, so `fast` shows up as
 whatever it pointed at.
 
-`temperature` is sent only when an agent or behaviour sets it: Claude Opus 5,
-Opus 4.7/4.8 and Sonnet 5 reject sampling parameters with a 400. Nothing in the
-runtime sets one for you — compaction, flow routing and `evolve` included.
+`temperature` is sent only when an agent or behaviour sets it: Claude Opus 4.7
+and later, Sonnet 5 and later, Fable and Mythos reject sampling parameters with a
+400 (`provider::rejects_sampling`; `webcortex check` warns, `model.sampling_rejected`).
+Nothing in the runtime sets one for you — compaction, flow routing and `evolve` included.
+
+**Anthropic API version and betas (2.11).** `AnthropicProvider` sends
+`anthropic-version: 2023-06-01` (`ANTHROPIC_VERSION`). `2026-10-21` is opt-in
+(`WEBCORTEX_ANTHROPIC_VERSION`, or `api_version=` on a `kind="anthropic"` provider,
+`ProviderDef.api_version`), because it refuses `temperature`/`top_p`/`top_k` on every
+model; under it the provider refuses such a call before sending (`WC101`). An unusable
+env value makes every call through the built-in provider (`anthropic_error` in the
+registry) and through a declared one without its own `api_version` (`Unavailable`) fail
+with `WC101`. `AgentDef.betas` (`app.agent(betas=[...])`) is sent as `anthropic-beta`;
+each token is `[a-z0-9-]{1,64}` (`provider::beta_problem`, checked in Python, in
+`Manifest::validate` and before the header is set), an agent whose model another
+provider serves may not set any (`ModelsConfig::speaks_anthropic`), and betas join the
+cassette fingerprint only when set. Do not add per-beta logic: a beta is a header plus
+whatever body fields `options` carries (refusal fallback is
+`betas=["server-side-fallback-2026-07-01"], options={"fallbacks": "default"}`).
+`parse_anthropic` sums `usage.iterations` when present (every fallback/compaction
+attempt is billed).
 `max_tokens` (default 16,000) caps thinking and answer together.
 `reasoning` (`none` | `low` | `medium` | `high`, default unset) is sent as
 `reasoning_effort` on the OpenAI wire format only; `none` is what stops a
@@ -556,7 +574,7 @@ app.agent(name, *, model="default", system="", tools=(), handoffs=(), context=()
           expose_at=None, scopes=(), expose_scopes=None, temperature=None, reasoning=None,
           max_tokens=16_000, cache=True, context_window=None,
           tool_result_limit=16_384, compact_with=None, keep_recent=6,
-          max_images=4, tool=True, output=None, options=None) -> None
+          max_images=4, tool=True, output=None, options=None, betas=None) -> None
 ```
 
 `tools` names routes that were declared with `tool=True` — including other
@@ -787,6 +805,26 @@ dataclass, a `TypedDict` or a schema dict; its top-level type must be `"object"`
   conforming JSON (`recover_json`); failing that the model is corrected and the next call
   **forces** the tool (`force_final`). After `MAX_OUTPUT_REPAIRS` (2) corrections the run is
   `failed` with `WC318`;
+- **models that refuse forcing (2.11).** `provider::FORCED_TOOL_REFUSED_BY` (Opus 5.5,
+  Sonnet 5.5, Fable/Mythos 5.1/5.2) plus any model that answered a forced call with
+  `tool_choice: type "tool" and "any" are not supported` (`learned_unforceable`, process
+  lifetime, retried unforced at once). `AnthropicProvider::complete` sends those
+  `tool_choice: auto`, a second system block (after the cached one) telling the model to
+  call the tool, and `strict: true` on the forced tool when `strict_compatible(schema)`
+  (a conservative reading of the strict subset; a schema the API refuses under strict is
+  resent without it and remembered), and sets `ProviderResponse::unforced`. The
+  `CompletionRequest` is unchanged, so cassette fingerprints are too. Callers: a forced
+  step whose response `skipped_unforced(FINAL_TOOL)` fails the run with `WC324` (it was
+  already re-asked by the correction), and prose on such a step is never `recover_json`ed;
+  `ctx.ask` and a flow's `choose` re-ask once (`correction_turns` +
+  `provider::call_the_tool_now`) and then fail with `WC324`;
+- **refusals.** `stop_reason: "refusal"` → `StopReason::Refusal` + `ProviderResponse::refusal`
+  (category, explanation). The agent loop charges it, records a model step with `WC323`
+  and the category, keeps none of the refused output and fails the run; compaction, `ctx.ask`
+  (`code`, `category` on the error), flows (502 `WC323`) and `evolve` treat it as an
+  error. `model_context_window_exceeded` → `StopReason::ContextWindow`: cut off like
+  `max_tokens` (status `max_tokens`) with code `WC325`. `pause_turn` cannot arise (no
+  server tools: `tools` is reserved), so it stays `Other`;
 - `flow::unwrap_output` hands the next step `data` rather than `output` when a run has it.
 
 `schema.rs` is a deliberate subset of JSON Schema (the keywords `schema.py` emits, plus

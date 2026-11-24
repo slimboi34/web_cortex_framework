@@ -384,6 +384,36 @@ The tool returned a value its declared output schema does not allow, so the valu
 
 The tool may destroy something and this run cannot ask (no terminal). Pass --yes to run it, or --dry-run to see what it would do. Declare destructive=False on a tool that only adds or reads.
 
+### WC323 — Model refused {#wc323}
+
+*agent · HTTP 502*
+
+The model declined the request (Anthropic stop_reason "refusal"); the step's error names the policy category, and nothing it produced was used. Reword the request, or retry on another model: on the Claude API, betas=["server-side-fallback-2026-07-01"] with options={"fallbacks": "default"} lets the API retry on a recommended model. A reasoning_extraction refusal means a prompt or schema asks the model to write out its reasoning; ask for a short explanation instead.
+
+A refusal is never taken for an answer: an agent run is `failed` with the category in its last step's
+`error` (`model "claude-fable-5-2" refused to answer (WC323, category cyber): …`), nothing the
+model sent with it is kept in the session, `ctx.ask` raises a `RuntimeError` with `code` and `category`, and a
+flow whose classifier refused answers 502 with this code. See
+[Models](models.md#refusals-and-server-side-fallback).
+
+### WC324 — Model did not call the required tool {#wc324}
+
+*agent · HTTP 502*
+
+Structured output needs the answer as a tool call. This model does not accept a forced tool_choice, so it was asked with tool_choice auto and an instruction, answered in text, was asked once more, and answered in text again. Say in the system prompt that the answer goes through the tool, simplify the schema, or use a model that accepts forced tool use.
+
+Raised for an agent's `output=`, `ctx.ask(schema=...)` and a flow's classifier on Claude Opus 5.5,
+Sonnet 5.5, Fable 5.1/5.2 and Mythos 5.1/5.2 (or any model that answered a forced call with the
+API's 400). See [Structured output](structured-output.md#models-that-refuse-forced-tool-use).
+
+### WC325 — Response filled the context window {#wc325}
+
+*agent*
+
+The model stopped because the conversation filled its context window (model_context_window_exceeded), before max_tokens; no tool call in that response was run. Send less: set context_window= so older turns are compacted, lower tool_result_limit, or start a new session.
+
+The run's status is `max_tokens`, as for any response that was cut off; the code tells the two apart.
+
 ## Budgets and limits (WC4xx)
 
 ### WC401 — Rate limited {#wc401}

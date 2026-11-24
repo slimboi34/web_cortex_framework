@@ -62,6 +62,7 @@ Everything overridable by environment, so one image runs everywhere:
 | `WEBCORTEX_DEBUG_ERRORS` | **Never set in production** — returns tracebacks |
 | `WEBCORTEX_MAX_BEHAVIOURS` | Behaviour runs in progress at once (default `max(32, workers × 8)`); past it a 503 `WC215` |
 | `ANTHROPIC_API_KEY` | For `claude-*` and `anthropic/…` models; `ANTHROPIC_BASE_URL` for a gateway |
+| `WEBCORTEX_ANTHROPIC_VERSION` | The `anthropic-version` sent (default `2023-06-01`; `YYYY-MM-DD`). `2026-10-21` refuses `temperature`/`top_p`/`top_k`: see [Models](models.md#the-api-version) |
 | `OPENAI_API_KEY` | For `gpt-*` and `openai/…` models; `OPENAI_BASE_URL` for a gateway |
 | `OLLAMA_HOST` | Where `ollama/…` models are served (default `http://127.0.0.1:11434`) |
 | `WEBCORTEX_FAKE_PROVIDER` | **Tests only** — answers every model call deterministically |

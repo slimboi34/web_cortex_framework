@@ -103,6 +103,13 @@ returned, so `verdict["legitimate"]` could be missing or a string. Each retry
 is a model call and counts against the budget. `ctx.ask_many` checks every
 answer the same way.
 
+On a Claude model that refuses forced tool use (Opus 5.5, Sonnet 5.5, Fable and
+Mythos 5.1/5.2) the call is asked for instead of forced; an answer in text is
+asked for once more and then raises with `WC324`, and is never searched for
+JSON (see [Structured output](structured-output.md#models-that-refuse-forced-tool-use)).
+A model that declines (a refusal) raises a `RuntimeError` with `code == "WC323"`
+and `category`, with or without `schema`: a refusal is never returned as text.
+
 ### `ctx.gather(*items, return_exceptions=False)`
 
 Several tool calls at once. Each item is `(tool, kwargs)`, a bare tool name,

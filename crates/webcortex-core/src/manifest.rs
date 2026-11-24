@@ -502,10 +502,29 @@ pub struct ProviderDef {
     /// Environment variable holding the API key, if the endpoint needs one.
     #[serde(default)]
     pub api_key_env: Option<String>,
+    /// The `anthropic-version` header for a `kind="anthropic"` provider
+    /// (`YYYY-MM-DD`); unset, `WEBCORTEX_ANTHROPIC_VERSION` or `2023-06-01`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
 }
 
 fn default_provider_kind() -> String {
     "openai".into()
+}
+
+impl ModelsConfig {
+    /// Whether a concrete model name is served over the Anthropic Messages
+    /// API: a declared provider of that kind, `anthropic/…`, or a bare name
+    /// that is not OpenAI's (the rule `ProviderRegistry::route` follows).
+    pub fn speaks_anthropic(&self, concrete: &str) -> bool {
+        match concrete.split_once('/') {
+            Some((prefix, _)) => match self.providers.get(prefix) {
+                Some(p) => p.kind == "anthropic",
+                None => prefix == "anthropic",
+            },
+            None => crate::agent::registry::ProviderRegistry::provider_name(concrete) == "anthropic",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
@@ -1379,6 +1398,12 @@ pub struct AgentDef {
     /// [`crate::agent::MAX_OUTPUT_REPAIRS`] corrections fails the run (WC318).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<serde_json::Value>,
+    /// Anthropic beta features, sent as the `anthropic-beta` header (`server-side-fallback-2026-07-01`,
+    /// a compaction or task-budget beta). Only for a model the Anthropic provider serves (a boot
+    /// error otherwise), and each token is `[a-z0-9-]` so the header cannot be broken out of. The
+    /// body fields a beta needs go in `options`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub betas: Vec<String>,
 }
 
 fn default_max_tokens() -> u32 {
@@ -1401,6 +1426,19 @@ impl Manifest {
             }
             if let Some(problem) = options_problem(&a.options) {
                 return Err(format!("agent {:?}: {problem}", a.name));
+            }
+            if !a.betas.is_empty() {
+                if let Some(problem) = a.betas.iter().find_map(|b| crate::agent::provider::beta_problem(b)) {
+                    return Err(format!("agent {:?}: {problem}", a.name));
+                }
+                let concrete = crate::agent::registry::resolve_alias_in(&crate::agent::registry::aliases_of(&self.models), &a.model);
+                if !self.models.speaks_anthropic(&concrete) {
+                    return Err(format!(
+                        "agent {:?} sets betas, which are Anthropic request headers, but its model {:?} \
+                         is served by another provider; remove betas or use a Claude model",
+                        a.name, concrete
+                    ));
+                }
             }
             if let Some(schema) = &a.output_schema {
                 if let Some(problem) = crate::schema::output_schema_problem(schema) {
@@ -1440,6 +1478,16 @@ impl Manifest {
         for (provider, options) in &self.models.options {
             if let Some(problem) = options_problem(options) {
                 return Err(format!("provider {provider:?}: {problem}"));
+            }
+        }
+        for (name, p) in &self.models.providers {
+            if let Some(v) = &p.api_version {
+                if p.kind != "anthropic" {
+                    return Err(format!("provider {name:?}: api_version is the anthropic-version header; only kind=\"anthropic\" takes it"));
+                }
+                if !crate::agent::provider::valid_api_version(v) {
+                    return Err(format!("provider {name:?}: api_version {v:?} is not an Anthropic API version (YYYY-MM-DD, e.g. 2026-10-21)"));
+                }
             }
         }
         if self.tracing.enabled && (self.tracing.keep == 0 || self.tracing.max_spans == 0) {
@@ -2491,5 +2539,38 @@ mod tests {
         assert_eq!(got, vec![("a".to_string(), "p%2Fq"), ("b".to_string(), "r")]);
         assert!(template_matches("n://{a}/x/{b}.json", "n://p/q/x/r.json").is_none());
         assert_eq!(template_matches("n://fixed", "n://fixed").unwrap(), vec![]);
+    }
+
+    #[test]
+    fn betas_and_api_versions_are_checked_at_boot() {
+        use serde_json::json;
+        let m = |agent: serde_json::Value, models: serde_json::Value| -> Result<(), String> {
+            let m: super::Manifest = serde_json::from_value(json!({"name": "t", "agents": [agent], "models": models})).unwrap();
+            m.validate()
+        };
+        let fallback = json!(["server-side-fallback-2026-07-01"]);
+        m(json!({"name": "a", "model": "claude-opus-5-5", "betas": fallback, "options": {"fallbacks": "default"}}), json!({})).unwrap();
+        m(json!({"name": "a", "model": "anthropic/claude-opus-5", "betas": fallback}), json!({})).unwrap();
+        m(json!({"name": "a", "model": "default", "betas": fallback}), json!({})).unwrap();
+        m(json!({"name": "a", "model": "gw/claude-opus-5", "betas": fallback}),
+          json!({"providers": {"gw": {"kind": "anthropic", "base_url": "https://gw.test", "api_version": "2026-10-21"}}})).unwrap();
+        let refused = |agent: serde_json::Value, models: serde_json::Value, needle: &str| {
+            let e = m(agent, models).unwrap_err();
+            assert!(e.contains(needle), "{needle:?} not in {e}");
+        };
+        refused(json!({"name": "a", "model": "ollama/qwen3.5:9b", "betas": fallback}), json!({}), "another provider");
+        refused(json!({"name": "a", "model": "gpt-5", "betas": fallback}), json!({}), "another provider");
+        refused(json!({"name": "a", "model": "local", "betas": fallback}), json!({"aliases": {"local": "ollama/x"}}), "ollama/x");
+        refused(json!({"name": "a", "model": "lab/m", "betas": fallback}),
+                json!({"providers": {"lab": {"base_url": "http://lab.test/v1"}}}), "another provider");
+        refused(json!({"name": "a", "model": "claude-opus-5", "betas": ["ok", "x\r\nx-api-key: k"]}), json!({}), "a-z, 0-9");
+        refused(json!({"name": "a", "model": "claude-opus-5", "betas": [""]}), json!({}), "1 to 64");
+        refused(json!({"name": "a", "model": "m"}),
+                json!({"providers": {"gw": {"kind": "anthropic", "base_url": "https://gw.test", "api_version": "latest"}}}), "YYYY-MM-DD");
+        refused(json!({"name": "a", "model": "m"}),
+                json!({"providers": {"lab": {"base_url": "http://lab.test/v1", "api_version": "2026-10-21"}}}), "kind=\"anthropic\"");
+        // Unset, nothing new is serialised: a 2.10 manifest reads the same.
+        let def: super::AgentDef = serde_json::from_value(json!({"name": "a", "model": "m"})).unwrap();
+        assert!(serde_json::to_value(&def).unwrap().get("betas").is_none());
     }
 }

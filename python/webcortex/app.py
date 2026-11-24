@@ -67,6 +67,28 @@ def _reasoning(value: str | None, who: str) -> str | None:
 # Request-body fields the runtime owns; `options=` may not set or remove them.
 RESERVED_OPTIONS = ("model", "messages", "tools", "tool_choice", "system", "stream")
 
+# An Anthropic beta token: it becomes part of the `anthropic-beta` header, so
+# nothing that could end the header (or start another one) is accepted.
+_BETA = re.compile(r"[a-z0-9-]{1,64}")
+# An `anthropic-version`: a date.
+_API_VERSION = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _betas(value: Sequence[str] | None, who: str) -> list[str]:
+    """Validate `betas=` and return a list: each token `[a-z0-9-]`, 1 to 64 characters."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raise ValueError(f"{who}: betas must be a list of beta names, e.g. ['server-side-fallback-2026-07-01']")
+    out = list(value)
+    for token in out:
+        if not isinstance(token, str) or not _BETA.fullmatch(token):
+            raise ValueError(
+                f"{who}: beta {token!r} may contain only a-z, 0-9 and '-' (1 to 64 characters), "
+                f"e.g. 'server-side-fallback-2026-07-01'"
+            )
+    return out
+
 # The tool an agent declared with `output=` answers through.
 FINAL_TOOL = "final_answer"
 
@@ -1158,7 +1180,7 @@ class WebCortex:
 
             app.models(
                 default="claude-opus-5",
-                fast="claude-haiku-4-5-20251001",
+                fast="claude-haiku-4-5",
                 local="ollama/qwen3.5:9b",
             )
 
@@ -1186,6 +1208,7 @@ class WebCortex:
         kind: str = "openai",
         api_key_env: str | None = None,
         options: dict | None = None,
+        api_version: str | None = None,
     ) -> None:
         """Declare a model endpoint reachable as `<name>/<model>`.
 
@@ -1202,6 +1225,10 @@ class WebCortex:
             options: Extra request-body fields sent with every call to this
                 provider, beneath any agent's own ``options`` (see
                 :meth:`request_options`).
+            api_version: For ``kind="anthropic"`` only: the ``anthropic-version``
+                header, ``YYYY-MM-DD``. Unset, ``WEBCORTEX_ANTHROPIC_VERSION`` or
+                ``2023-06-01``. ``2026-10-21`` refuses ``temperature``, ``top_p``
+                and ``top_k`` on every model.
 
         Example::
 
@@ -1212,10 +1239,18 @@ class WebCortex:
             raise ValueError("provider(): kind must be 'openai' or 'anthropic'")
         if not base_url.startswith(("http://", "https://")):
             raise ValueError(f"provider {name!r}: base_url must start with http:// or https://")
+        if api_version is not None:
+            if kind != "anthropic":
+                raise ValueError(f"provider {name!r}: api_version is the anthropic-version header; "
+                                 f"only kind='anthropic' takes it")
+            if not isinstance(api_version, str) or not _API_VERSION.fullmatch(api_version):
+                raise ValueError(f"provider {name!r}: api_version must be YYYY-MM-DD (e.g. '2026-10-21'), "
+                                 f"not {api_version!r}")
         self._models["providers"][name] = {
             "kind": kind,
             "base_url": base_url,
             "api_key_env": api_key_env,
+            **({"api_version": api_version} if api_version is not None else {}),
         }
         if options is not None:
             self.request_options(name, **options)
@@ -1820,6 +1855,7 @@ class WebCortex:
         destructive: bool | None = None,
         open_world: bool | None = None,
         examples: Sequence[dict] | None = None,
+        betas: Sequence[str] | None = None,
     ) -> None:
         """Declare an agent that lives inside the application.
 
@@ -1895,10 +1931,20 @@ class WebCortex:
         `tools`, `tool_choice`, `system` and `stream` are the runtime's and
         raise `ValueError`.
 
+        **Anthropic betas.** `betas` names beta features to send as the
+        `anthropic-beta` header, for a model the Anthropic provider serves (a
+        boot error otherwise); the body fields a beta needs go in `options`.
+        Server-side refusal fallback, for example::
+
+            app.agent("desk", model="claude-opus-5-5",
+                      betas=["server-side-fallback-2026-07-01"],
+                      options={"fallbacks": "default"})
+
         A typo in `tools`, `handoffs` or `context` is a boot error, not a
         runtime surprise.
         """
         agent_options = _options(options, f"agent {name!r}")
+        agent_betas = _betas(betas, f"agent {name!r}")
         output_schema = _output_schema(output, f"agent {name!r}")
         if output_schema is not None and FINAL_TOOL in tools:
             raise ValueError(
@@ -1958,6 +2004,7 @@ class WebCortex:
                 },
                 "options": agent_options,
                 **({"output_schema": output_schema} if output_schema is not None else {}),
+                **({"betas": agent_betas} if agent_betas else {}),
             }
         )
 

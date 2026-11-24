@@ -388,6 +388,7 @@ impl BehaviourContext {
             policy: Default::default(),
             options: self.options.clone(),
             output_schema: None,
+            betas: Vec::new(),
         }
     }
 
@@ -416,12 +417,15 @@ impl BehaviourContext {
     /// — a key missing, a string where the schema said integer, a value off
     /// the enum, even an array — was handed to the behaviour as the answer.
     fn structured(response: &webcortex_core::agent::ProviderResponse, schema: &serde_json::Value) -> Result<serde_json::Value, Vec<String>> {
+        // Prose is searched for JSON only when the call was forced (a local
+        // model that ignores tool_choice); from a model that could only be
+        // asked, an answer in text is not structured output.
         let value = response
             .tool_calls
             .iter()
             .find(|c| c.name == RESPOND)
             .map(|c| c.arguments.clone())
-            .or_else(|| recover_json(&response.text));
+            .or_else(|| if response.unforced { None } else { recover_json(&response.text) });
         let Some(value) = value else {
             return Err(vec![format!(
                 "$: the answer was not structured output (no {RESPOND} call and no JSON in the text: {})",
@@ -457,6 +461,27 @@ impl BehaviourContext {
             problems.join("; ")
         ));
         coded(py, err, "WC318", Some(problems))
+    }
+
+    /// The error `ask` raises when the model refused: a RuntimeError whose
+    /// message carries `WC323` and the category, with `code` and `category`
+    /// attributes.
+    fn refused(&self, py: Python<'_>, message: &str, response: &webcortex_core::agent::ProviderResponse, elapsed: u64) -> PyErr {
+        let category = response.refusal.as_ref().and_then(|r| r.category.clone());
+        self.record("ask_failed", "refused", serde_json::json!({"code": "WC323", "category": &category}), elapsed);
+        self.app.recorder().record_failure("behaviour", &format!("ask in behaviour {}", self.behaviour), "WC323", &self.run_id);
+        let err = PyRuntimeError::new_err(format!("WC323: {message}"));
+        let _ = err.value(py).setattr("category", category);
+        coded(py, err, "WC323", None)
+    }
+
+    /// The error `ask` raises when a model that cannot be forced answered
+    /// in text twice where a `respond` call was required (WC324).
+    fn not_called(&self, py: Python<'_>, response: &webcortex_core::agent::ProviderResponse, elapsed: u64) -> PyErr {
+        self.record("ask_failed", "structured", serde_json::json!({"code": "WC324"}), elapsed);
+        self.app.recorder().record_failure("behaviour", &format!("ask in behaviour {}", self.behaviour), "WC324", &self.run_id);
+        let message = webcortex_core::agent::provider::not_called_message(RESPOND, &response.model);
+        coded(py, PyRuntimeError::new_err(format!("WC324: {message}")), "WC324", None)
     }
 
     /// The text `ask` returns for an unstructured answer.
@@ -555,6 +580,9 @@ impl BehaviourContext {
             .map(|p| Conversation { messages: vec![Message { role: "user".into(), content: serde_json::json!(p) }] })
             .collect();
         let mut answers: Vec<Option<Py<PyAny>>> = prompts.iter().map(|_| None).collect();
+        // Prompts already asked again after answering in text where the
+        // `respond` call could not be forced: a second such answer is WC324.
+        let mut reasked: Vec<bool> = prompts.iter().map(|_| false).collect();
         let mut pending: Vec<usize> = (0..prompts.len()).collect();
         let mut repairs = 0;
         let started = std::time::Instant::now();
@@ -593,6 +621,10 @@ impl BehaviourContext {
                     self.record("ask_failed", "model", serde_json::json!({"error": &e}), elapsed);
                     PyRuntimeError::new_err(e)
                 })?;
+                // A refusal is never an answer, text or structured.
+                if let Some(e) = response.refusal_error() {
+                    return Err(self.refused(py, &e, &response, elapsed));
+                }
                 let Some(schema) = &schema else {
                     answers[i] = Some(self.text_answer(py, response, elapsed)?);
                     continue;
@@ -601,14 +633,24 @@ impl BehaviourContext {
                 // answer to a schema with many alternatives can take a
                 // noticeable fraction of a second, and other Python threads
                 // should run meanwhile.
+                let skipped = response.skipped_unforced(RESPOND);
                 match py.detach(|| Self::structured(&response, schema)) {
                     Ok(value) => {
                         self.record("ask", "structured", value.clone(), elapsed);
                         answers[i] = Some(json_to_py(py, &value)?);
                     }
+                    Err(_) if skipped && reasked[i] => {
+                        return Err(self.not_called(py, &response, elapsed));
+                    }
                     Err(problems) if repairs < webcortex_core::agent::MAX_OUTPUT_REPAIRS => {
                         self.record("ask_rejected", "structured", serde_json::json!({"code": "WC318", "problems": &problems}), elapsed);
-                        conversations[i].messages.extend(webcortex_core::agent::correction_turns(&response, &Self::correction(&problems)));
+                        let told = if skipped {
+                            reasked[i] = true;
+                            webcortex_core::agent::provider::call_the_tool_now(RESPOND)
+                        } else {
+                            Self::correction(&problems)
+                        };
+                        conversations[i].messages.extend(webcortex_core::agent::correction_turns(&response, &told));
                         retry.push(i);
                     }
                     Err(problems) => {

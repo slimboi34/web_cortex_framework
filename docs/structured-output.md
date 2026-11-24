@@ -76,10 +76,38 @@ more sentence of system prompt telling it to answer through that tool. Then:
    When the text holds several JSON objects (a draft, then the answer), the last one that
    parses is used.
    Otherwise the model is told what was wrong and the next call *forces* `final_answer`
-   (`tool_choice`).
+   (`tool_choice`), or, on a model that refuses forcing, asks for it (see below).
 4. **After two corrections** a third answer that still does not match fails the run:
    `status: "failed"`, `code: "WC318"`, HTTP 502. Each refusal is a step with `kind: "output"`,
    `code: "WC318"` and the problems in `error`, so you can see what the model kept getting wrong.
+5. **The model declines** (Anthropic's `stop_reason: "refusal"`). Nothing it sent is used: the run
+   fails with `WC323`, and the step's `error` names the refusal category. A refusal is never an
+   answer and never structured output.
+
+### Models that refuse forced tool use
+
+*New in 2.11.* Claude Opus 5.5, Sonnet 5.5, Fable 5.1 and 5.2, and Mythos 5.1 and 5.2 answer a
+forced `tool_choice` (`{"type": "tool"}` or `"any"`) with a 400 on every request. For those models
+the Anthropic provider asks instead of forcing, and keeps as much of the guarantee as it can:
+
+- the request carries `tool_choice: {"type": "auto"}` and a second system block telling the model
+  to answer by calling the tool now (the first block, which is cached, is unchanged);
+- the tool goes out with `strict: true` when its schema is inside the subset strict tool use
+  compiles: every object closed with `additionalProperties: false` (a dataclass or `TypedDict`
+  `output=` is), and only `type`, `enum`, `const`, `anyOf`, `items`, `minItems` of 0 or 1, the
+  documented string formats and annotations. A schema with `$ref`, bounds, `pattern`, `oneOf` or
+  `nullable` is sent without it, and checked by the runtime as always. A schema the API still
+  refuses under `strict` is sent again without it, and remembered;
+- if the model answers in text, it is asked once more; a second answer in text fails with
+  `WC324`. Prose is not searched for JSON on a call that could not be forced: what a model writes
+  when it was asked for a tool call is not taken for one.
+
+A model not on that list that answers a forced call with the same 400 is retried unforced at once
+and remembered for the life of the process, so a newer model costs one failed request, not one
+per call. The same path serves `ctx.ask(schema=...)` (`respond`) and a flow's classifier
+(`choose`). Other models, and every OpenAI-compatible endpoint, are forced exactly as before, and
+a cassette recorded against them replays unchanged: the request a cassette fingerprints is the
+same, and the asking happens below it.
 
 The check happens in the Rust core, not at the provider. A provider *asks* the model to follow
 a tool's schema; whether it enforces it depends on the provider, the model and the schema. The

@@ -996,13 +996,19 @@ impl App {
                 WebCortexResponse::json(200, &value)
             }
             Err(e) => {
-                let code = if e.contains("token budget") { "WC402" } else { "WC315" };
+                // A classifier that refused, or would not call `choose`,
+                // keeps its own code: neither is a step's fault.
+                let (status, code) = match crate::errors::code_in(&e) {
+                    _ if e.contains("token budget") => (500, "WC402"),
+                    Some(c @ ("WC323" | "WC324")) => (502, c),
+                    _ => (500, "WC315"),
+                };
                 if let Some(span) = &span {
                     self.tracer.end(span, crate::trace::SpanStatus::Error, Some(code), vec![
                         ("webcortex.flow.name", serde_json::json!(def.name)),
                     ]);
                 }
-                WebCortexResponse::coded(500, code, e)
+                WebCortexResponse::coded(status, code, e)
             }
         };
         trace_header(&mut res, span.as_ref(), req.depth);

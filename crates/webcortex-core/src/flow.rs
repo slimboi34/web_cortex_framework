@@ -382,6 +382,7 @@ async fn classify(
         policy: Default::default(),
         options: Default::default(),
         output_schema: None,
+        betas: Vec::new(),
     };
     let tools = vec![ToolSpec {
         name: "choose".into(),
@@ -392,49 +393,42 @@ async fn classify(
             "required": ["label"],
         }),
     }];
-    let conversation = Conversation { messages: vec![Message { role: "user".into(), content: json!(prompt) }] };
-    let response = {
-        let req = CompletionRequest {
-            agent: &classifier,
-            conversation: &conversation,
-            tools: &tools,
-            force_tool: Some("choose"),
-            system_suffix: "",
-        };
-        let mut span = app.tracer().scoped(parent, "model", &format!("chat {} (classify)", classifier.model));
-        span.set("gen_ai.operation.name", json!("chat"));
-        span.set("gen_ai.request.model", json!(classifier.model));
-        match app.provider().complete(&req).await {
-            Ok(r) => {
-                span.set("gen_ai.response.model", json!(r.model));
-                span.set("gen_ai.usage.input_tokens", json!(r.input_tokens));
-                span.set("gen_ai.usage.output_tokens", json!(r.output_tokens));
-                span.ok();
-                r
-            }
-            Err(e) => {
-                span.fail(crate::errors::classify_run_error(&e));
-                return Err(e);
-            }
+    let mut conversation = Conversation { messages: vec![Message { role: "user".into(), content: json!(prompt) }] };
+    let mut response = classify_call(app, def, &classifier, &conversation, &tools, budget, parent).await?;
+    // A model that refuses a forced tool_choice was asked to call `choose`
+    // instead. Answered in text: ask once more, then fail (WC324), rather
+    // than read a label out of prose.
+    if response.skipped_unforced("choose") {
+        conversation.messages.extend(crate::agent::correction_turns(
+            &response,
+            &crate::agent::provider::call_the_tool_now("choose"),
+        ));
+        response = classify_call(app, def, &classifier, &conversation, &tools, budget, parent).await?;
+        if response.skipped_unforced("choose") {
+            return Err(format!("flow {:?}: {}", def.name, crate::agent::provider::not_called_message("choose", &response.model)));
         }
-    };
-    let _ = budget.charge(response.total_tokens());
-    app.ledger().charge(
-        "flow", &def.name, &response.model,
-        response.input_tokens, response.output_tokens,
-        response.cache_read_tokens, response.cache_write_tokens,
-    );
+    }
 
-    let chosen = response
+    let from_call = response
         .tool_calls
         .iter()
         .find(|c| c.name == "choose")
-        .and_then(|c| c.arguments.get("label").and_then(|l| l.as_str()).map(str::to_string))
-        .or_else(|| recover_json(&response.text).and_then(|v| v.get("label").and_then(|l| l.as_str()).map(str::to_string)))
-        .or_else(|| {
-            let t = response.text.trim().trim_matches('"').to_string();
-            labels.iter().find(|l| l.eq_ignore_ascii_case(&t)).cloned()
-        })
+        .and_then(|c| c.arguments.get("label").and_then(|l| l.as_str()).map(str::to_string));
+    // Prose is read for a label only from a model the call was forced on
+    // (a local model that ignores tool_choice).
+    let from_text = || {
+        if response.unforced {
+            return None;
+        }
+        recover_json(&response.text)
+            .and_then(|v| v.get("label").and_then(|l| l.as_str()).map(str::to_string))
+            .or_else(|| {
+                let t = response.text.trim().trim_matches('"').to_string();
+                labels.iter().find(|l| l.eq_ignore_ascii_case(&t)).cloned()
+            })
+    };
+    let chosen = from_call
+        .or_else(from_text)
         .ok_or_else(|| format!("flow {:?}: the classifier did not choose a label (it said: {:?})", def.name, response.text))?;
 
     // Normalise case when the label matches; otherwise hand back what the
@@ -444,6 +438,54 @@ async fn classify(
         .find(|l| l.eq_ignore_ascii_case(&chosen))
         .cloned()
         .unwrap_or(chosen))
+}
+
+
+/// One call to a flow's classifier, under its own model span, charged to the
+/// flow's budget and the ledger. A refusal is an error (WC323): it chooses
+/// nothing.
+async fn classify_call(
+    app: &App,
+    def: &FlowDef,
+    classifier: &AgentDef,
+    conversation: &Conversation,
+    tools: &[ToolSpec],
+    budget: &Arc<SharedBudget>,
+    parent: Option<&crate::trace::TraceCtx>,
+) -> Result<crate::agent::ProviderResponse, String> {
+    let req = CompletionRequest {
+        agent: classifier,
+        conversation,
+        tools,
+        force_tool: Some("choose"),
+        system_suffix: "",
+    };
+    let mut span = app.tracer().scoped(parent, "model", &format!("chat {} (classify)", classifier.model));
+    span.set("gen_ai.operation.name", json!("chat"));
+    span.set("gen_ai.request.model", json!(classifier.model));
+    let response = match app.provider().complete(&req).await {
+        Ok(r) => {
+            span.set("gen_ai.response.model", json!(r.model));
+            span.set("gen_ai.usage.input_tokens", json!(r.input_tokens));
+            span.set("gen_ai.usage.output_tokens", json!(r.output_tokens));
+            span.ok();
+            r
+        }
+        Err(e) => {
+            span.fail(crate::errors::classify_run_error(&e));
+            return Err(e);
+        }
+    };
+    let _ = budget.charge(response.total_tokens());
+    app.ledger().charge(
+        "flow", &def.name, &response.model,
+        response.input_tokens, response.output_tokens,
+        response.cache_read_tokens, response.cache_write_tokens,
+    );
+    match response.refusal_error() {
+        Some(e) => Err(format!("flow {:?}: {e}", def.name)),
+        None => Ok(response),
+    }
 }
 
 
@@ -531,6 +573,67 @@ mod tests {
         let err = run(&app, &def, json!({}), &Principal::anonymous(), 0, None, None).await.unwrap_err();
         assert!(err.contains("WC309") && err.contains("purge"), "{err}");
         assert!(!err.contains("purged"), "the gated tool ran: {err}");
+    }
+
+    fn answer(text: &str, calls: Vec<crate::agent::ToolCall>, unforced: bool) -> crate::agent::ProviderResponse {
+        let raw = if calls.is_empty() {
+            json!([{"type": "text", "text": text}])
+        } else {
+            Value::Array(calls.iter().map(|c| json!({"type": "tool_use", "id": c.id, "name": c.name, "input": c.arguments})).collect())
+        };
+        crate::agent::ProviderResponse {
+            text: text.into(),
+            stop_reason: if calls.is_empty() { crate::agent::StopReason::EndTurn } else { crate::agent::StopReason::ToolUse },
+            tool_calls: calls,
+            input_tokens: 1,
+            output_tokens: 1,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            model: "claude-opus-5-5".into(),
+            raw_content: raw,
+            refusal: None,
+            unforced,
+        }
+    }
+
+    fn choose(label: &str) -> Vec<crate::agent::ToolCall> {
+        vec![crate::agent::ToolCall { id: "c1".into(), name: "choose".into(), arguments: json!({"label": label}) }]
+    }
+
+    #[tokio::test]
+    async fn a_classifier_that_refuses_fails_the_flow_with_its_category() {
+        let refused = crate::agent::ProviderResponse {
+            stop_reason: crate::agent::StopReason::Refusal,
+            refusal: Some(crate::agent::provider::Refusal { category: Some("cyber".into()), explanation: None }),
+            ..answer("a", vec![], false)
+        };
+        let (app, provider) = app(ScriptedProvider::responses(vec![refused])).await;
+        let err = run(&app, flow(&app, "routed"), json!({"input": "x"}), &Principal::anonymous(), 0, None, None).await.unwrap_err();
+        assert!(err.contains("WC323") && err.contains("cyber"), "{err}");
+        assert_eq!(provider.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_classifier_that_cannot_be_forced_is_asked_once_more_then_fails() {
+        let who = Principal::anonymous();
+        // Prose that names a label is not read as one, from a call that could
+        // not be forced; asked again, the model calls `choose`.
+        let (a1, provider) = app(ScriptedProvider::responses(vec![answer("a", vec![], true), answer("", choose("a"), true)])).await;
+        let out = run(&a1, flow(&a1, "routed"), json!({"input": "x"}), &who, 0, None, None).await.unwrap();
+        assert_eq!(out["status"], "completed", "{out}");
+        assert_eq!(provider.calls(), 2);
+        let again = &provider.snapshots()[1];
+        assert_eq!(again.force_tool.as_deref(), Some("choose"));
+        assert!(again.messages.last().unwrap()["content"].as_str().unwrap().contains("Call choose now"));
+        // Prose twice: WC324, not a guess.
+        let (a2, _) = app(ScriptedProvider::responses(vec![answer("a", vec![], true), answer("a", vec![], true)])).await;
+        let err = run(&a2, flow(&a2, "routed"), json!({"input": "x"}), &who, 0, None, None).await.unwrap_err();
+        assert!(err.contains("WC324"), "{err}");
+        // A forced call answered in prose (a local model) is still read.
+        let (a3, provider) = app(ScriptedProvider::responses(vec![answer("a", vec![], false)])).await;
+        let out = run(&a3, flow(&a3, "routed"), json!({"input": "x"}), &who, 0, None, None).await.unwrap();
+        assert_eq!(out["status"], "completed");
+        assert_eq!(provider.calls(), 1);
     }
 
     #[test]

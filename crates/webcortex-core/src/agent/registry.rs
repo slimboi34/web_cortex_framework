@@ -19,13 +19,16 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub const BUILTIN_DEFAULT: &str = "claude-opus-5";
-pub const BUILTIN_FAST: &str = "claude-haiku-4-5-20251001";
+pub const BUILTIN_FAST: &str = "claude-haiku-4-5";
 
 pub struct ProviderRegistry {
     aliases: BTreeMap<String, String>,
     /// Ordered longest-prefix-first so `openrouter/` beats `open/`.
     prefixed: Vec<(String, Arc<dyn ModelProvider>)>,
     anthropic: Option<Arc<dyn ModelProvider>>,
+    /// Why the built-in Anthropic provider could not be configured (an
+    /// unusable `WEBCORTEX_ANTHROPIC_VERSION`): what a call to it fails with.
+    anthropic_error: Option<String>,
     openai: Option<Arc<dyn ModelProvider>>,
     fake: Option<Arc<dyn ModelProvider>>,
     pricing: BTreeMap<String, Price>,
@@ -51,7 +54,17 @@ impl ProviderRegistry {
                 Arc::new(FakeProvider) as Arc<dyn ModelProvider>
             });
 
-        let anthropic = AnthropicProvider::from_env().map(|p| Arc::new(p) as Arc<dyn ModelProvider>);
+        let (anthropic, anthropic_error) = match AnthropicProvider::from_env() {
+            Some(Ok(p)) => (Some(Arc::new(p) as Arc<dyn ModelProvider>), None),
+            Some(Err(e)) => {
+                tracing::error!("{e}");
+                (None, Some(e))
+            }
+            None => (None, None),
+        };
+        // A declared Anthropic provider without its own api_version follows
+        // the environment, as the built-in one does, unusable value included.
+        let env_version = super::provider::version_from_env();
 
         let openai = std::env::var("OPENAI_API_KEY")
             .ok()
@@ -100,7 +113,15 @@ impl ProviderRegistry {
             let provider: Option<Arc<dyn ModelProvider>> = match def.kind.as_str() {
                 "anthropic" => key
                     .and_then(|k| AnthropicProvider::new(k, def.base_url.clone()))
-                    .map(|p| Arc::new(p) as Arc<dyn ModelProvider>),
+                    .map(|p| match (&def.api_version, &env_version) {
+                        // `api_version` is checked at boot (`Manifest::validate`).
+                        (Some(v), _) | (None, Ok(Some(v))) => match p.with_version(v) {
+                            Ok(p) => Arc::new(p) as Arc<dyn ModelProvider>,
+                            Err(error) => Arc::new(Unavailable { error }),
+                        },
+                        (None, Ok(None)) => Arc::new(p),
+                        (None, Err(error)) => Arc::new(Unavailable { error: error.clone() }),
+                    }),
                 _ => OpenAiCompatProvider::new(def.base_url.clone(), key, "openai-compatible")
                     .map(|p| Arc::new(p) as Arc<dyn ModelProvider>),
             };
@@ -116,6 +137,7 @@ impl ProviderRegistry {
             aliases,
             prefixed,
             anthropic,
+            anthropic_error,
             openai,
             fake,
             pricing: cfg.pricing.clone(),
@@ -178,7 +200,7 @@ impl ProviderRegistry {
                     .anthropic
                     .clone()
                     .map(|p| (p, rest.to_string()))
-                    .ok_or_else(|| "ANTHROPIC_API_KEY is not set".to_string()),
+                    .ok_or_else(|| self.anthropic_error.clone().unwrap_or_else(|| "ANTHROPIC_API_KEY is not set".to_string())),
                 "openai" => self
                     .openai
                     .clone()
@@ -201,11 +223,12 @@ impl ProviderRegistry {
         self.anthropic
             .clone()
             .map(|p| (p, concrete.to_string()))
-            .ok_or_else(|| {
-                format!(
+            .ok_or_else(|| match &self.anthropic_error {
+                Some(e) => format!("model {concrete:?}: {e}"),
+                None => format!(
                     "model {concrete:?} needs ANTHROPIC_API_KEY, which is not set. \
                      For a local model use a prefixed name such as ollama/<model>"
-                )
+                ),
             })
     }
 
@@ -283,6 +306,23 @@ pub fn merge_options(
     merged
 }
 
+/// A declared provider that could not be configured: every call to it fails
+/// with the reason, so the model's own name is in the error rather than an
+/// "undeclared provider" one.
+struct Unavailable {
+    error: String,
+}
+
+impl ModelProvider for Unavailable {
+    fn name(&self) -> &'static str {
+        "anthropic"
+    }
+
+    fn complete<'a>(&'a self, _req: &'a CompletionRequest<'a>) -> BoxFuture<'a, Result<ProviderResponse, String>> {
+        Box::pin(async move { Err(self.error.clone()) })
+    }
+}
+
 impl ModelProvider for ProviderRegistry {
     fn name(&self) -> &'static str {
         "registry"
@@ -326,7 +366,7 @@ mod tests {
         c.aliases.insert("local".into(), "fast".into());
         c.providers.insert(
             "groq".into(),
-            ProviderDef { kind: "openai".into(), base_url: "https://x.test/v1".into(), api_key_env: None },
+            ProviderDef { kind: "openai".into(), base_url: "https://x.test/v1".into(), api_key_env: None, api_version: None },
         );
         c.pricing.insert("claude-opus-5".into(), Price { input_per_mtok: 1.0, output_per_mtok: 2.0, ..Default::default() });
         c
@@ -338,6 +378,9 @@ mod tests {
         assert_eq!(r.resolve_alias("local"), "ollama/qwen3.5:9b");
         assert_eq!(r.resolve_alias("default"), BUILTIN_DEFAULT);
         assert_eq!(r.resolve_alias("claude-opus-5"), "claude-opus-5");
+        // The built-in fast tier is the undated alias (the same model as the
+        // dated claude-haiku-4-5-20251001 it replaced in 2.11).
+        assert_eq!(ProviderRegistry::from_env(&ModelsConfig::default()).resolve_alias("fast"), "claude-haiku-4-5");
     }
 
     #[test]

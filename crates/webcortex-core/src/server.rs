@@ -1620,6 +1620,7 @@ async fn control_plane(
                     "policy": a.policy,
                     "options": a.options,
                     "output_schema": a.output_schema,
+                    "betas": a.betas,
                 })).collect::<Vec<_>>()
             }),
         ),

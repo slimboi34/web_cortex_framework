@@ -944,6 +944,23 @@ pub fn problems(m: &crate::manifest::Manifest) -> Value {
                 "Annotate the return type (a TypedDict, dataclass or list of them) to advertise and enforce one."));
         }
     }
+    // A temperature the model will answer with a 400 on every call.
+    let aliases = crate::agent::registry::aliases_of(&m.models);
+    let sampled = m.agents.iter().map(|a| ("agent", &a.name, &a.model, a.temperature, &a.options))
+        .chain(m.behaviours.iter().map(|b| ("behaviour", &b.name, &b.model, b.temperature, &b.options)));
+    for (kind, name, model, temperature, options) in sampled {
+        let concrete = crate::agent::registry::resolve_alias_in(&aliases, model);
+        let set = temperature.map(|_| "temperature")
+            .or_else(|| ["temperature", "top_p", "top_k"].into_iter().find(|k| options.get(*k).is_some_and(|v| !v.is_null())));
+        if let Some(param) = set
+            && m.models.speaks_anthropic(&concrete)
+            && crate::agent::provider::rejects_sampling(&concrete)
+        {
+            out.push(problem("warn", "model.sampling_rejected", &format!("{kind} {name}"),
+                format!("{kind} {name} sets {param}, which {concrete} refuses (every call would be a 400, WC304)"),
+                "Remove it: Claude Opus 4.7 and later, Sonnet 5 and later, Fable and Mythos accept only the default sampling. Steer with the prompt, or options={\"output_config\": {\"effort\": ...}}."));
+        }
+    }
     if auth_on && m.auth.jwt.is_none() {
         let carries = |scopes: &[String]| scopes.iter().any(|s| s == "webcortex:mcp" || s == "webcortex:admin" || s == "*");
         if !m.auth.api_keys.values().any(|k| carries(&k.scopes)) && !carries(anonymous) {
@@ -1103,5 +1120,28 @@ mod tests {
         assert!(events.iter().any(|e| e["kind"] == "tool_called" && e["detail"]["surface"] == "mcp-stdio"));
         assert!(events.iter().any(|e| e["kind"] == "tool_refused" && e["detail"]["surface"] == "cli"
                                      && e["detail"]["code"] == "WC309"));
+    }
+
+    #[test]
+    fn a_temperature_the_model_refuses_is_a_check_warning() {
+        let m: crate::manifest::Manifest = serde_json::from_value(json!({
+            "name": "s",
+            "models": {"aliases": {"smart": "claude-opus-5-5", "old": "claude-sonnet-4-6"}},
+            "agents": [
+                {"name": "hot", "model": "smart", "temperature": 0.2},
+                {"name": "fine", "model": "old", "temperature": 0.2},
+                {"name": "local", "model": "ollama/claude-opus-5", "temperature": 0.2},
+                {"name": "plain", "model": "claude-fable-5-2"},
+                {"name": "topp", "model": "claude-sonnet-5", "options": {"top_p": 0.9}},
+                {"name": "unset", "model": "claude-sonnet-5", "options": {"top_p": null}}
+            ],
+            "behaviours": [{"name": "b", "model": "anthropic/claude-mythos-5-1", "temperature": 0.0, "handler": 0}]
+        }))
+        .unwrap();
+        let found: Vec<String> = problems(&m)["problems"].as_array().unwrap().iter()
+            .filter(|p| p["id"] == "model.sampling_rejected")
+            .map(|p| p["subject"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(found, vec!["agent hot", "agent topp", "behaviour b"]);
     }
 }

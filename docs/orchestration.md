@@ -170,7 +170,10 @@ The router asks `classify_with` (default: the `fast` alias) to choose exactly
 one label, forced through a structured tool call so the answer is a value, not
 prose. `classify_prompt` may use `{labels}` and `{input}`; without `{input}`
 the input is appended. A label with no route falls to `default`; with no
-default, the flow fails and says which label was chosen.
+default, the flow fails and says which label was chosen. On a Claude model that
+refuses forced tool use the router is asked to call `choose` instead, asked once
+more if it answers in text, and then fails with `WC324`; a classifier that
+declines fails the flow with `WC323` (see [Models](models.md#claude-models)).
 
 ### The result
 

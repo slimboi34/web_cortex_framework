@@ -17,9 +17,9 @@
 //! stable parts — the agent's system prompt, its model name and the concrete
 //! model that name resolves to through the app's aliases, its tools and their
 //! schemas, a forced tool, its request options merged over its provider's,
-//! and its context providers (their names, in order, and the static parts of
-//! each definition: description, size limit, source kind and the constant or
-//! SQL it reads). If the fingerprint of the call being replayed differs, the
+//! its Anthropic betas (when it sets any), and its context providers (their
+//! names, in order, and the static parts of each definition: description,
+//! size limit, source kind and the constant or SQL it reads). If the fingerprint of the call being replayed differs, the
 //! cassette is stale: the agent was changed since it was recorded, the
 //! recorded answer is an answer to a different question, and the call fails
 //! with `WC319` rather than pretend. The conversation itself is not
@@ -32,7 +32,7 @@
 //! both providers with `with_scope`/`set_scope`. Cassettes recorded by 2.8,
 //! whose fingerprint covered less, are reported stale once and say so.
 
-use super::provider::{CompletionRequest, ModelProvider, ProviderResponse, StopReason, ToolCall};
+use super::provider::{CompletionRequest, ModelProvider, ProviderResponse, Refusal, StopReason, ToolCall};
 use super::registry::{aliases_of, merge_options, resolve_alias_in};
 use crate::manifest::{ContextDef, ContextSource, ModelsConfig, RequestOptions};
 use futures::future::BoxFuture;
@@ -115,10 +115,18 @@ pub fn fingerprint_in(req: &CompletionRequest<'_>, scope: &FingerprintScope) -> 
     let resolved = resolve_alias_in(&scope.aliases, &a.model);
     let options = merge_options(&scope.provider_options, &resolved, &a.options);
     let contexts: Vec<Value> = a.context.iter().map(|name| json!([name, scope.contexts.get(name)])).collect();
-    let canonical = json!([
+    let mut canonical = json!([
         a.name, a.model, resolved, a.system, tools, req.force_tool, options, a.max_tokens,
         a.temperature.map(|t| t.to_string()), a.reasoning, contexts,
     ]);
+    // Betas change what the model does (a fallback model, compaction), so
+    // they are part of the question; appended only when set, so every
+    // fingerprint recorded without them stays the same.
+    if !a.betas.is_empty()
+        && let Some(parts) = canonical.as_array_mut()
+    {
+        parts.push(json!({"betas": a.betas}));
+    }
     let digest = Sha256::digest(canonical.to_string().as_bytes());
     digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
@@ -128,12 +136,14 @@ fn stop_name(stop: &StopReason) -> &'static str {
         StopReason::EndTurn => "end_turn",
         StopReason::ToolUse => "tool_use",
         StopReason::MaxTokens => "max_tokens",
+        StopReason::ContextWindow => "context_window",
+        StopReason::Refusal => "refusal",
         StopReason::Other => "other",
     }
 }
 
 fn response_to_json(r: &ProviderResponse) -> Value {
-    json!({
+    let mut v = json!({
         "text": r.text,
         "tool_calls": r.tool_calls.iter().map(|c| json!({"id": c.id, "name": c.name, "arguments": c.arguments})).collect::<Vec<_>>(),
         "stop_reason": stop_name(&r.stop_reason),
@@ -143,7 +153,16 @@ fn response_to_json(r: &ProviderResponse) -> Value {
         "cache_write_tokens": r.cache_write_tokens,
         "model": r.model,
         "raw_content": r.raw_content,
-    })
+    });
+    // Written only when they say something, so a cassette of ordinary
+    // answers reads exactly as it did before they existed.
+    if let Some(refusal) = &r.refusal {
+        v["refusal"] = json!({"category": refusal.category, "explanation": refusal.explanation});
+    }
+    if r.unforced {
+        v["unforced"] = json!(true);
+    }
+    v
 }
 
 fn response_from_json(v: &Value) -> Result<ProviderResponse, String> {
@@ -153,6 +172,8 @@ fn response_from_json(v: &Value) -> Result<ProviderResponse, String> {
         Some("end_turn") => StopReason::EndTurn,
         Some("tool_use") => StopReason::ToolUse,
         Some("max_tokens") => StopReason::MaxTokens,
+        Some("context_window") => StopReason::ContextWindow,
+        Some("refusal") => StopReason::Refusal,
         Some("other") => StopReason::Other,
         other => return Err(format!("unknown stop_reason {other:?}")),
     };
@@ -174,6 +195,11 @@ fn response_from_json(v: &Value) -> Result<ProviderResponse, String> {
         cache_write_tokens: count("cache_write_tokens"),
         model: text("model").ok_or("a recorded response has no model")?,
         raw_content: v.get("raw_content").cloned().ok_or("a recorded response has no raw_content")?,
+        refusal: v.get("refusal").filter(|r| r.is_object()).map(|r| {
+            let field = |k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
+            Refusal { category: field("category"), explanation: field("explanation") }
+        }),
+        unforced: v.get("unforced").and_then(Value::as_bool).unwrap_or(false),
     })
 }
 
@@ -534,5 +560,62 @@ mod tests {
         with_options.options.insert("seed".into(), json!(7));
         assert_ne!(f(&a, &c1, None), f(&with_options, &c1, None));
         assert_eq!(f(&a, &c1, None).len(), 16);
+    }
+
+    #[test]
+    fn fingerprints_without_betas_are_the_ones_2_10_recorded_and_betas_change_them() {
+        // The 2.10 formula, written out: a cassette recorded before betas
+        // existed (or for an agent that sets none) still matches.
+        let tools = vec![ToolSpec { name: "respond".into(), description: "d".into(), input_schema: json!({"type": "object"}) }];
+        let with_model = |model: &str| AgentDef { model: model.into(), ..agent("a", "s") };
+        let c = convo("hi");
+        let fp = |def: &AgentDef| {
+            fingerprint(&CompletionRequest { agent: def, conversation: &c, tools: &tools, force_tool: Some("respond"), system_suffix: "" })
+        };
+        let canonical = |model: &str| json!([
+            "a", model, model, "s", [["respond", "d", {"type": "object"}]], "respond", {}, 16_000,
+            null, null, [],
+        ]);
+        let old = |model: &str| -> String {
+            Sha256::digest(canonical(model).to_string().as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect()
+        };
+        assert_eq!(fp(&with_model("claude-opus-5")), old("claude-opus-5"));
+        // On a model that cannot be forced the request, and so its
+        // fingerprint, is formed the same way: the provider asks instead of
+        // forcing below the cassette, so recording and replay both see this.
+        assert_eq!(fp(&with_model("claude-opus-5-5")), old("claude-opus-5-5"));
+        let with_betas = AgentDef { betas: vec!["server-side-fallback-2026-07-01".into()], ..with_model("claude-opus-5") };
+        assert_ne!(fp(&with_betas), old("claude-opus-5"), "betas are part of the question");
+    }
+
+    #[tokio::test]
+    async fn refusals_and_unforced_answers_survive_a_cassette() {
+        let refused = ProviderResponse {
+            text: String::new(),
+            tool_calls: vec![],
+            stop_reason: StopReason::Refusal,
+            input_tokens: 4,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            model: "claude-fable-5-2".into(),
+            raw_content: json!([]),
+            refusal: Some(Refusal { category: Some("bio".into()), explanation: None }),
+            unforced: false,
+        };
+        let asked = ProviderResponse { stop_reason: StopReason::ContextWindow, refusal: None, unforced: true, ..refused.clone() };
+        let rec = RecordingProvider::new(Arc::new(super::super::provider::ScriptedProvider::responses(vec![refused.clone(), asked])));
+        let a = agent("a", "s");
+        ask(&rec, &a, &[], "x").await.unwrap();
+        ask(&rec, &a, &[], "y").await.unwrap();
+        let cassette: Value = serde_json::from_str(&rec.cassette().to_string()).unwrap();
+        assert!(cassette["calls"][0]["response"].get("unforced").is_none(), "written only when true");
+        let replay = ReplayProvider::from_cassette(&cassette).unwrap();
+        let r1 = ask(&replay, &a, &[], "x").await.unwrap();
+        assert_eq!(r1.stop_reason, StopReason::Refusal);
+        assert_eq!(r1.refusal, refused.refusal);
+        let r2 = ask(&replay, &a, &[], "y").await.unwrap();
+        assert_eq!(r2.stop_reason, StopReason::ContextWindow);
+        assert!(r2.unforced && r2.refusal.is_none());
     }
 }

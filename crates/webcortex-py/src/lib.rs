@@ -533,8 +533,9 @@ fn ask_model(
                 policy: Default::default(),
                 options: Default::default(),
                 output_schema: None,
+                betas: Vec::new(),
             };
-            let conversation = Conversation {
+            let mut conversation = Conversation {
                 messages: vec![Message { role: "user".into(), content: serde_json::json!(prompt) }],
             };
             let tools: Vec<ToolSpec> = match &schema {
@@ -545,21 +546,38 @@ fn ask_model(
                 }],
                 None => Vec::new(),
             };
-            let req = CompletionRequest {
-                agent: &def,
-                conversation: &conversation,
-                tools: &tools,
-                force_tool: schema.as_ref().map(|_| "respond"),
-                system_suffix: "",
+            let ask = |conversation: &Conversation| {
+                let conversation = conversation.clone();
+                let (def, tools, registry, forced) = (&def, &tools, &registry, schema.as_ref().map(|_| "respond"));
+                async move {
+                    let req = CompletionRequest { agent: def, conversation: &conversation, tools, force_tool: forced, system_suffix: "" };
+                    let res = registry.complete(&req).await.map_err(PyRuntimeError::new_err)?;
+                    match res.refusal_error() {
+                        Some(e) => Err(PyRuntimeError::new_err(e)),
+                        None => Ok(res),
+                    }
+                }
             };
-            let res = registry.complete(&req).await.map_err(PyRuntimeError::new_err)?;
+            let mut res = ask(&conversation).await?;
+            // A model that refuses a forced tool_choice was asked to call
+            // `respond`; answered in text, it is asked once more (WC324 after).
+            if schema.is_some() && res.skipped_unforced("respond") {
+                conversation.messages.extend(webcortex_core::agent::correction_turns(
+                    &res,
+                    &webcortex_core::agent::provider::call_the_tool_now("respond"),
+                ));
+                res = ask(&conversation).await?;
+                if res.skipped_unforced("respond") {
+                    return Err(PyRuntimeError::new_err(webcortex_core::agent::provider::not_called_message("respond", &res.model)));
+                }
+            }
             if schema.is_some() {
                 let value = res
                     .tool_calls
                     .iter()
                     .find(|c| c.name == "respond")
                     .map(|c| c.arguments.clone())
-                    .or_else(|| webcortex_core::agent::recover_json(&res.text))
+                    .or_else(|| if res.unforced { None } else { webcortex_core::agent::recover_json(&res.text) })
                     .ok_or_else(|| PyRuntimeError::new_err(format!(
                         "model did not return structured output; it said: {}", res.text
                     )))?;

@@ -22,7 +22,57 @@ pub enum StopReason {
     EndTurn,
     ToolUse,
     MaxTokens,
+    /// The response filled the model's context window before `max_tokens`
+    /// (Anthropic's `model_context_window_exceeded`). Cut off, like
+    /// `MaxTokens`, and reported as WC325.
+    ContextWindow,
+    /// The model declined to answer (Anthropic's `refusal`). Never an answer
+    /// and never structured output: [`ProviderResponse::refusal`] says why,
+    /// and every caller turns it into WC323.
+    Refusal,
     Other,
+}
+
+/// Why a model declined: Anthropic's `stop_details` on a `refusal`. Either
+/// field may be `null` there, permanently, so both are optional.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Refusal {
+    /// The policy area (`cyber`, `bio`, `frontier_llm`, `reasoning_extraction`,
+    /// `general_harms`, or one added later).
+    pub category: Option<String>,
+    /// Human-readable, and not stable: shown, never parsed.
+    pub explanation: Option<String>,
+}
+
+impl Refusal {
+    /// The error a caller fails with: catalogued as WC323, category first.
+    pub fn message(&self, model: &str) -> String {
+        let category = self.category.as_deref().unwrap_or("none given");
+        let mut out = format!("model {model:?} refused to answer (WC323, category {category})");
+        if let Some(e) = self.explanation.as_deref().filter(|e| !e.is_empty()) {
+            out.push_str(": ");
+            out.push_str(e);
+        }
+        out
+    }
+}
+
+/// The error for a model that was asked twice to answer through `tool` and
+/// answered in text both times (WC324).
+pub fn not_called_message(tool: &str, model: &str) -> String {
+    format!(
+        "model {model:?} answered in text instead of calling the {tool} tool, after being asked again \
+         (WC324): it does not accept a forced tool_choice, so the call cannot be required"
+    )
+}
+
+/// What the model is told when it answered in text where a tool call was
+/// required and could not be forced.
+pub fn call_the_tool_now(tool: &str) -> String {
+    format!(
+        "You answered in text, but this answer must be a call to the {tool} tool. Call {tool} now, \
+         with the whole answer as its arguments, and do not answer in text."
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +99,13 @@ pub struct ProviderResponse {
     /// The assistant turn exactly as the provider returned it, so it can be
     /// replayed verbatim in the next request without lossy reconstruction.
     pub raw_content: Value,
+    /// Why the model declined, when `stop_reason` is `Refusal`.
+    pub refusal: Option<Refusal>,
+    /// The request named a tool to force, but the model does not accept a
+    /// forced `tool_choice`, so it was sent with `tool_choice: auto` and an
+    /// instruction to call the tool instead. The model may still have
+    /// answered in text: the caller asks once more, then fails with WC324.
+    pub unforced: bool,
 }
 
 impl ProviderResponse {
@@ -60,6 +117,23 @@ impl ProviderResponse {
             .saturating_add(self.cache_read_tokens)
             .saturating_add(self.cache_write_tokens)
     }
+
+    /// Whether the response calls `tool`.
+    pub fn calls(&self, tool: &str) -> bool {
+        self.tool_calls.iter().any(|c| c.name == tool)
+    }
+
+    /// A forced call that could not be forced and was not made: the model
+    /// answered without calling `tool` at all.
+    pub fn skipped_unforced(&self, tool: &str) -> bool {
+        self.unforced && self.stop_reason != StopReason::Refusal && !self.calls(tool)
+    }
+
+    /// The WC323 error for a refusal, `None` for any other response.
+    pub fn refusal_error(&self) -> Option<String> {
+        (self.stop_reason == StopReason::Refusal)
+            .then(|| self.refusal.clone().unwrap_or_default().message(&self.model))
+    }
 }
 
 /// Everything a provider needs for one completion.
@@ -68,7 +142,9 @@ pub struct CompletionRequest<'a> {
     pub conversation: &'a Conversation,
     pub tools: &'a [ToolSpec],
     /// Force the model to call this tool. This is how structured output is
-    /// made a guarantee rather than a request.
+    /// made a guarantee rather than a request. On a Claude model that refuses
+    /// forced tool use ([`refuses_forced_tools`]) the Anthropic provider asks
+    /// instead, and marks the response [`ProviderResponse::unforced`].
     pub force_tool: Option<&'a str>,
     /// Extra system text appended after the agent's own system prompt: resolved
     /// context providers, handoff instructions.
@@ -258,6 +334,210 @@ fn replay_input(arguments: &Value) -> Value {
 // Anthropic
 // ---------------------------------------------------------------------------
 
+/// The `anthropic-version` sent unless configured otherwise.
+///
+/// `2026-10-21` exists, and WebCortex reads every response field the same way
+/// under it, but it refuses `temperature`, `top_p` and `top_k` on every model
+/// (a 400 even at the default), and an agent's `temperature=` or a sampling
+/// option is a supported declaration. Moving the default would turn those
+/// apps' calls into errors, so the newer version is opt-in:
+/// [`ANTHROPIC_VERSION_ENV`] or `app.provider(..., api_version=...)`. Its other
+/// Messages changes (no `document` blocks in assistant turns, no `citations`
+/// on user text) concern blocks WebCortex never writes.
+pub const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+/// The environment variable that sets the API version for the built-in
+/// Anthropic provider, and for a declared `kind="anthropic"` provider that
+/// does not set `api_version` itself.
+pub const ANTHROPIC_VERSION_ENV: &str = "WEBCORTEX_ANTHROPIC_VERSION";
+
+/// The first API version that refuses sampling parameters outright.
+const SAMPLING_REFUSED_FROM: &str = "2026-10-21";
+
+/// Whether `v` has the shape of an Anthropic API version: `YYYY-MM-DD`.
+pub fn valid_api_version(v: &str) -> bool {
+    let b = v.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+}
+
+/// Why a beta token cannot be sent, if it cannot. Tokens go into the
+/// `anthropic-beta` header, so only `[a-z0-9-]` is accepted: nothing that
+/// could end the header or start another one.
+pub fn beta_problem(token: &str) -> Option<String> {
+    if token.is_empty() || token.len() > 64 {
+        return Some(format!("beta {token:?} must be 1 to 64 characters"));
+    }
+    if !token.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') {
+        return Some(format!("beta {token:?} may contain only a-z, 0-9 and '-' (e.g. server-side-fallback-2026-07-01)"));
+    }
+    None
+}
+
+/// Claude models that refuse `tool_choice` `{"type": "tool"}` and `"any"`
+/// with a 400 (`tool_choice: type "tool" and "any" are not supported for
+/// this model.`), from the Claude API docs as of 2026-11. A forced call to
+/// one of them is sent with `tool_choice: auto` instead.
+pub const FORCED_TOOL_REFUSED_BY: [&str; 6] = [
+    "claude-fable-5-2",
+    "claude-mythos-5-2",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-fable-5-1",
+    "claude-mythos-5-1",
+];
+
+/// Models that answered a forced call with that 400 while this process ran.
+/// Kept for the life of the process, so a model released after this list
+/// costs one failed request, not one per call.
+fn learned_unforceable() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    SET.get_or_init(Default::default)
+}
+
+/// Tool schemas the API refused under `strict: true` while this process ran.
+fn strict_refused() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    SET.get_or_init(Default::default)
+}
+
+/// Whether `id` appears in `model` as a whole name: `claude-opus-5-5` in
+/// `anthropic.claude-opus-5-5` or `claude-opus-5-5[1m]`, not in
+/// `claude-opus-5-50`.
+fn names_model(model: &str, id: &str) -> bool {
+    model.match_indices(id).any(|(i, _)| {
+        let before = model[..i].chars().next_back();
+        let after = model[i + id.len()..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_alphanumeric()) && !after.is_some_and(|c| c.is_ascii_alphanumeric())
+    })
+}
+
+/// Whether a call to `model` must not force a tool: it is a model the docs
+/// list as refusing forced tool use, or it answered a forced call with that
+/// 400 earlier in this process.
+pub fn refuses_forced_tools(model: &str) -> bool {
+    FORCED_TOOL_REFUSED_BY.iter().any(|id| names_model(model, id))
+        || learned_unforceable().lock().is_ok_and(|s| s.contains(model))
+}
+
+/// Whether a Claude model refuses `temperature`, `top_p` and `top_k` with a
+/// 400 under every API version: Opus 4.7 and later, Sonnet 5 and later, and
+/// the Fable and Mythos models. For `webcortex check`.
+pub fn rejects_sampling(model: &str) -> bool {
+    let m = model.rsplit('/').next().unwrap_or(model);
+    let m = m.rsplit('.').next().unwrap_or(m);
+    if m.contains("claude-fable") || m.contains("claude-mythos") {
+        return true;
+    }
+    let version = |family: &str| -> Option<(u32, u32)> {
+        let rest = m.split(family).nth(1)?;
+        let mut parts = rest.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty());
+        let major: u32 = parts.next()?.parse().ok()?;
+        // A dated snapshot's date is not a minor version.
+        let minor = parts.next().and_then(|p| (p.len() <= 2).then(|| p.parse().ok()).flatten()).unwrap_or(0);
+        Some((major, minor))
+    };
+    if let Some(v) = version("claude-opus-") {
+        return v >= (4, 7);
+    }
+    if let Some(v) = version("claude-sonnet-") {
+        return v >= (5, 0);
+    }
+    false
+}
+
+/// Whether a provider error is the 400 a model gives a forced `tool_choice`
+/// it does not support.
+fn is_forced_tool_refusal(error: &str) -> bool {
+    error.starts_with("anthropic 400") && error.contains("tool_choice") && error.contains("not supported")
+}
+
+/// Whether a 400 is about a tool's schema, the answer to a `strict: true`
+/// tool whose schema the API cannot compile.
+fn is_schema_refusal(error: &str) -> bool {
+    error.starts_with("anthropic 400") && (error.contains("strict") || error.contains("schema") || error.contains("grammar"))
+}
+
+/// The largest schema sent with `strict: true`, in nodes. The API documents
+/// complexity limits without numbers, so a schema past this is sent as it
+/// would be anyway (validated by the runtime, not constrained by the API).
+const STRICT_MAX_NODES: usize = 200;
+
+/// Whether `schema` can be sent with `strict: true`: inside the JSON Schema
+/// subset strict tool use compiles, by a conservative reading of the docs.
+/// Every object closed with `additionalProperties: false`; types, `enum`,
+/// `const`, `anyOf` (not beside `type` or `properties`), `items`, `minItems`
+/// of 0 or 1, the listed string formats and annotations. Anything else
+/// (`$ref`, bounds, `pattern`, `oneOf`, `allOf`, `nullable`, …) and the tool
+/// is sent without `strict`, as it is to every model that accepts forcing.
+pub fn strict_compatible(schema: &Value) -> bool {
+    fn node(v: &Value, depth: usize, budget: &mut usize) -> bool {
+        const FORMATS: [&str; 10] = ["date-time", "time", "date", "duration", "email", "hostname", "uri", "ipv4", "ipv6", "uuid"];
+        const TYPES: [&str; 7] = ["object", "array", "string", "integer", "number", "boolean", "null"];
+        let Some(map) = v.as_object() else { return false };
+        if depth > 16 || *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        let scalar = |v: &Value| !v.is_object() && !v.is_array();
+        let types: Vec<&str> = match map.get("type") {
+            None => Vec::new(),
+            Some(Value::String(t)) => vec![t.as_str()],
+            Some(Value::Array(ts)) => match ts.iter().map(|t| t.as_str()).collect::<Option<Vec<_>>>() {
+                Some(ts) => ts,
+                None => return false,
+            },
+            Some(_) => return false,
+        };
+        if !types.iter().all(|t| TYPES.contains(t)) {
+            return false;
+        }
+        for (key, value) in map {
+            let ok = match key.as_str() {
+                "type" | "description" | "title" | "default" => true,
+                "enum" => value.as_array().is_some_and(|vs| !vs.is_empty() && vs.iter().all(scalar)),
+                "const" => scalar(value),
+                "format" => value.as_str().is_some_and(|f| FORMATS.contains(&f)),
+                "minItems" => matches!(value.as_u64(), Some(0 | 1)),
+                "required" => value.as_array().is_some_and(|r| r.iter().all(Value::is_string)),
+                "additionalProperties" => value == &Value::Bool(false),
+                "properties" => value
+                    .as_object()
+                    .is_some_and(|props| props.values().all(|p| node(p, depth + 1, budget))),
+                "items" => node(value, depth + 1, budget),
+                "anyOf" => {
+                    !map.contains_key("type")
+                        && !map.contains_key("properties")
+                        && value.as_array().is_some_and(|alts| !alts.is_empty() && alts.iter().all(|a| node(a, depth + 1, budget)))
+                }
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        // Every object is closed, which strict mode requires.
+        let is_object = types.contains(&"object") || map.contains_key("properties");
+        !is_object || map.get("additionalProperties") == Some(&Value::Bool(false))
+    }
+    let mut budget = STRICT_MAX_NODES;
+    schema.get("type").and_then(Value::as_str) == Some("object") && node(schema, 0, &mut budget)
+}
+
+/// How the tool a request forces is asked for on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Forcing {
+    /// `tool_choice: {"type": "tool", "name": …}`, as for every model that
+    /// accepts it.
+    Forced,
+    /// `tool_choice: auto`, an instruction in the system prompt, and
+    /// `strict: true` on the tool when its schema qualifies and `strict` is
+    /// allowed.
+    Asked { strict: bool },
+}
+
 pub struct AnthropicProvider {
     client: reqwest::Client,
     api_key: String,
@@ -267,12 +547,19 @@ pub struct AnthropicProvider {
 
 impl AnthropicProvider {
     /// Build from the environment. Returns `None` when no key is configured, so
-    /// an app with declared-but-unused agents still boots.
-    pub fn from_env() -> Option<Self> {
+    /// an app with declared-but-unused agents still boots, and `Some(Err)`
+    /// when [`ANTHROPIC_VERSION_ENV`] is set to something that is not a
+    /// version (reported when a Claude model is asked for, and by `doctor`).
+    pub fn from_env() -> Option<Result<Self, String>> {
         let api_key = std::env::var("ANTHROPIC_API_KEY").ok().filter(|k| !k.is_empty())?;
         let base_url = std::env::var("ANTHROPIC_BASE_URL")
             .unwrap_or_else(|_| "https://api.anthropic.com".into());
-        Self::new(api_key, base_url)
+        let provider = Self::new(api_key, base_url)?;
+        Some(match version_from_env() {
+            Ok(Some(v)) => provider.with_version(&v),
+            Ok(None) => Ok(provider),
+            Err(e) => Err(e),
+        })
     }
 
     pub fn new(api_key: String, base_url: String) -> Option<Self> {
@@ -283,8 +570,55 @@ impl AnthropicProvider {
                 .ok()?,
             api_key,
             base_url,
-            version: "2023-06-01".into(),
+            version: ANTHROPIC_VERSION.into(),
         })
+    }
+
+    /// The same provider sending `anthropic-version: version`.
+    pub fn with_version(mut self, version: &str) -> Result<Self, String> {
+        if !valid_api_version(version) {
+            return Err(format!(
+                "{version:?} is not an Anthropic API version (YYYY-MM-DD, e.g. 2026-10-21) (WC101)"
+            ));
+        }
+        self.version = version.to_string();
+        Ok(self)
+    }
+
+    /// The `anthropic-version` this provider sends.
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    async fn send(&self, req: &CompletionRequest<'_>, body: &Value) -> Result<Value, String> {
+        let mut request = self
+            .client
+            .post(format!("{}/v1/messages", self.base_url.trim_end_matches('/')))
+            .header("x-api-key", &self.api_key)
+            .header("anthropic-version", &self.version)
+            .header("content-type", "application/json");
+        let betas = &req.agent.betas;
+        if !betas.is_empty() {
+            // Refused at boot already; checked again because this is a header.
+            if let Some(problem) = betas.iter().find_map(|b| beta_problem(b)) {
+                return Err(format!("agent {:?}: {problem} (WC101)", req.agent.name));
+            }
+            request = request.header("anthropic-beta", betas.join(","));
+        }
+        send_with_retries("anthropic", request.json(body)).await
+    }
+}
+
+/// [`ANTHROPIC_VERSION_ENV`], when set: `Err` when it is not a version.
+pub fn version_from_env() -> Result<Option<String>, String> {
+    match std::env::var(ANTHROPIC_VERSION_ENV) {
+        Ok(v) if v.trim().is_empty() => Ok(None),
+        Ok(v) if valid_api_version(v.trim()) => Ok(Some(v.trim().to_string())),
+        Ok(v) => Err(format!(
+            "{ANTHROPIC_VERSION_ENV} is {v:?}, which is not an Anthropic API version (YYYY-MM-DD, \
+             e.g. 2026-10-21); unset it to send {ANTHROPIC_VERSION} (WC101)"
+        )),
+        Err(_) => Ok(None),
     }
 }
 
@@ -303,17 +637,49 @@ impl ModelProvider for AnthropicProvider {
     ) -> BoxFuture<'a, Result<ProviderResponse, String>> {
         Box::pin(async move {
             let agent = req.agent;
-            let body = anthropic_body(req);
-
-            let request = self
-                .client
-                .post(format!("{}/v1/messages", self.base_url.trim_end_matches('/')))
-                .header("x-api-key", &self.api_key)
-                .header("anthropic-version", &self.version)
-                .header("content-type", "application/json")
-                .json(&body);
-            let payload = send_with_retries("anthropic", request).await?;
-            parse_anthropic(&payload, &agent.model)
+            let forced = req.force_tool.filter(|_| !req.tools.is_empty());
+            let mut forcing = if forced.is_some() && refuses_forced_tools(&agent.model) {
+                Forcing::Asked { strict: true }
+            } else {
+                Forcing::Forced
+            };
+            loop {
+                let body = anthropic_body_as(req, forcing);
+                if self.version.as_str() >= SAMPLING_REFUSED_FROM
+                    && let Some(k) = ["temperature", "top_p", "top_k"].into_iter().find(|k| body.get(k).is_some())
+                {
+                    return Err(format!(
+                        "agent {:?} sends {k}, which anthropic-version {} refuses on every model; remove \
+                         it (temperature= or options=), or send API version {ANTHROPIC_VERSION} (WC101)",
+                        agent.name, self.version
+                    ));
+                }
+                match self.send(req, &body).await {
+                    Ok(payload) => {
+                        let mut response = parse_anthropic(&payload, &agent.model)?;
+                        response.unforced = matches!(forcing, Forcing::Asked { .. });
+                        return Ok(response);
+                    }
+                    // An unlisted model that refuses forcing: ask instead,
+                    // and remember it, so no later call pays for the 400.
+                    Err(e) if forced.is_some() && forcing == Forcing::Forced && is_forced_tool_refusal(&e) => {
+                        tracing::info!(model = %agent.model, "the model refuses a forced tool_choice; asking instead");
+                        if let Ok(mut set) = learned_unforceable().lock() {
+                            set.insert(agent.model.clone());
+                        }
+                        forcing = Forcing::Asked { strict: true };
+                    }
+                    // A schema the API would not compile under `strict`:
+                    // send it as every other model gets it, and remember.
+                    Err(e) if forcing == (Forcing::Asked { strict: true }) && strict_tool(req, forcing).is_some() && is_schema_refusal(&e) => {
+                        if let (Some(schema), Ok(mut set)) = (strict_tool(req, forcing), strict_refused().lock()) {
+                            set.insert(schema.to_string());
+                        }
+                        forcing = Forcing::Asked { strict: false };
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         })
     }
 }
@@ -325,8 +691,29 @@ fn wire_temperature(t: f32) -> Value {
     json!(t.to_string().parse::<f64>().unwrap_or(f64::from(t)))
 }
 
-/// The Messages API request body for one completion.
+/// The Messages API request body for one completion, as it is first sent: a
+/// forced tool is forced, unless the model refuses forcing
+/// ([`refuses_forced_tools`]), when it is asked for instead (see
+/// [`AnthropicProvider`]'s `complete`).
 pub fn anthropic_body(req: &CompletionRequest<'_>) -> Value {
+    let forcing = if req.force_tool.is_some() && refuses_forced_tools(&req.agent.model) {
+        Forcing::Asked { strict: true }
+    } else {
+        Forcing::Forced
+    };
+    anthropic_body_as(req, forcing)
+}
+
+/// The schema of the forced tool, when it goes out with `strict: true`.
+fn strict_tool<'a>(req: &'a CompletionRequest<'_>, forcing: Forcing) -> Option<&'a Value> {
+    let Forcing::Asked { strict: true } = forcing else { return None };
+    let name = req.force_tool?;
+    let schema = &req.tools.iter().find(|t| t.name == name)?.input_schema;
+    let refused = strict_refused().lock().is_ok_and(|s| s.contains(&schema.to_string()));
+    (!refused && strict_compatible(schema)).then_some(schema)
+}
+
+fn anthropic_body_as(req: &CompletionRequest<'_>, forcing: Forcing) -> Value {
     let agent = req.agent;
     let messages: Vec<Value> = req
         .conversation
@@ -346,7 +733,10 @@ pub fn anthropic_body(req: &CompletionRequest<'_>) -> Value {
         body["temperature"] = wire_temperature(t);
     }
 
+    let forced = req.force_tool.filter(|_| !req.tools.is_empty());
+    let asked = forced.filter(|_| matches!(forcing, Forcing::Asked { .. }));
     let system = full_system(req);
+    let mut blocks = Vec::new();
     if !system.is_empty() {
         // Block form so a cache breakpoint can sit on it. The system prompt
         // and tool list are identical on every step of a run, which is exactly
@@ -355,10 +745,22 @@ pub fn anthropic_body(req: &CompletionRequest<'_>) -> Value {
         if agent.cache {
             block["cache_control"] = json!({"type": "ephemeral"});
         }
-        body["system"] = json!([block]);
+        blocks.push(block);
+    }
+    // A tool that cannot be forced is asked for: a block of its own, after
+    // the cached one, so the cached prefix is the same on every step.
+    if let Some(name) = asked {
+        blocks.push(json!({"type": "text", "text": format!(
+            "Answer by calling the {name} tool now: its arguments are your whole answer. \
+             Do not answer in plain text."
+        )}));
+    }
+    if !blocks.is_empty() {
+        body["system"] = Value::Array(blocks);
     }
     if !req.tools.is_empty() {
         let n = req.tools.len();
+        let strict = strict_tool(req, forcing).is_some();
         body["tools"] = Value::Array(
             req.tools
                 .iter()
@@ -369,6 +771,9 @@ pub fn anthropic_body(req: &CompletionRequest<'_>) -> Value {
                         "description": t.description,
                         "input_schema": t.input_schema,
                     });
+                    if strict && asked == Some(t.name.as_str()) {
+                        tool["strict"] = json!(true);
+                    }
                     if agent.cache && i + 1 == n {
                         tool["cache_control"] = json!({"type": "ephemeral"});
                     }
@@ -376,8 +781,10 @@ pub fn anthropic_body(req: &CompletionRequest<'_>) -> Value {
                 })
                 .collect(),
         );
-        if let Some(name) = req.force_tool {
-            body["tool_choice"] = json!({"type": "tool", "name": name});
+        match (forced, forcing) {
+            (Some(name), Forcing::Forced) => body["tool_choice"] = json!({"type": "tool", "name": name}),
+            (Some(_), Forcing::Asked { .. }) => body["tool_choice"] = json!({"type": "auto"}),
+            (None, _) => {}
         }
     }
     apply_options(&mut body, &agent.options);
@@ -444,11 +851,32 @@ pub fn parse_anthropic(payload: &Value, model: &str) -> Result<ProviderResponse,
         Some("tool_use") => StopReason::ToolUse,
         Some("end_turn") | Some("stop_sequence") => StopReason::EndTurn,
         Some("max_tokens") => StopReason::MaxTokens,
+        Some("model_context_window_exceeded") => StopReason::ContextWindow,
+        Some("refusal") => StopReason::Refusal,
+        // `pause_turn` is the one other value, and it cannot arise: it ends a
+        // server-tool loop, and WebCortex never sends a server tool (every
+        // tool is a route with an input schema, and `tools` is a reserved
+        // option no app can set).
         _ => StopReason::Other,
     };
+    let refusal = (stop_reason == StopReason::Refusal).then(|| {
+        let details = payload.get("stop_details");
+        let field = |k: &str| details.and_then(|d| d.get(k)).and_then(|v| v.as_str()).map(str::to_string);
+        Refusal { category: field("category"), explanation: field("explanation") }
+    });
 
+    // With `usage.iterations` (a server-side fallback, compaction), the top
+    // level counts only the attempt that produced this message; every
+    // attempt is billed on its own entry, so a budget is charged their sum.
     let usage = payload.get("usage");
-    let get = |k: &str| token_count(usage.and_then(|u| u.get(k)));
+    let iterations = usage
+        .and_then(|u| u.get("iterations"))
+        .and_then(|i| i.as_array())
+        .filter(|i| !i.is_empty());
+    let get = |k: &str| match iterations {
+        Some(attempts) => attempts.iter().fold(0u64, |sum, a| sum.saturating_add(token_count(a.get(k)))),
+        None => token_count(usage.and_then(|u| u.get(k))),
+    };
     Ok(ProviderResponse {
         text,
         tool_calls,
@@ -463,6 +891,8 @@ pub fn parse_anthropic(payload: &Value, model: &str) -> Result<ProviderResponse,
             .unwrap_or(model)
             .to_string(),
         raw_content: Value::Array(raw),
+        refusal,
+        unforced: false,
     })
 }
 
@@ -737,6 +1167,8 @@ pub fn parse_openai(payload: &Value, model: &str) -> Result<ProviderResponse, St
             .unwrap_or(model)
             .to_string(),
         raw_content: Value::Array(raw),
+        refusal: None,
+        unforced: false,
     })
 }
 
@@ -984,6 +1416,8 @@ impl ModelProvider for ScriptedProvider {
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
                     model,
+                    refusal: None,
+                    unforced: false,
                 }),
                 Turn::Text(text) => Ok(ProviderResponse {
                     raw_content: json!([{"type": "text", "text": text}]),
@@ -995,6 +1429,8 @@ impl ModelProvider for ScriptedProvider {
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
                     model,
+                    refusal: None,
+                    unforced: false,
                 }),
                 Turn::Tool { name, arguments } => {
                     let id = format!("call_{n}");
@@ -1011,6 +1447,8 @@ impl ModelProvider for ScriptedProvider {
                         cache_read_tokens: 0,
                         cache_write_tokens: 0,
                         model,
+                        refusal: None,
+                        unforced: false,
                     })
                 }
                 Turn::Tools(list) => {
@@ -1031,6 +1469,8 @@ impl ModelProvider for ScriptedProvider {
                         cache_read_tokens: 0,
                         cache_write_tokens: 0,
                         model,
+                        refusal: None,
+                        unforced: false,
                     })
                 }
             }
@@ -1057,6 +1497,8 @@ impl ModelProvider for ScriptedProvider {
 ///   test can see what context providers injected
 /// * `options?`             — answer with the request options the call
 ///   carries (the provider's merged with the agent's), as JSON
+/// * `fail:<message>`       — fail as a provider error with that message
+/// * `refuse:<category>`    — decline, as a `refusal` with that category
 /// * anything else          — answered as text, prefixed by the agent name
 ///
 /// After tool results come back the fake answers with a text summary of them,
@@ -1094,6 +1536,8 @@ impl ModelProvider for FakeProvider {
                     cache_write_tokens: 0,
                     model: model.clone(),
                     raw_content: raw,
+                    refusal: None,
+                    unforced: false,
                 })
             };
 
@@ -1202,6 +1646,18 @@ impl ModelProvider for FakeProvider {
             // `fail:anthropic 529: overloaded`.
             if let Some(message) = text.trim().strip_prefix("fail:") {
                 return Err(message.trim().to_string());
+            }
+
+            // `refuse:<category>` declines as Anthropic's classifiers do: no
+            // content, `stop_reason: refusal`, the category in the details.
+            if let Some(category) = text.trim().strip_prefix("refuse:") {
+                let category = category.trim();
+                let mut response = done(String::new(), Vec::new(), json!([]), StopReason::Refusal)?;
+                response.refusal = Some(Refusal {
+                    category: (!category.is_empty()).then(|| category.to_string()),
+                    explanation: Some("declined by the fake provider".into()),
+                });
+                return Ok(response);
             }
 
             let mut calls = Vec::new();
@@ -1538,6 +1994,351 @@ mod tests {
         assert_eq!(retry_delay(0, Some(Duration::from_secs(2))), Duration::from_secs(2));
         assert_eq!(retry_delay(0, Some(Duration::from_secs(3600))), Duration::from_millis(250), "a long wait is not honoured");
         assert_eq!(retry_delay(u32::MAX, None), Duration::from_millis(250 << 6), "no shift overflow");
+    }
+
+    // ------------------------------------------------ the current Claude API
+
+    fn closed_schema() -> Value {
+        json!({"type": "object", "properties": {"label": {"type": "string", "enum": ["a", "b"]}},
+               "required": ["label"], "additionalProperties": false})
+    }
+
+    fn forced_request<'a>(agent: &'a AgentDef, conversation: &'a Conversation, tools: &'a [ToolSpec]) -> CompletionRequest<'a> {
+        CompletionRequest { agent, conversation, tools, force_tool: Some("respond"), system_suffix: "" }
+    }
+
+    fn respond_tool(schema: Value) -> Vec<ToolSpec> {
+        vec![ToolSpec { name: "respond".into(), description: "Answer.".into(), input_schema: schema }]
+    }
+
+    fn agent(model: &str) -> AgentDef {
+        serde_json::from_value(json!({"name": "a", "model": model, "system": "Be brief."})).unwrap()
+    }
+
+    #[test]
+    fn a_model_that_accepts_forcing_gets_the_same_body_as_before() {
+        let conversation = Conversation::default();
+        let tools = respond_tool(closed_schema());
+        for model in ["claude-opus-5", "claude-haiku-5-5", "claude-sonnet-5", "claude-opus-5-50", "claude-fable-5"] {
+            let def = agent(model);
+            let body = anthropic_body(&forced_request(&def, &conversation, &tools));
+            assert_eq!(body["tool_choice"], json!({"type": "tool", "name": "respond"}), "{model}");
+            assert!(body["tools"][0].get("strict").is_none(), "{model}");
+            assert_eq!(body["system"].as_array().unwrap().len(), 1, "{model}: no instruction block");
+            assert_eq!(body["system"][0], json!({"type": "text", "text": "Be brief.", "cache_control": {"type": "ephemeral"}}));
+        }
+    }
+
+    #[test]
+    fn a_model_that_refuses_forcing_is_asked_with_auto_strict_and_an_instruction() {
+        let conversation = Conversation::default();
+        for model in FORCED_TOOL_REFUSED_BY.iter().map(|m| m.to_string())
+            .chain(["anthropic.claude-opus-5-5".into(), "global.anthropic.claude-fable-5-2".into(), "claude-sonnet-5-5[1m]".into()])
+        {
+            let def = agent(&model);
+            let tools = respond_tool(closed_schema());
+            let body = anthropic_body(&forced_request(&def, &conversation, &tools));
+            assert_eq!(body["tool_choice"], json!({"type": "auto"}), "{model}");
+            assert_eq!(body["tools"][0]["strict"], json!(true), "{model}: a closed schema is sent strict");
+            let system = body["system"].as_array().unwrap();
+            assert_eq!(system.len(), 2, "{model}");
+            assert_eq!(system[0]["text"], "Be brief.", "the cached block is unchanged");
+            assert!(system[1]["text"].as_str().unwrap().contains("calling the respond tool"), "{model}");
+            assert!(system[1].get("cache_control").is_none());
+            // An open schema is not strict-compatible: asked, without strict.
+            let tools = respond_tool(json!({"type": "object", "properties": {"label": {"type": "string"}}}));
+            let body = anthropic_body(&forced_request(&def, &conversation, &tools));
+            assert_eq!(body["tool_choice"], json!({"type": "auto"}));
+            assert!(body["tools"][0].get("strict").is_none(), "{model}");
+        }
+        // Only the forced tool is made strict, and nothing is forced without a tool.
+        let def = agent("claude-opus-5-5");
+        let mut tools = respond_tool(closed_schema());
+        tools.insert(0, ToolSpec { name: "lookup".into(), description: "x".into(), input_schema: closed_schema() });
+        let body = anthropic_body(&forced_request(&def, &conversation, &tools));
+        assert!(body["tools"][0].get("strict").is_none());
+        assert_eq!(body["tools"][1]["strict"], json!(true));
+        let body = anthropic_body(&CompletionRequest { tools: &[], ..forced_request(&def, &conversation, &tools) });
+        assert!(body.get("tool_choice").is_none() && body["system"].as_array().unwrap().len() == 1);
+    }
+
+    #[test]
+    fn model_names_match_whole_ids_only() {
+        assert!(refuses_forced_tools("claude-opus-5-5"));
+        assert!(refuses_forced_tools("anthropic/claude-mythos-5-1"));
+        assert!(!refuses_forced_tools("claude-opus-5"));
+        assert!(!refuses_forced_tools("claude-opus-5-50"));
+        assert!(!refuses_forced_tools("xclaude-opus-5-5"));
+        assert!(!refuses_forced_tools("claude-haiku-5-5"), "Haiku 5.5 accepts forced tool use");
+    }
+
+    #[test]
+    fn strict_is_used_only_for_schemas_inside_the_documented_subset() {
+        assert!(strict_compatible(&closed_schema()));
+        let nested = json!({"type": "object", "additionalProperties": false, "required": ["items"], "properties": {
+            "items": {"type": "array", "minItems": 1, "items": {"type": "object", "additionalProperties": false,
+                "properties": {"when": {"type": "string", "format": "date"}, "n": {"type": ["integer", "null"]},
+                               "kind": {"anyOf": [{"type": "string"}, {"type": "boolean"}]}}}}}});
+        assert!(strict_compatible(&nested));
+        for (why, schema) in [
+            ("open object", json!({"type": "object", "properties": {}})),
+            ("open nested object", json!({"type": "object", "additionalProperties": false, "properties": {"x": {"type": "object"}}})),
+            ("bounds", json!({"type": "object", "additionalProperties": false, "properties": {"x": {"type": "integer", "minimum": 0}}})),
+            ("pattern", json!({"type": "object", "additionalProperties": false, "properties": {"x": {"type": "string", "pattern": "^a"}}})),
+            ("ref", json!({"type": "object", "additionalProperties": false, "properties": {"x": {"$ref": "#/$defs/X"}}, "$defs": {"X": {"type": "string"}}})),
+            ("oneOf", json!({"type": "object", "additionalProperties": false, "properties": {"x": {"oneOf": [{"type": "string"}]}}})),
+            ("anyOf beside type", json!({"type": "object", "additionalProperties": false, "properties": {"x": {"type": "string", "anyOf": [{"type": "string"}]}}})),
+            ("minItems 2", json!({"type": "object", "additionalProperties": false, "properties": {"x": {"type": "array", "minItems": 2}}})),
+            ("unknown format", json!({"type": "object", "additionalProperties": false, "properties": {"x": {"type": "string", "format": "ipv5"}}})),
+            ("nullable", json!({"type": "object", "additionalProperties": false, "properties": {"x": {"type": "string", "nullable": true}}})),
+            ("not an object at the root", json!({"type": "array", "items": {"type": "string"}})),
+            ("additionalProperties schema", json!({"type": "object", "additionalProperties": {"type": "string"}})),
+        ] {
+            assert!(!strict_compatible(&schema), "{why}");
+        }
+        let mut wide = serde_json::Map::new();
+        for i in 0..(STRICT_MAX_NODES + 1) {
+            wide.insert(format!("f{i}"), json!({"type": "string"}));
+        }
+        assert!(!strict_compatible(&json!({"type": "object", "additionalProperties": false, "properties": wide})), "too large");
+    }
+
+    #[test]
+    fn sampling_parameters_are_known_to_be_refused_by_the_newest_models() {
+        for m in ["claude-opus-4-7", "claude-opus-4-8", "claude-opus-5", "claude-opus-5-5", "anthropic/claude-sonnet-5",
+                  "claude-sonnet-5-5", "claude-fable-5-2", "claude-mythos-5-1", "anthropic.claude-opus-5-5"] {
+            assert!(rejects_sampling(m), "{m}");
+        }
+        for m in ["claude-opus-4-6", "claude-opus-4-5-20251101", "claude-opus-4-20250514", "claude-sonnet-4-6",
+                  "claude-haiku-4-5", "claude-haiku-5-5", "ollama/qwen3.5:9b", "gpt-5"] {
+            assert!(!rejects_sampling(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn refusals_and_a_full_context_window_are_their_own_stop_reasons() {
+        let r = parse_anthropic(&json!({"content": [], "stop_reason": "refusal", "model": "claude-fable-5-2",
+            "stop_details": {"type": "refusal", "category": "cyber", "explanation": "declined"},
+            "usage": {"input_tokens": 412, "output_tokens": 0}}), "m").unwrap();
+        assert_eq!(r.stop_reason, StopReason::Refusal);
+        assert_eq!(r.refusal, Some(Refusal { category: Some("cyber".into()), explanation: Some("declined".into()) }));
+        let e = r.refusal_error().unwrap();
+        assert!(e.contains("WC323") && e.contains("cyber") && e.contains("declined"), "{e}");
+        assert_eq!(crate::errors::classify_run_error(&e), "WC323");
+        // Both detail fields may be null, permanently.
+        let r = parse_anthropic(&json!({"content": [], "stop_reason": "refusal",
+            "stop_details": {"type": "refusal", "category": null, "explanation": null}}), "m").unwrap();
+        assert!(r.refusal_error().unwrap().contains("none given"));
+        assert!(!r.skipped_unforced("x"), "a refusal is reported as a refusal, not as a skipped call");
+        let r = parse_anthropic(&json!({"content": [{"type": "text", "text": "par"}],
+            "stop_reason": "model_context_window_exceeded"}), "m").unwrap();
+        assert_eq!(r.stop_reason, StopReason::ContextWindow);
+        assert!(r.refusal.is_none() && r.refusal_error().is_none());
+    }
+
+    #[test]
+    fn every_attempt_in_usage_iterations_is_charged() {
+        let r = parse_anthropic(&json!({"model": "claude-opus-4-8", "stop_reason": "end_turn",
+            "content": [{"type": "fallback", "from": {"model": "claude-fable-5"}, "to": {"model": "claude-opus-4-8"},
+                         "trigger": {"type": "refusal", "category": "cyber"}},
+                        {"type": "text", "text": "Hi"}],
+            "usage": {"input_tokens": 412, "output_tokens": 264, "iterations": [
+                {"type": "message", "model": "claude-fable-5", "input_tokens": 535, "output_tokens": 0,
+                 "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                {"type": "fallback_message", "model": "claude-opus-4-8", "input_tokens": 412, "output_tokens": 264,
+                 "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}]}}), "claude-fable-5").unwrap();
+        assert_eq!((r.input_tokens, r.output_tokens), (947, 264));
+        assert_eq!(r.model, "claude-opus-4-8");
+        assert_eq!(r.text, "Hi");
+        assert_eq!(r.raw_content[0]["type"], "fallback", "the fallback block is replayed where it appeared");
+    }
+
+    #[test]
+    fn api_versions_and_betas_are_validated() {
+        assert!(valid_api_version("2026-10-21") && valid_api_version("2023-06-01"));
+        for bad in ["2026-10-2", "2026/10/21", "latest", "2026-10-21\r\nx: y", ""] {
+            assert!(!valid_api_version(bad), "{bad:?}");
+        }
+        assert!(beta_problem("server-side-fallback-2026-07-01").is_none());
+        for bad in ["", "Fast-Mode", "a,b", "a b", "x\r\nx-api-key: 1", &"a".repeat(65)] {
+            assert!(beta_problem(bad).is_some(), "{bad:?}");
+        }
+        let p = AnthropicProvider::new("k".into(), "http://x.test".into()).unwrap();
+        assert_eq!(p.version(), ANTHROPIC_VERSION);
+        assert!(p.with_version("2026-13").is_err());
+    }
+
+    /// What the stand-in upstream was sent: headers and JSON body, per request.
+    type Seen = std::sync::Arc<std::sync::Mutex<Vec<(std::collections::HashMap<String, String>, Value)>>>;
+
+    /// A stand-in for the Messages API on a local port: answers each request
+    /// with the next scripted `(status, body)` and keeps what it was sent.
+    struct Upstream {
+        url: String,
+        seen: Seen,
+    }
+
+    impl Upstream {
+        async fn start(answers: Vec<(u16, Value)>) -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let seen: Seen = Default::default();
+            let log = seen.clone();
+            tokio::spawn(async move {
+                let mut answers = answers.into_iter();
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let (head_end, length) = loop {
+                        let n = socket.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break (0, 0);
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..i]).to_lowercase();
+                            let length = head.lines().find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+                            break (i + 4, length);
+                        }
+                    };
+                    while buf.len() < head_end + length {
+                        let n = socket.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let headers = head.lines().skip(1).filter_map(|l| l.split_once(':'))
+                        .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string())).collect();
+                    let body = serde_json::from_slice(&buf[head_end..]).unwrap_or(Value::Null);
+                    log.lock().unwrap().push((headers, body));
+                    let (status, answer) = answers.next().unwrap_or((500, json!({"error": {"message": "no more answers"}})));
+                    let data = answer.to_string();
+                    let reply = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{data}",
+                        data.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+            Self { url, seen }
+        }
+
+        fn bodies(&self) -> Vec<Value> {
+            self.seen.lock().unwrap().iter().map(|(_, b)| b.clone()).collect()
+        }
+
+        fn headers(&self, i: usize) -> std::collections::HashMap<String, String> {
+            self.seen.lock().unwrap()[i].0.clone()
+        }
+    }
+
+    fn called(name: &str) -> Value {
+        json!({"model": "m", "stop_reason": "tool_use", "usage": {"input_tokens": 3, "output_tokens": 2},
+               "content": [{"type": "tool_use", "id": "t1", "name": name, "input": {"label": "a"}}]})
+    }
+
+    const FORCED_400: &str = "tool_choice: type \"tool\" and \"any\" are not supported for this model.";
+
+    #[tokio::test]
+    async fn an_unlisted_model_that_refuses_forcing_is_asked_instead_and_remembered() {
+        let model = format!("claude-next-{}", uuid::Uuid::new_v4().simple());
+        let up = Upstream::start(vec![
+            (400, json!({"type": "error", "error": {"type": "invalid_request_error", "message": FORCED_400}})),
+            (200, called("respond")),
+            (200, called("respond")),
+        ]).await;
+        let provider = AnthropicProvider::new("k".into(), up.url.clone()).unwrap();
+        let def = agent(&model);
+        let conversation = Conversation { messages: vec![super::super::Message { role: "user".into(), content: json!("hi") }] };
+        let tools = respond_tool(closed_schema());
+        assert!(!refuses_forced_tools(&model));
+        let r = provider.complete(&forced_request(&def, &conversation, &tools)).await.unwrap();
+        assert!(r.unforced && r.calls("respond"));
+        let bodies = up.bodies();
+        assert_eq!(bodies.len(), 2, "the refused request, then the same step unforced");
+        assert_eq!(bodies[0]["tool_choice"]["type"], "tool");
+        assert_eq!(bodies[1]["tool_choice"]["type"], "auto");
+        assert_eq!(bodies[1]["tools"][0]["strict"], json!(true));
+        assert_eq!(bodies[0]["messages"], bodies[1]["messages"]);
+        // Remembered for the life of the process: no second 400.
+        assert!(refuses_forced_tools(&model));
+        provider.complete(&forced_request(&def, &conversation, &tools)).await.unwrap();
+        assert_eq!(up.bodies().len(), 3);
+        assert_eq!(up.bodies()[2]["tool_choice"]["type"], "auto");
+        assert_eq!(up.headers(0).get("anthropic-version").map(String::as_str), Some(ANTHROPIC_VERSION));
+        assert!(!up.headers(0).contains_key("anthropic-beta"), "no betas, no header");
+    }
+
+    #[tokio::test]
+    async fn any_other_400_is_reported_not_retried() {
+        let up = Upstream::start(vec![(400, json!({"error": {"message": "max_tokens: too large"}}))]).await;
+        let provider = AnthropicProvider::new("k".into(), up.url.clone()).unwrap();
+        let def = agent(&format!("claude-other-{}", uuid::Uuid::new_v4().simple()));
+        let conversation = Conversation::default();
+        let tools = respond_tool(closed_schema());
+        let e = provider.complete(&forced_request(&def, &conversation, &tools)).await.unwrap_err();
+        assert!(e.contains("max_tokens: too large"), "{e}");
+        assert_eq!(up.bodies().len(), 1);
+        assert!(!refuses_forced_tools(&def.model));
+    }
+
+    #[tokio::test]
+    async fn a_schema_strict_mode_cannot_compile_is_sent_without_strict() {
+        // Unique, so the process-wide memory of refused schemas is this test's.
+        let schema = json!({"type": "object", "additionalProperties": false, "required": ["label"],
+            "properties": {"label": {"type": "string", "description": uuid::Uuid::new_v4().to_string()}}});
+        let up = Upstream::start(vec![
+            (400, json!({"error": {"message": "tools.0.custom.input_schema: schema is too complex for strict mode"}})),
+            (200, called("respond")),
+            (200, called("respond")),
+        ]).await;
+        let provider = AnthropicProvider::new("k".into(), up.url.clone()).unwrap();
+        let def = agent("claude-opus-5-5");
+        let conversation = Conversation::default();
+        let tools = respond_tool(schema);
+        let r = provider.complete(&forced_request(&def, &conversation, &tools)).await.unwrap();
+        assert!(r.unforced && r.calls("respond"));
+        let bodies = up.bodies();
+        assert_eq!(bodies[0]["tools"][0]["strict"], json!(true));
+        assert!(bodies[1]["tools"][0].get("strict").is_none());
+        assert_eq!(bodies[1]["tool_choice"]["type"], "auto");
+        provider.complete(&forced_request(&def, &conversation, &tools)).await.unwrap();
+        assert!(up.bodies()[2]["tools"][0].get("strict").is_none(), "remembered");
+    }
+
+    #[tokio::test]
+    async fn the_api_version_and_betas_go_out_as_headers() {
+        let up = Upstream::start(vec![(200, called("respond")), (200, json!({"model": "m", "stop_reason": "refusal",
+            "content": [], "stop_details": {"type": "refusal", "category": "bio", "explanation": null}}))]).await;
+        let provider = AnthropicProvider::new("k".into(), up.url.clone()).unwrap().with_version("2026-10-21").unwrap();
+        let mut def = agent("claude-opus-5");
+        def.betas = vec!["server-side-fallback-2026-07-01".into(), "compact-2026-01-12".into()];
+        def.options.insert("fallbacks".into(), json!("default"));
+        let conversation = Conversation::default();
+        let tools = respond_tool(closed_schema());
+        provider.complete(&forced_request(&def, &conversation, &tools)).await.unwrap();
+        let headers = up.headers(0);
+        assert_eq!(headers["anthropic-version"], "2026-10-21");
+        assert_eq!(headers["anthropic-beta"], "server-side-fallback-2026-07-01,compact-2026-01-12");
+        assert_eq!(up.bodies()[0]["fallbacks"], "default");
+        let r = provider.complete(&forced_request(&def, &conversation, &tools)).await.unwrap();
+        assert_eq!(r.refusal.unwrap().category.as_deref(), Some("bio"));
+        // 2026-10-21 refuses sampling parameters: said before anything is sent.
+        def.temperature = Some(0.2);
+        let e = provider.complete(&forced_request(&def, &conversation, &tools)).await.unwrap_err();
+        assert!(e.contains("temperature") && e.contains("2026-10-21") && e.contains("WC101"), "{e}");
+        assert_eq!(up.bodies().len(), 2);
+        // A token that could break the header is refused, not sent.
+        def.temperature = None;
+        def.betas = vec!["x\r\nx-api-key: stolen".into()];
+        let e = provider.complete(&forced_request(&def, &conversation, &tools)).await.unwrap_err();
+        assert!(e.contains("WC101"), "{e}");
+        assert_eq!(up.bodies().len(), 2);
     }
 
     #[test]

@@ -201,15 +201,17 @@ or `iss` claim. A token whose `sub` equals an API key's `id` is refused. See
 ### `app.models(**aliases)`
 
 ```python
-app.models(default="claude-opus-5", fast="claude-haiku-4-5-20251001", local="ollama/qwen3.5:9b")
+app.models(default="claude-opus-5", fast="claude-haiku-4-5", local="ollama/qwen3.5:9b")
 ```
 
 `default` and `fast` have built-in values. Aliases may chain.
 
-### `app.provider(name, *, base_url, kind="openai", api_key_env=None, options=None)`
+### `app.provider(name, *, base_url, kind="openai", api_key_env=None, options=None, api_version=None)`
 
 Reachable as `<name>/<model>`. `kind` is `"openai"` or `"anthropic"`. `options` are extra
-request-body fields for every call to it.
+request-body fields for every call to it. `api_version` (`kind="anthropic"` only, `YYYY-MM-DD`)
+is the `anthropic-version` header; unset, it is `WEBCORTEX_ANTHROPIC_VERSION` or `2023-06-01`.
+See [Models](models.md#the-api-version).
 
 ### `app.request_options(provider, /, **options)`
 
@@ -283,6 +285,7 @@ app.agent(
     tool=True,
     output=None,             # a dataclass, TypedDict or object schema the answer must match
     options=None,            # extra provider request-body fields, e.g. {"seed": 7}
+    betas=None,              # Anthropic beta names, sent as the anthropic-beta header
 )
 ```
 
@@ -296,7 +299,13 @@ answers `{run_id, agent, path, status, output, steps, usage, trace_id?, data?, c
 pending_approval?, session_id?}`. With `output=` the agent answers through a `final_answer`
 tool, the runtime validates the answer (two corrections, then `failed` / `WC318`) and `data`
 holds it: see [Structured output](structured-output.md). `trace_id` names the run's
-[trace](tracing.md).
+[trace](tracing.md). A model that declines fails the run with `WC323`; a model that refuses
+forced tool use and will not call `final_answer` when asked twice fails it with `WC324`.
+
+`betas` (2.11) is for a model the Anthropic provider serves (a boot error otherwise), each name
+`[a-z0-9-]`; the body fields a beta needs go in `options`, e.g.
+`betas=["server-side-fallback-2026-07-01"], options={"fallbacks": "default"}`. See
+[Models](models.md#refusals-and-server-side-fallback).
 
 ### `@app.behaviour(name=None, **opts)`
 

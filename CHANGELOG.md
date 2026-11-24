@@ -64,6 +64,30 @@ Built on 2.10.0, whose bridge and hot path are unchanged.
   **WC321**, **WC322** (confirmation required), **WC507** (actuators run only in the served app).
 - The `interop` extra (`mcp>=2.0`), test-only: `tests/test_mcp_interop.py` drives the server
   with the official Python SDK over stdio and Streamable HTTP in both eras.
+- **The current Claude API** ([docs/models.md](docs/models.md#claude-models)):
+  - **Structured output on models that refuse forced tool use.** Claude Opus 5.5, Sonnet 5.5,
+    Fable 5.1/5.2 and Mythos 5.1/5.2 answer a forced `tool_choice` with a 400, which broke
+    `output=`, `ctx.ask(schema=...)` and flow routing on them. The Anthropic provider now asks
+    instead: `tool_choice: auto`, an instruction in a second system block, and `strict: true`
+    on the tool when its schema is inside the strict subset (dataclass and `TypedDict` outputs
+    usually are). An answer in text is asked for once more, then fails with **WC324**; prose is
+    never taken for structured output on such a call. A model not on the list that gives the
+    same 400 is retried unforced and remembered for the process. Other models are forced as
+    before, with the same request body.
+  - **Refusals** (`stop_reason: "refusal"`) are **WC323**, carrying `stop_details.category`: an
+    agent run fails (nothing the model sent with it is kept in the session), `ctx.ask` raises with `code` and
+    `category`, a flow answers 502. Never an answer, never structured output.
+    `model_context_window_exceeded` is cut off like `max_tokens`, as **WC325**.
+  - **`betas=[...]` on `app.agent`**, sent as `anthropic-beta`: for server-side refusal
+    fallback (`betas=["server-side-fallback-2026-07-01"], options={"fallbacks": "default"}`),
+    compaction or task budgets. Anthropic models only (boot error otherwise), `[a-z0-9-]`
+    tokens, part of a cassette's fingerprint when set, listed by `GET /_webcortex/agents`.
+  - **The API version is configurable**: `WEBCORTEX_ANTHROPIC_VERSION`, or
+    `app.provider(..., kind="anthropic", api_version=...)`; validated as `YYYY-MM-DD`.
+  - `webcortex check` warns (`model.sampling_rejected`) when an agent or behaviour sets
+    `temperature`, `top_p` or `top_k` for a Claude model that refuses them.
+  - `usage.iterations` (fallback and compaction attempts) is summed, so every billed attempt
+    is charged to the budget.
 
 ### Changed
 
@@ -94,6 +118,14 @@ Built on 2.10.0, whose bridge and hot path are unchanged.
     unresolved `$ref`).
 14. CRUD tools from `app.resource(..., tools=True)` declare `destructive` (create no; update and
     delete yes).
+15. The built-in `fast` alias is `claude-haiku-4-5`, the undated alias of the
+    `claude-haiku-4-5-20251001` it named before: the same model. A cassette recorded against
+    the built-in `fast` fingerprints the concrete name, so it goes stale once (WC319); record
+    it again.
+16. The Anthropic provider still sends `anthropic-version: 2023-06-01`. `2026-10-21` is opt-in,
+    because it refuses `temperature`, `top_p` and `top_k` on every model (WebCortex sends
+    `temperature` whenever an app sets it); under it such a call fails before it is sent,
+    with WC101. Every other request and response field WebCortex uses is unaffected.
 
 ### Known limits
 
@@ -114,6 +146,15 @@ Built on 2.10.0, whose bridge and hot path are unchanged.
 - Typed parameters are still converted, not validated (`strict_params` deferred).
 - The Windows code paths (stdio OS handles, closed pipes) are covered by a new CI job and were
   not run locally.
+- Which Claude models refuse forced tool use, and which reject sampling parameters, is a list
+  in `provider.rs` taken from the Claude docs (November 2026); a later model that refuses
+  forcing costs one 400 per process before it is learned. The strict-schema check is a
+  conservative reading of the documented subset, and the API's complexity limits for strict
+  tools are undocumented: a schema it refuses is resent without `strict`.
+- With server-side fallback, the ledger and the step record still name the model the agent
+  asked for, not the fallback that answered.
+- The new Claude API behaviour was tested against a local stand-in for `/v1/messages`, not the
+  live API.
 
 ### Tests
 
@@ -125,6 +166,12 @@ in `proptest_fuzz.rs`. Python: 1,391 passed on 3.13 (1,191 at 2.10.0), and the 1
 Rust: 388 in webcortex-core (327 unit, 61 integration and doc) and 13 in webcortex-py. clippy
 `-D warnings`, `cargo audit` and `mkdocs build --strict` are clean. The 2.10.0 bridge files are
 untouched, and its differential tests pass.
+
+The Claude API work adds `test_2_11_claude_api.py` (10 tests, through a local stand-in for
+`/v1/messages` that answers a forced call to an unforceable model with the API's 400) and 24
+Rust tests in `provider.rs` (wire-level, against a local upstream), `agent.rs`, `flow.rs`,
+`replay.rs`, `manifest.rs` and `surface.rs`: webcortex-core is at 412 (351 unit), and the
+Python suite gains 10 (1,346 → 1,356 passed locally on 3.13, without the `interop` extra).
 
 ## [2.10.0] — 2026-11-22
 

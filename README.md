@@ -241,7 +241,7 @@ The cost of an agent system is which model answers, how much context each call
 carries, and how many calls are made. Each has a declaration.
 
 ```python
-app.models(default="claude-opus-5", fast="claude-haiku-4-5-20251001",
+app.models(default="claude-opus-5", fast="claude-haiku-4-5",
            local="ollama/qwen3.5:9b")
 app.provider("groq", base_url="https://api.groq.com/openai/v1", api_key_env="GROQ_API_KEY")
 app.pricing("claude-opus-5", input_per_mtok=5, output_per_mtok=25)

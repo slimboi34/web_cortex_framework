@@ -41,17 +41,23 @@ def _free_port() -> int:
 
 class Recorder:
     """A local HTTP endpoint that remembers every POST. As an OTLP collector it
-    answers `{}`; as a model provider it answers in the wire format of the path."""
+    answers `{}`; as a model provider it answers in the wire format of the path,
+    or with what `answer(path, headers, body)` returns (`(status, json)`) when
+    one is given."""
 
-    def __init__(self) -> None:
+    def __init__(self, answer=None) -> None:
         self.requests: list[tuple[str, dict, bytes]] = []
         recorder = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):  # noqa: N802
                 raw = self.rfile.read(int(self.headers.get("content-length", 0)))
-                recorder.requests.append((self.path, {k.lower(): v for k, v in self.headers.items()}, raw))
-                if self.path.endswith("/chat/completions"):
+                headers = {k.lower(): v for k, v in self.headers.items()}
+                recorder.requests.append((self.path, headers, raw))
+                status = 200
+                if answer is not None:
+                    status, out = answer(self.path, headers, json.loads(raw or b"null"))
+                elif self.path.endswith("/chat/completions"):
                     out = {"id": "x", "model": "m", "choices": [{"index": 0, "finish_reason": "stop",
                            "message": {"role": "assistant", "content": "ok"}}],
                            "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
@@ -62,7 +68,7 @@ class Recorder:
                 else:
                     out = {}
                 data = json.dumps(out).encode()
-                self.send_response(200)
+                self.send_response(status)
                 self.send_header("content-type", "application/json")
                 self.send_header("content-length", str(len(data)))
                 self.end_headers()

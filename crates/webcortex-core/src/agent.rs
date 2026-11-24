@@ -62,8 +62,8 @@ pub struct RunResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     /// Set when the run did not complete: a catalogued code (`WC3xx` for a
-    /// failure, `WC402` budget, `WC404` step limit, `WC312` cut off) and what
-    /// to do about it. Absent for `completed` and `awaiting_approval`.
+    /// failure, `WC323` a refusal, `WC402` budget, `WC404` step limit, `WC312`
+    /// or `WC325` cut off) and what to do about it. Absent for `completed` and `awaiting_approval`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,8 +91,9 @@ pub const MAX_OUTPUT_REPAIRS: u32 = 2;
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
     Completed,
-    /// The last response was cut off at `max_tokens`: `output` may be
-    /// incomplete, and any tool call in that response was not run.
+    /// The last response was cut off at `max_tokens` (WC312), or by the
+    /// model's context window (WC325): `output` may be incomplete, and any
+    /// tool call in that response was not run.
     MaxTokens,
     /// Hit `max_steps` before the model stopped asking for tools.
     StepLimit,
@@ -752,7 +753,7 @@ impl AgentRuntime {
                 };
                 self.provider.complete(&req).await
             };
-            st.force_final = false;
+            let was_forced = std::mem::take(&mut st.force_final);
             let response = match response {
                 Ok(r) => {
                     span.set("gen_ai.response.model", json!(r.model));
@@ -788,6 +789,19 @@ impl AgentRuntime {
                 .saturating_add(response.cache_read_tokens)
                 .saturating_add(response.cache_write_tokens);
 
+            // A refusal is a failed step and nothing else: what came with it
+            // is neither the answer nor structured output, and it is not kept
+            // in the conversation. A response that filled the context window
+            // is cut off, like one at max_tokens, under its own code.
+            let refused = response.refusal_error();
+            let (error, code) = match (&refused, &response.stop_reason) {
+                (Some(e), _) => (Some(e.clone()), Some("WC323".to_string())),
+                (None, StopReason::ContextWindow) => (
+                    Some("the response filled the model's context window before max_tokens (WC325)".to_string()),
+                    Some("WC325".to_string()),
+                ),
+                _ => (None, None),
+            };
             st.steps.push(Step {
                 index: st.usage.steps - 1,
                 kind: StepKind::Model,
@@ -795,13 +809,18 @@ impl AgentRuntime {
                 arguments: None,
                 result: Some(json!({"model": response.model, "input_tokens": st.last_input_tokens,
                                     "output_tokens": response.output_tokens})),
-                error: None,
-                code: None,
+                error,
+                code,
                 hint: None,
                 duration_ms: started.elapsed().as_millis() as u64,
             });
 
             st.emit();
+            if let Some(e) = refused {
+                app.tracer().event(st.span.as_ref(), "model", "model refused", Some("WC323"), vec![]);
+                self.audit.record(AuditEvent::agent_failed(&st.run_id, &st.def.name, &e));
+                return self.finish(app, st, RunStatus::Failed, None);
+            }
             if !response.text.is_empty() {
                 st.output = response.text.clone();
             }
@@ -818,10 +837,32 @@ impl AgentRuntime {
 
             // A truncated response may hold a half-written tool call; running
             // it would act on arguments the model never finished.
-            if response.stop_reason == StopReason::MaxTokens {
+            if matches!(response.stop_reason, StopReason::MaxTokens | StopReason::ContextWindow) {
                 return self.finish(app, st, RunStatus::MaxTokens, None);
             }
             if !runs_tools {
+                // The step that was to force final_answer could not force it
+                // (the model refuses a forced tool_choice) and the model
+                // answered in text again. It was asked once more already, by
+                // the correction that set `force_final`; prose is not taken
+                // for the answer, so the run fails here.
+                if was_forced && response.skipped_unforced(FINAL_TOOL) && st.entry.output_schema.is_some() {
+                    let message = provider::not_called_message(FINAL_TOOL, &response.model);
+                    st.steps.push(Step {
+                        index: st.usage.steps,
+                        kind: StepKind::Output,
+                        tool: Some(FINAL_TOOL.into()),
+                        arguments: None,
+                        result: None,
+                        error: Some(message.clone()),
+                        code: Some("WC324".into()),
+                        hint: None,
+                        duration_ms: 0,
+                    });
+                    app.tracer().event(st.span.as_ref(), "output", "answer tool not called", Some("WC324"), vec![]);
+                    self.audit.record(AuditEvent::agent_failed(&st.run_id, &st.def.name, &message));
+                    return self.finish(app, st, RunStatus::Failed, None);
+                }
                 // An agent with an output schema that answered in prose: take
                 // the JSON out of it if it is there and conforms (a local
                 // model that ignores tool_choice), otherwise say what was
@@ -1175,6 +1216,7 @@ impl AgentRuntime {
             policy: Default::default(),
             options: Default::default(),
             output_schema: None,
+            betas: Vec::new(),
         };
         let conversation = Conversation {
             messages: vec![Message {
@@ -1208,6 +1250,9 @@ impl AgentRuntime {
             }
         };
         self.charge(app, st, "compaction", &response);
+        if let Some(e) = response.refusal_error() {
+            return Err(format!("compaction with model {:?} failed: {e}", summariser.model));
+        }
         if response.text.is_empty() {
             return Err(format!("compaction model {:?} returned no text", summariser.model));
         }
@@ -1554,7 +1599,11 @@ fn outcome_code(status: RunStatus, steps: &[Step]) -> Option<&'static str> {
         RunStatus::Completed | RunStatus::AwaitingApproval => None,
         RunStatus::BudgetExhausted => Some("WC402"),
         RunStatus::StepLimit => Some("WC404"),
-        RunStatus::MaxTokens => Some("WC312"),
+        // Cut off: at max_tokens, or (its own code) by the context window.
+        RunStatus::MaxTokens => Some(match steps.last().and_then(|s| s.code.as_deref()) {
+            Some("WC325") => "WC325",
+            _ => "WC312",
+        }),
         RunStatus::Failed => Some(
             steps
                 .iter()
@@ -1961,6 +2010,8 @@ mod tests {
             cache_write_tokens: 0,
             model: "m".into(),
             raw_content: json!([{"type": "tool_use", "id": "c1", "name": "respond", "input": {"n": "x"}}]),
+            refusal: None,
+            unforced: false,
         };
         let turns = correction_turns(&tool_answer, "fix it");
         assert_eq!(turns.len(), 2);
@@ -2258,6 +2309,150 @@ mod tests {
         assert_eq!(out.output, "half an ans");
     }
 
+    // ------------------------------------------------ the current Claude API
+
+    fn typed_def() -> AgentDef {
+        serde_json::from_value(json!({
+            "name": "typed", "model": "claude-opus-5-5", "tools": ["safe"], "max_steps": 6,
+            "output_schema": {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"],
+                              "additionalProperties": false}
+        }))
+        .unwrap()
+    }
+
+    fn refusal(category: &str) -> ProviderResponse {
+        ProviderResponse {
+            refusal: Some(provider::Refusal { category: Some(category.into()), explanation: Some("declined".into()) }),
+            ..response(StopReason::Refusal, json!([{"type": "text", "text": "partial {\"n\": 1}"}]), vec![], "partial {\"n\": 1}")
+        }
+    }
+
+    fn unforced(r: ProviderResponse) -> ProviderResponse {
+        ProviderResponse { unforced: true, ..r }
+    }
+
+    async fn run_def(app: &App, def: &AgentDef, opts: RunOptions) -> RunResult {
+        app.agent_runtime().unwrap().run(app, def, &caller(&[]), "go", opts).await
+    }
+
+    #[tokio::test]
+    async fn a_refusal_fails_the_run_with_its_category_and_is_never_the_answer() {
+        for def in [typed_def(), serde_json::from_value(json!({"name": "plain", "model": "m", "tools": ["safe"]})).unwrap()] {
+            let (app, audit, provider) = app_with(ScriptedProvider::responses(vec![refusal("cyber")])).await;
+            let opts = RunOptions { session_id: Some("s1".into()), ..Default::default() };
+            let out = run_def(&app, &def, opts).await;
+            assert_eq!(out.status, RunStatus::Failed, "{}", def.name);
+            assert_eq!(out.code.as_deref(), Some("WC323"));
+            assert!(out.hint.as_deref().unwrap().contains("fallback"));
+            assert_eq!(out.data, None, "partial output is not structured output");
+            assert_eq!(out.output, "", "nor the answer");
+            let step = out.steps.last().unwrap();
+            assert_eq!(step.code.as_deref(), Some("WC323"));
+            assert!(step.error.as_deref().unwrap().contains("category cyber"));
+            assert_eq!(provider.calls(), 1, "a refusal is not re-asked");
+            assert!(audit.contains("agent_failed"));
+            // The refused turn is not kept: the session holds the question only.
+            let key = SessionStore::key(&def.name, "u1", "s1");
+            let saved = app.sessions().load_with_revision(&key).0.unwrap();
+            assert!(saved.messages.iter().all(|m| m.role == "user"), "{:?}", saved.messages);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_context_window_is_cut_off_with_its_own_code() {
+        let full = response(StopReason::ContextWindow, json!([{"type": "text", "text": "half"}]), vec![], "half");
+        let (app, _, _) = app_with(ScriptedProvider::responses(vec![full])).await;
+        let out = run(&app, "a", &caller(&[]), "go").await;
+        assert_eq!(out.status, RunStatus::MaxTokens);
+        assert_eq!(out.code.as_deref(), Some("WC325"));
+        assert!(out.hint.as_deref().unwrap().contains("context_window"));
+        assert_eq!(out.output, "half");
+        // max_tokens keeps its code.
+        let (app, _, _) = app_with(ScriptedProvider::sequence(vec![("truncated", "half", json!(null))])).await;
+        assert_eq!(run(&app, "a", &caller(&[]), "go").await.code.as_deref(), Some("WC312"));
+    }
+
+    #[tokio::test]
+    async fn an_unforceable_model_that_answers_in_prose_twice_fails_with_wc324() {
+        // The second answer even holds conforming JSON: from a call that could
+        // not be forced, prose is still not taken for structured output.
+        let (app, _, provider) = app_with(ScriptedProvider::responses(vec![
+            response(StopReason::EndTurn, json!([{"type": "text", "text": "It is one."}]), vec![], "It is one."),
+            unforced(response(StopReason::EndTurn, json!([{"type": "text", "text": "{\"n\": 1}"}]), vec![], "{\"n\": 1}")),
+        ])).await;
+        let out = run_def(&app, &typed_def(), RunOptions::default()).await;
+        assert_eq!(out.status, RunStatus::Failed);
+        assert_eq!(out.code.as_deref(), Some("WC324"));
+        assert_eq!(out.data, None);
+        assert_eq!(provider.calls(), 2, "asked once more, then failed");
+        let seen = provider.snapshots();
+        assert_eq!(seen[0].force_tool, None);
+        assert_eq!(seen[1].force_tool.as_deref(), Some(FINAL_TOOL), "the runtime still asks for the call");
+        assert!(out.steps.iter().any(|s| s.code.as_deref() == Some("WC318")), "the first answer was corrected");
+        assert!(out.steps.last().unwrap().error.as_deref().unwrap().contains("WC324"));
+    }
+
+    #[tokio::test]
+    async fn an_unforceable_model_that_calls_the_tool_when_asked_again_completes() {
+        let call = ToolCall { id: "f1".into(), name: FINAL_TOOL.into(), arguments: json!({"n": 7}) };
+        let (app, _, provider) = app_with(ScriptedProvider::responses(vec![
+            response(StopReason::EndTurn, json!([{"type": "text", "text": "seven"}]), vec![], "seven"),
+            unforced(response(StopReason::ToolUse,
+                json!([{"type": "tool_use", "id": "f1", "name": FINAL_TOOL, "input": {"n": 7}}]), vec![call], "")),
+        ])).await;
+        let out = run_def(&app, &typed_def(), RunOptions::default()).await;
+        assert_eq!(out.status, RunStatus::Completed, "{:?}", out.steps);
+        assert_eq!(out.data, Some(json!({"n": 7})));
+        assert_eq!(provider.calls(), 2);
+        // A model that can be forced keeps the old path: prose JSON on the
+        // forced step is still recovered (a local model ignoring tool_choice).
+        let (app, _, _) = app_with(ScriptedProvider::responses(vec![
+            response(StopReason::EndTurn, json!([{"type": "text", "text": "seven"}]), vec![], "seven"),
+            response(StopReason::EndTurn, json!([{"type": "text", "text": "{\"n\": 7}"}]), vec![], "{\"n\": 7}"),
+        ])).await;
+        let out = run_def(&app, &typed_def(), RunOptions::default()).await;
+        assert_eq!(out.data, Some(json!({"n": 7})));
+    }
+
+    #[tokio::test]
+    async fn an_unforced_step_that_calls_another_tool_carries_on() {
+        let lookup = ToolCall { id: "l1".into(), name: "safe".into(), arguments: json!({}) };
+        let answer = ToolCall { id: "f1".into(), name: FINAL_TOOL.into(), arguments: json!({"n": 2}) };
+        let (app, _, provider) = app_with(ScriptedProvider::responses(vec![
+            response(StopReason::EndTurn, json!([{"type": "text", "text": "two"}]), vec![], "two"),
+            unforced(response(StopReason::ToolUse, json!([{"type": "tool_use", "id": "l1", "name": "safe", "input": {}}]), vec![lookup], "")),
+            response(StopReason::ToolUse, json!([{"type": "tool_use", "id": "f1", "name": FINAL_TOOL, "input": {"n": 2}}]), vec![answer], ""),
+        ])).await;
+        let out = run_def(&app, &typed_def(), RunOptions::default()).await;
+        assert_eq!(out.status, RunStatus::Completed, "{:?}", out.steps);
+        assert_eq!(out.data, Some(json!({"n": 2})));
+        assert_eq!(provider.calls(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_refused_compaction_is_recorded_and_the_run_continues() {
+        let mut m = manifest();
+        m.agents[0].policy.max_context_tokens = Some(5);
+        m.agents[0].policy.keep_recent = 1;
+        let mut turns = vec![
+            response(StopReason::ToolUse, json!([{"type": "tool_use", "id": "a", "name": "safe", "input": {}}]),
+                     vec![ToolCall { id: "a".into(), name: "safe".into(), arguments: json!({}) }], ""),
+            response(StopReason::ToolUse, json!([{"type": "tool_use", "id": "b", "name": "safe", "input": {}}]),
+                     vec![ToolCall { id: "b".into(), name: "safe".into(), arguments: json!({}) }], ""),
+        ];
+        turns.push(refusal("general_harms"));
+        turns.push(response(StopReason::EndTurn, json!([{"type": "text", "text": "done"}]), vec![], "done"));
+        let provider = Arc::new(ScriptedProvider::responses(turns));
+        let app = App::build_without_python(m).await.unwrap()
+            .with_agent_runtime(AgentRuntime::new(provider.clone(), Arc::new(MemoryAudit::default())))
+            .into_arc();
+        let out = run(&app, "a", &caller(&[]), "go").await;
+        let compaction = out.steps.iter().find(|s| s.kind == StepKind::Compaction).expect("a compaction step");
+        assert_eq!(compaction.code.as_deref(), Some("WC323"), "{:?}", compaction);
+        assert_eq!(out.status, RunStatus::Completed);
+        assert_eq!(out.output, "done");
+    }
+
     #[tokio::test]
     async fn model_loop_routes_are_recognised_for_their_own_timeout() {
         let (app, _, _) = app_with(ScriptedProvider::text("x")).await;
@@ -2364,6 +2559,8 @@ mod tests {
             cache_write_tokens: 0,
             model: "test".into(),
             raw_content: raw,
+            refusal: None,
+            unforced: false,
         }
     }
 
