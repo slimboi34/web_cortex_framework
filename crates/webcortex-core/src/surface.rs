@@ -818,6 +818,140 @@ pub async fn get_prompt(
     Ok((description, messages))
 }
 
+// ---------------------------------------------------------------------------
+// webcortex check: what the agent surfaces would show
+// ---------------------------------------------------------------------------
+
+/// Words the agent CLI keeps for itself; a tool of that name is reached with
+/// `call <name>`.
+pub const CLI_RESERVED: [&str; 11] =
+    ["list", "describe", "schema", "manifest", "call", "resource", "prompt", "mcp", "agents-md", "help", "version"];
+
+/// Argument names the agent CLI cannot offer as `--flags` (they are its own,
+/// on every command): such an argument is passed with `--input`. (`input`
+/// itself is `--input-text`.)
+const CLI_GLOBAL_ARGS: [&str; 5] = ["input_text", "json", "help", "yes", "dry_run"];
+
+fn problem(level: &str, id: &str, subject: &str, message: String, hint: &str) -> Value {
+    json!({"level": level, "id": id, "subject": subject, "message": message, "hint": hint})
+}
+
+fn unresolved_refs(schema: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![schema];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Object(map) => {
+                if let Some(Value::String(r)) = map.get("$ref") {
+                    let ok = r == "#" || r.strip_prefix('#').is_some_and(|ptr| schema.pointer(ptr).is_some());
+                    if !ok {
+                        out.push(r.clone());
+                    }
+                }
+                stack.extend(map.values());
+            }
+            Value::Array(items) => stack.extend(items),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// What `webcortex check` reports about the agent surfaces: the counts, and
+/// each problem as `{level: error|warn|info, id, subject, message, hint}`.
+pub fn problems(m: &crate::manifest::Manifest) -> Value {
+    let auth_on = !m.auth.api_keys.is_empty() || m.auth.jwt.is_some();
+    let anonymous = &m.auth.anonymous_scopes;
+    let anyone_may = |r: &Route| {
+        r.scopes.iter().chain(&r.tool.scopes).all(|s| anonymous.iter().any(|a| a == s || a == "*"))
+    };
+    let mut out: Vec<Value> = Vec::new();
+    let tools: Vec<&Route> = m.routes.iter().filter(|r| r.tool.expose).collect();
+    for r in &tools {
+        let name = r.tool_name();
+        let subject = format!("tool {name}");
+        if r.description.trim().is_empty() && r.summary.trim().is_empty() {
+            out.push(problem("warn", "tool.no_description", &subject,
+                format!("{name} has no description, so MCP shows \"{} {}\"", r.method, r.path),
+                "Give the handler a docstring: it is what a model reads to decide whether to call the tool."));
+        }
+        if r.description.chars().count() > 1024 {
+            out.push(problem("warn", "tool.long_description", &subject,
+                format!("{name}'s description is {} characters", r.description.chars().count()),
+                "Keep a tool's description under 1,024 characters; every tool list carries it."));
+        }
+        let destructive = m.destructive_of(r);
+        if destructive.is_none() {
+            out.push(problem("warn", "tool.destructive_undeclared", &subject,
+                format!("{name} may change state and does not say whether it destroys anything"),
+                "MCP clients and the agent CLI treat it as destructive (the CLI asks for --yes). Declare \
+                 destructive=False on a tool that only adds, or read_only=True."));
+        }
+        if auth_on && (destructive == Some(true) || r.actuator) && anyone_may(r) {
+            out.push(problem("error", "tool.destructive_public", &subject,
+                format!("{name} is destructive{} and callable with no credential", if r.actuator { " (an actuator)" } else { "" }),
+                "Give it scopes= that anonymous callers do not hold."));
+        }
+        if name.chars().count() > 64 {
+            out.push(problem("warn", "tool.name_length", &subject,
+                format!("{name} is longer than 64 characters"), "Some model APIs refuse tool names over 64 characters."));
+        }
+        if CLI_RESERVED.contains(&name.as_str()) {
+            out.push(problem("info", "tool.reserved_cli_name", &subject,
+                format!("{name} is an agent CLI command word"), "The CLI reaches it as `call <name>`, not as a shorthand."));
+        }
+        if let Some(schema) = &r.input_schema {
+            if schema.get("type").and_then(|t| t.as_str()) != Some("object") {
+                out.push(problem("error", "schema.not_object", &subject,
+                    format!("{name}'s input schema is not an object at its root"),
+                    "MCP and every model API take tool arguments as one JSON object."));
+            }
+            if let Some(props) = schema.get("properties").and_then(|p| p.as_object()) {
+                for (k, v) in props {
+                    if v.as_object().is_some_and(|o| o.is_empty()) {
+                        out.push(problem("warn", "schema.untyped_param", &subject,
+                            format!("{name}: parameter {k:?} has no type"),
+                            "Annotate it: a model given an untyped parameter guesses its shape."));
+                    }
+                    let flaggable = k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                        && !CLI_GLOBAL_ARGS.contains(&k.replace('-', "_").as_str());
+                    if !flaggable {
+                        out.push(problem("info", "schema.cli_flag", &subject,
+                            format!("{name}: parameter {k:?} cannot be a CLI flag"),
+                            "Pass it with --input '{...}' in the agent CLI."));
+                    }
+                }
+            }
+        }
+        for schema in [r.input_schema.as_ref(), r.output_schema.as_ref()].into_iter().flatten() {
+            for bad in unresolved_refs(schema) {
+                out.push(problem("error", "schema.unresolved_ref", &subject,
+                    format!("{name}: $ref {bad:?} does not resolve inside its schema"),
+                    "Only local references (#/$defs/...) are followed."));
+            }
+        }
+        if r.output_schema.is_none() {
+            out.push(problem("info", "schema.output_unvalidated", &subject,
+                format!("{name} declares no output schema, so its structured results are not checked"),
+                "Annotate the return type (a TypedDict, dataclass or list of them) to advertise and enforce one."));
+        }
+    }
+    if auth_on && m.auth.jwt.is_none() {
+        let carries = |scopes: &[String]| scopes.iter().any(|s| s == "webcortex:mcp" || s == "webcortex:admin" || s == "*");
+        if !m.auth.api_keys.values().any(|k| carries(&k.scopes)) && !carries(anonymous) {
+            out.push(problem("warn", "mcp.unreachable", "mcp",
+                "authentication is configured and no key carries webcortex:mcp (or webcortex:admin)".into(),
+                "Give the key an MCP client will use scopes=[\"webcortex:mcp\", ...the tools' scopes]."));
+        }
+    }
+    json!({
+        "tools": tools.len(),
+        "resources": m.mcp_resources.len(),
+        "prompts": m.mcp_prompts.len(),
+        "problems": out,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

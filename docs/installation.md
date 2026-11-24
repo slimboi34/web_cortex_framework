@@ -130,6 +130,8 @@ Seven starters are available (`webcortex new myapp --template <name>`):
 | `orchestration` | Handoffs, flows, memory, context providers and a local-model tier |
 | `robotics` | A camera agents can see through, gated actuators and an emergency stop, booting halted ([Vision and robotics](vision-and-robotics.md)) |
 | `hub` | Cameras and sensors streaming to agents, with insights to subscribers and webhooks ([The device hub](device-hub.md)) |
+| `mcp` | An MCP server for AI agents: tools, a resource and a template, a prompt, a gated tool, `.mcp.json` and in-process MCP tests ([MCP server](mcp.md)) |
+| `cli` | A command-line tool for AI agents: `app.cli()` as a console script, JSON output, stable exit codes, `--yes`/`--dry-run` ([Agent CLI](agent-cli.md)) |
 
 Every starter boots with authentication, rate limiting, and security headers
 already enabled. A starter that generates an insecure app teaches an insecure

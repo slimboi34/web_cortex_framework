@@ -551,7 +551,8 @@ def _parser() -> argparse.ArgumentParser:
               "behaviour: adds programmable procedures · orchestration: handoffs, flows, "
               "memory, context and a local model · robotics: a camera agents can see "
               "through, gated actuators and an emergency stop · hub: cameras and sensors "
-              "streaming to agents, insights to subscribers and webhooks"),
+              "streaming to agents, insights to subscribers and webhooks · mcp: an MCP server with tools, "
+              "resources, a prompt and MCP tests · cli: an agent-friendly command-line tool"),
     )
     new.add_argument("--directory", "-d", default=None)
     new.add_argument("--description", default=None)
@@ -1156,7 +1157,12 @@ def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         except ValueError as e:
             raise _boot_failure(app, str(e)) from None
         print(json.dumps({**report, "route_table": table, "security": app.security_report()}, indent=2))
-        return 0
+        problems = (report.get("agent_surface") or {}).get("problems") or []
+        for p in problems:
+            if p["level"] in ("error", "warn"):
+                print(f"{p['level']}: [{p['id']}] {p['message']}. {p['hint']}", file=sys.stderr)
+        # An error in what MCP and the agent CLI would show fails the check.
+        return 1 if any(p["level"] == "error" for p in problems) else 0
 
     if args.command == "openapi":
         print(json.dumps(app.openapi(), indent=2))

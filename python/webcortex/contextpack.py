@@ -204,6 +204,20 @@ def build(app: Any) -> str:
         add(f"- `{name}({args})` — {desc}{gate}")
     add("")
 
+    # --- Agent surfaces ---------------------------------------------------
+    add("## Agent surfaces")
+    add(f"- `webcortex mcp serve api.py --stdio`, or HTTP `{app.control_prefix}/mcp` (key needs `webcortex:mcp`); "
+        "`webcortex cli api.py <tool> --flag value` (JSON off a terminal; exit 5 needs --yes, 9 approval).")
+    needs_yes = [t["tool"]["name"] or _derive_tool_name(t["method"], t["path"]) for t in tools
+                 if not t["tool"].get("read_only") and t["tool"].get("destructive") is not False]
+    if needs_yes:
+        shown = ", ".join(needs_yes[:8]) + (f" +{len(needs_yes) - 8}" if len(needs_yes) > 8 else "")
+        add(f"- Need --yes: {shown}")
+    extras = [r["uri"] for r in m.get("mcp_resources") or []] + [p["name"] + "()" for p in m.get("mcp_prompts") or []]
+    if extras:
+        add("- Resources/prompts: " + ", ".join(extras))
+    add("")
+
     # --- Agents ---------------------------------------------------------
     if m["agents"]:
         add(f"## Agents ({len(m['agents'])})")

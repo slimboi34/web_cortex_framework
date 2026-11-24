@@ -218,6 +218,30 @@ def doctor(app: Any, *, online: bool = False, url: str | None = None, key: str |
 
     manifest = app.manifest()
 
+    # -- agent surfaces: what MCP clients and the agent CLI would see -------------
+    problems = (report.get("agent_surface") or {}).get("problems") or []
+    errors = [p for p in problems if p["level"] == "error"]
+    warns = [p for p in problems if p["level"] == "warn"]
+    surface = report.get("agent_surface") or {}
+    counts = f"{surface.get('tools', 0)} tools, {surface.get('resources', 0)} resources, {surface.get('prompts', 0)} prompts"
+    if errors:
+        add(_check("mcp.surface", "fail", f"{len(errors)} problem(s): " + "; ".join(p["message"] for p in errors[:3]),
+                   errors[0]["hint"]))
+    elif warns:
+        add(_check("mcp.surface", "warn", f"{counts}; {len(warns)} warning(s): "
+                   + "; ".join(p["message"] for p in warns[:3]), warns[0]["hint"]))
+    else:
+        add(_check("mcp.surface", "ok", f"{counts}; nothing for `webcortex check` to flag"))
+    reserved = [p for p in problems if p["id"] in ("tool.reserved_cli_name", "schema.cli_flag")]
+    undeclared = [p for p in problems if p["id"] == "tool.destructive_undeclared"]
+    if undeclared:
+        add(_check("cli.surface", "warn",
+                   f"{len(undeclared)} tool(s) need --yes in the agent CLI because they do not declare destructive=",
+                   "Declare destructive=False on a tool that only adds, or read_only=True."))
+    else:
+        add(_check("cli.surface", "ok", "every command's --yes rule is declared"
+                   + (f"; {len(reserved)} name(s) need `call` or --input" if reserved else "")))
+
     # -- model providers -------------------------------------------------------
     from . import _core
 
@@ -398,6 +422,8 @@ def doctor(app: Any, *, online: bool = False, url: str | None = None, key: str |
             code, health = 0, None
         if isinstance(health, dict) and health.get("app") == app.name:
             add(_check("running", "ok", f"{app.name} is running at {base} (version {health.get('version')})"))
+            if online:
+                add(_mcp_online(app, base, key, timeout))
             halted = health.get("halted")
             if halted is not None and sec.get("actuators"):
                 add(_check("estop.live", "warn" if not halted else "ok",
@@ -418,6 +444,28 @@ def doctor(app: Any, *, online: bool = False, url: str | None = None, key: str |
         add(_check("port", "ok", f"{probe_host}:{port} is free"))
 
     return _summarise(checks)
+
+
+def _mcp_online(app: Any, base: str, key: str | None, timeout: float) -> dict:
+    """Ask the running app's MCP endpoint `server/discover` and `initialize`,
+    and report the revisions it answers."""
+    from .mcptools import MCPTransportError, RemoteMCP, endpoint
+
+    url = endpoint(base, app.control_prefix)
+    header = app._auth.get("api_key_header") or "x-api-key"
+    try:
+        client = RemoteMCP(url, key=key, key_header=header, timeout=timeout)
+        found = client.rpc("server/discover")
+        modern = (found.get("result") or {}).get("supportedVersions") or []
+        legacy = client.rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                           "clientInfo": {"name": "webcortex-doctor", "version": "1"}})
+    except MCPTransportError as e:
+        return _check("mcp.online", "warn", f"{url}: {e.message}", e.hint or "", code=e.code)
+    hand = (legacy.get("result") or {}).get("protocolVersion")
+    if not modern:
+        return _check("mcp.online", "fail", f"{url} did not answer server/discover", code="WC220")
+    return _check("mcp.online", "ok", f"{url} speaks MCP {', '.join(modern)}"
+                  + (f" and the initialize handshake ({hand})" if hand else ""))
 
 
 def _without_userinfo(url: str) -> str:

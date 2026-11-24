@@ -96,7 +96,7 @@ the caller; the whole run, handoff included, is bounded by one budget; and
 uv venv --python 3.13 && source .venv/bin/activate   # puts `webcortex` on PATH
 uv pip install web-cortex-framework
 
-webcortex new myapp                # --template api | fullstack | agent | behaviour | orchestration | robotics | hub
+webcortex new myapp                # --template api | fullstack | agent | behaviour | orchestration | robotics | hub | mcp | cli
 cd myapp
 export WEBCORTEX_API_KEY=$(webcortex keygen)
 webcortex doctor                   # anything else to set first: other keys, model provider keys
@@ -523,7 +523,7 @@ reviewer that leaves suggestions for the framework's own next iteration.
 ## Commands
 
 ```
-webcortex new <name>      scaffold a project (api | fullstack | agent | behaviour | orchestration | robotics | hub)
+webcortex new <name>      scaffold a project (api | fullstack | agent | behaviour | orchestration | robotics | hub | mcp | cli)
 webcortex dev             run with a startup report
 webcortex check           validate; the route table, tools, agents, flows and public surface
 webcortex security        what is reachable without a credential
