@@ -851,6 +851,13 @@ _deliver = _core.deliver
 
 def _unsendable(exc: Exception, completer: Any) -> None:
     """`_deliver`: the handler's value could not be encoded."""
+    from .guard import GuardError
+
+    if isinstance(exc, (GuardError, HTTPError)):
+        # Raised while the value was produced (a generator tool's body runs as it is
+        # encoded): the refusal it is, not an encoding failure.
+        _deliver_exception(exc, completer)
+        return
     # Logged in full; the client sees the traceback only when tracebacks are
     # explicitly exposed, as for an exception the handler raised.
     detail = _scrub("".join(traceback.format_exception(exc)))

@@ -1078,6 +1078,11 @@ pub struct ServerConfig {
     /// Tool calls at once on the agent surfaces (WC717). `None`: no cap.
     #[serde(default)]
     pub max_concurrent: Option<usize>,
+    /// Seconds every tool slot may be held by bodies past their timeout before
+    /// the server reports unhealthy and exits with status 7 (decision D3; a
+    /// standalone tool server sets 60). `None`: never.
+    #[serde(default)]
+    pub stuck_grace_secs: Option<u64>,
 }
 
 fn default_max_connections() -> usize {
@@ -1135,6 +1140,7 @@ impl Default for ServerConfig {
             allowed_hosts: Vec::new(),
             max_output_bytes: None,
             max_concurrent: None,
+            stuck_grace_secs: None,
         }
     }
 }

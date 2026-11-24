@@ -11,6 +11,8 @@
 //! Resources and prompts are ordinary routes underneath; [`read_resource`] and
 //! [`get_prompt`] dispatch them through [`App::dispatch`] like any request.
 
+use std::sync::Arc;
+
 use crate::app::App;
 use crate::auth::Principal;
 use crate::http::{WebCortexRequest, WebCortexResponse};
@@ -101,6 +103,194 @@ pub fn progress_notification(token: &Value, p: &Progress) -> Value {
         params["message"] = json!(p.message);
     }
     json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": params})
+}
+
+// ---------------------------------------------------------------------------
+// Honest timeouts (review round 1, decision D3)
+// ---------------------------------------------------------------------------
+
+/// Tool bodies that outlived their timeout and still hold a slot: when all
+/// `capacity` slots are held by them for `grace`, the server is stuck.
+#[derive(Debug)]
+pub struct Stuck {
+    count: std::sync::atomic::AtomicUsize,
+    since: std::sync::Mutex<Option<std::time::Instant>>,
+    capacity: usize,
+    grace: Option<std::time::Duration>,
+}
+
+impl Stuck {
+    pub fn new(capacity: usize, grace: Option<std::time::Duration>) -> Self {
+        Self { count: Default::default(), since: Default::default(), capacity, grace }
+    }
+
+    /// Timed-out bodies still running.
+    pub fn running(&self) -> usize {
+        self.count.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// How long every slot has been held by timed-out bodies, if it has.
+    pub fn stuck_for(&self) -> Option<std::time::Duration> {
+        if self.capacity == 0 || self.running() < self.capacity {
+            return None;
+        }
+        self.since.lock().unwrap_or_else(|p| p.into_inner()).map(|t| t.elapsed())
+    }
+
+    /// Whether the server has been stuck longer than its grace (health answers 503).
+    pub fn unhealthy(&self) -> bool {
+        self.grace.is_some_and(|g| self.stuck_for().is_some_and(|d| d >= g))
+    }
+
+    fn hold(self: &Arc<Self>) {
+        let n = self.count.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        if self.capacity == 0 || n < self.capacity {
+            return;
+        }
+        let mut since = self.since.lock().unwrap_or_else(|p| p.into_inner());
+        if since.is_some() {
+            return;
+        }
+        *since = Some(std::time::Instant::now());
+        drop(since);
+        // Every slot is held by a body that will not stop: after the grace, say so once and
+        // exit with status 7, so the harness that launched the server starts a fresh one.
+        if let (Some(grace), Ok(rt)) = (self.grace, tokio::runtime::Handle::try_current()) {
+            let me = self.clone();
+            rt.spawn(async move {
+                tokio::time::sleep(grace).await;
+                if me.stuck_for().is_some_and(|d| d >= grace) {
+                    tracing::error!(slots = me.capacity, grace_secs = grace.as_secs(), "stuck");
+                    eprintln!(
+                        "webcortex: every tool slot ({}) has been held by a timed-out tool body for {} s \
+                         (stuck_grace); exiting with status 7 so the client can restart the server",
+                        me.capacity,
+                        grace.as_secs()
+                    );
+                    crate::logpipe::flush(std::time::Duration::from_secs(1));
+                    std::process::exit(7);
+                }
+            });
+        }
+    }
+
+    fn release(&self) {
+        self.count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        *self.since.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
+/// Told the late error code (`None`: success) when a timed-out body ends.
+pub type LateFinish = Box<dyn FnOnce(Option<String>) + Send>;
+
+/// One agent-surface call's tool slot, held while its body runs, past its
+/// timeout too: a Python thread cannot be stopped, so a timed-out body keeps
+/// its slot until it really returns and `max_concurrent` bounds running code
+/// (review round 1: the slot was freed at the timeout, and 8 bodies ran under
+/// a cap of 2). The bridge keeps a clone until the handler has answered.
+pub struct SlotHold {
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    stuck: Arc<Stuck>,
+    timed_out: std::sync::atomic::AtomicBool,
+    late: std::sync::Mutex<Option<LateFinish>>,
+    late_code: std::sync::Mutex<Option<String>>,
+}
+
+impl SlotHold {
+    fn new(permit: Option<tokio::sync::OwnedSemaphorePermit>, stuck: Arc<Stuck>) -> Self {
+        Self {
+            _permit: permit,
+            stuck,
+            timed_out: Default::default(),
+            late: Default::default(),
+            late_code: Default::default(),
+        }
+    }
+
+    /// The body ended after its call timed out, with this error code (`None`: it succeeded).
+    pub fn finished(&self, code: Option<String>) {
+        *self.late_code.lock().unwrap_or_else(|p| p.into_inner()) = code;
+    }
+
+    fn timed_out(&self, late: Option<LateFinish>) {
+        self.timed_out.store(true, std::sync::atomic::Ordering::Release);
+        *self.late.lock().unwrap_or_else(|p| p.into_inner()) = late;
+        self.stuck.hold();
+    }
+}
+
+impl Drop for SlotHold {
+    fn drop(&mut self) {
+        if self.timed_out.load(std::sync::atomic::Ordering::Acquire) {
+            self.stuck.release();
+            let late = self.late.lock().unwrap_or_else(|p| p.into_inner()).take();
+            if let Some(late) = late {
+                late(self.late_code.lock().unwrap_or_else(|p| p.into_inner()).take());
+            }
+        }
+    }
+}
+
+tokio::task_local! {
+    static HOLD: Arc<SlotHold>;
+}
+
+/// The slot of the agent-surface call this task is running, for the Python
+/// bridge to keep until the handler answers.
+pub fn current_hold() -> Option<Arc<SlotHold>> {
+    HOLD.try_with(|h| h.clone()).ok()
+}
+
+/// The answer to a call that ran past its time limit: honest about the body.
+fn timed_out_error(app: &App, route: &Route, what: &str, limit: std::time::Duration) -> SurfaceError {
+    let mut e = SurfaceError::new(
+        "WC203",
+        format!("{what} did not finish within {} s; it may still be running", limit.as_secs()),
+    )
+    .with_hint(
+        "The call was abandoned, not stopped: its effects may still happen. A read-only or idempotent tool may \
+         be retried; check before retrying anything else.",
+    );
+    let retryable = route.tool.read_only || route.tool.idempotent || app.manifest.destructive_of(route) == Some(false);
+    e.extra.insert("retryable".into(), Value::Bool(retryable));
+    e
+}
+
+/// The busy refusal (WC717): every slot is held.
+fn busy(app: &App) -> SurfaceError {
+    let limit = app.manifest.server.max_concurrent.unwrap_or(0);
+    let stuck = app.stuck().running();
+    let mut e = SurfaceError::new(
+        "WC717",
+        if stuck > 0 {
+            format!("{limit} tool calls are already running ({stuck} of them past their timeout); retry shortly")
+        } else {
+            format!("{limit} tool calls are already running; retry shortly")
+        },
+    );
+    e.retry_after = Some(1);
+    e.extra.insert("retryable".into(), Value::Bool(true));
+    e
+}
+
+/// Run `fut` (a dispatch for one tool call, resource read or prompt get) in a
+/// tool slot and under `limit`. On timeout the slot stays held by the body
+/// (see [`SlotHold`]); `late` is told when that body finally ends.
+async fn run_held<T>(
+    app: &App,
+    limit: std::time::Duration,
+    fut: impl std::future::Future<Output = T>,
+    late: impl FnOnce() -> Option<LateFinish>,
+) -> Result<T, Option<std::time::Duration>> {
+    let Some(permit) = app.tool_slot() else { return Err(None) };
+    let hold = Arc::new(SlotHold::new(permit, app.stuck().clone()));
+    match tokio::time::timeout(limit, HOLD.scope(hold.clone(), fut)).await {
+        Ok(v) => Ok(v),
+        Err(_) => {
+            hold.timed_out(late());
+            Err(Some(limit))
+        }
+    }
 }
 
 tokio::task_local! {
@@ -210,6 +400,8 @@ pub struct Outcome {
     pub truncated: bool,
     /// The id of this call's record in the audit log, when auditing is on.
     pub audit_id: Option<String>,
+    /// The call timed out and its body is still running (decision D3).
+    pub still_running: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -491,14 +683,17 @@ pub fn runs_a_model_loop(route: &Route) -> bool {
 pub async fn call(app: &App, name: &str, args: &Value, caller: &Principal, ctx: CallCtx) -> Outcome {
     let started = std::time::Instant::now();
     let surface = ctx.surface;
-    let mut out = Box::pin(call_unaudited(app, name, args, caller, ctx)).await;
+    // The record of a call whose body outlived its timeout, for the second record written
+    // when that body ends ("timeout_still_running", then "finished_after_timeout").
+    let first: Arc<std::sync::Mutex<Option<Value>>> = Default::default();
+    let mut out = Box::pin(call_unaudited(app, name, args, caller, ctx, first.clone())).await;
     if app.call_log().enabled() {
         let route = app.route_for_tool(name);
         let output_bytes = match &out.result {
             Ok(v) => serde_json::to_vec(v).map(|b| b.len()).unwrap_or(0),
             Err(_) => 0,
         };
-        out.audit_id = audit(app, surface, caller, AuditFacts {
+        let record = audit_record(app, surface, caller, AuditFacts {
             kind: "tool",
             target: name,
             arguments: Some(args),
@@ -507,12 +702,49 @@ pub async fn call(app: &App, name: &str, args: &Value, caller: &Principal, ctx: 
             error: out.result.as_ref().err(),
             output_bytes,
             started,
+            outcome: out.still_running.then_some("timeout_still_running"),
         });
+        out.audit_id = record["id"].as_str().map(str::to_string);
+        app.call_log().write(&record);
+        if out.still_running {
+            *first.lock().unwrap_or_else(|p| p.into_inner()) = Some(record);
+        }
     }
     out
 }
 
-async fn call_unaudited(app: &App, name: &str, args: &Value, caller: &Principal, ctx: CallCtx) -> Outcome {
+/// The second audit record of a timed-out call, written when its body ends (D3).
+fn late_record(
+    log: Arc<crate::audit::CallLog>,
+    first: Arc<std::sync::Mutex<Option<Value>>>,
+    started: std::time::Instant,
+) -> LateFinish {
+    Box::new(move |code: Option<String>| {
+        let Some(mut record) = first.lock().unwrap_or_else(|p| p.into_inner()).take() else { return };
+        record["ts"] = json!(crate::audit::rfc3339_now());
+        record["outcome"] = json!("finished_after_timeout");
+        record["duration_ms"] = json!((started.elapsed().as_secs_f64() * 10_000.0).round() / 10.0);
+        match code {
+            Some(code) => record["code"] = json!(code),
+            None => {
+                if let Some(map) = record.as_object_mut() {
+                    map.remove("code");
+                    map.remove("capability");
+                }
+            }
+        }
+        log.write(&record);
+    })
+}
+
+async fn call_unaudited(
+    app: &App,
+    name: &str,
+    args: &Value,
+    caller: &Principal,
+    ctx: CallCtx,
+    first_record: Arc<std::sync::Mutex<Option<Value>>>,
+) -> Outcome {
     let fail = |e: SurfaceError| {
         let e = clean_error(app, e);
         Outcome {
@@ -524,6 +756,7 @@ async fn call_unaudited(app: &App, name: &str, args: &Value, caller: &Principal,
             untrusted: Untrusted::No,
             truncated: false,
             audit_id: None,
+            still_running: false,
         }
     };
     let Some(route) = app.route_for_tool(name) else {
@@ -544,17 +777,6 @@ async fn call_unaudited(app: &App, name: &str, args: &Value, caller: &Principal,
             return fail(e);
         }
     }
-    // At most `max_concurrent` tool calls at once on the agent surfaces; the
-    // permit is held until this call has answered.
-    let Some(_slot) = app.tool_slot() else {
-        let limit = app.manifest.server.max_concurrent.unwrap_or(0);
-        let mut e = SurfaceError::new("WC717", format!("{limit} tool calls are already running; retry shortly"));
-        e.retry_after = Some(1);
-        e.extra.insert("retryable".into(), Value::Bool(true));
-        record(app, &ctx, caller, name, Some(&e));
-        return fail(e);
-    };
-
     let limit = time_limit(app, route);
     let edge_trace = crate::app::EdgeTrace::default();
     // Boxed: the dispatch future (agents, flows, behaviours inside) is large,
@@ -569,23 +791,35 @@ async fn call_unaudited(app: &App, name: &str, args: &Value, caller: &Principal,
             None => dispatch.await,
         }
     };
-    let res = match tokio::time::timeout(limit, run).await {
-        Ok(Ok(res)) => res,
+    // At most `max_concurrent` tool calls at once on the agent surfaces; the slot is held
+    // until the body has returned, past the timeout too (decision D3).
+    let started = std::time::Instant::now();
+    let held = run_held(app, limit, run, || {
+        app.call_log().enabled().then(|| late_record(app.call_log_arc(), first_record.clone(), started))
+    })
+    .await;
+    let res = match held {
+        Err(None) => {
+            let e = busy(app);
+            record(app, &ctx, caller, name, Some(&e));
+            return fail(e);
+        }
+        Err(Some(limit)) => {
+            let mut e = timed_out_error(app, route, "the tool", limit);
+            e.trace_id = edge_trace.lock().unwrap_or_else(|p| p.into_inner()).take();
+            record(app, &ctx, caller, name, Some(&e));
+            return Outcome { still_running: true, ..fail(e) };
+        }
+        Ok(r) => r,
+    };
+    let res = match res {
+        Ok(res) => res,
         // The call could not be made: a missing path argument and the like.
-        Ok(Err(message)) => {
+        Err(message) => {
             let e = match crate::errors::code_in(&message) {
                 Some(code) => SurfaceError::new(code, message),
                 None => SurfaceError::new("WC308", message),
             };
-            record(app, &ctx, caller, name, Some(&e));
-            return fail(e);
-        }
-        Err(_) => {
-            let mut e = SurfaceError::new(
-                "WC203",
-                format!("the tool did not finish within {} s", limit.as_secs()),
-            );
-            e.trace_id = edge_trace.lock().unwrap_or_else(|p| p.into_inner()).take();
             record(app, &ctx, caller, name, Some(&e));
             return fail(e);
         }
@@ -669,7 +903,17 @@ async fn call_unaudited(app: &App, name: &str, args: &Value, caller: &Principal,
     if untrusted == Untrusted::Wrap {
         text = wrap_untrusted(name, &text);
     }
-    Outcome { tool: name.to_string(), result: Ok(value), images, text, trace_id, untrusted, truncated, audit_id: None }
+    Outcome {
+        tool: name.to_string(),
+        result: Ok(value),
+        images,
+        text,
+        trace_id,
+        untrusted,
+        truncated,
+        audit_id: None,
+        still_running: false,
+    }
 }
 
 /// What the audit log records about one call (contract 10.6).
@@ -684,6 +928,9 @@ pub struct AuditFacts<'a> {
     pub error: Option<&'a SurfaceError>,
     pub output_bytes: usize,
     pub started: std::time::Instant,
+    /// The outcome word, when it is not the one the error implies
+    /// (`"timeout_still_running"`, decision D3).
+    pub outcome: Option<&'static str>,
 }
 
 /// The outcome word of a failed call: `refused` (not allowed to run: scopes, the gate, an
@@ -702,10 +949,16 @@ pub fn outcome_of(e: &SurfaceError) -> &'static str {
 
 /// Write one record to the app's audit log; its id, or `None` when auditing is off.
 pub fn audit(app: &App, surface: Surface, caller: &Principal, facts: AuditFacts<'_>) -> Option<String> {
-    let log = app.call_log();
-    if !log.enabled() {
+    if !app.call_log().enabled() {
         return None;
     }
+    let record = audit_record(app, surface, caller, facts);
+    app.call_log().write(&record);
+    record["id"].as_str().map(str::to_string)
+}
+
+/// One audit record (contract 10.6), not yet written.
+pub fn audit_record(app: &App, surface: Surface, caller: &Principal, facts: AuditFacts<'_>) -> Value {
     let id = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
     let empty = json!({});
     let args = facts.arguments.unwrap_or(&empty);
@@ -726,7 +979,7 @@ pub fn audit(app: &App, surface: Surface, caller: &Principal, facts: AuditFacts<
         "argument_keys": keys,
         "destructive": facts.destructive,
         "dry_run": false,
-        "outcome": facts.error.map(outcome_of).unwrap_or("ok"),
+        "outcome": facts.outcome.or(facts.error.map(outcome_of)).unwrap_or("ok"),
         "duration_ms": (facts.started.elapsed().as_secs_f64() * 10_000.0).round() / 10.0,
         "output_bytes": facts.output_bytes,
     });
@@ -751,8 +1004,7 @@ pub fn audit(app: &App, surface: Surface, caller: &Principal, facts: AuditFacts<
             .collect();
         record["arguments"] = Value::Object(values);
     }
-    log.write(&record);
-    Some(id)
+    record
 }
 
 /// A surface error with its message and hint cleaned like a result.
@@ -967,9 +1219,12 @@ pub async fn read_resource(app: &App, uri: &str, caller: &Principal) -> Result<R
     req.principal = caller.clone();
     req.route_id = Some(route.id);
     req.path_params = path_params;
-    let res = match tokio::time::timeout(time_limit(app, route), Box::pin(app.dispatch(req))).await {
+    // In a tool slot and under the time limit, like a tool call (decision D3; review round 1:
+    // resource reads and prompts skipped the slot).
+    let res = match run_held(app, time_limit(app, route), Box::pin(app.dispatch(req)), || None).await {
         Ok(res) => res,
-        Err(_) => return Err(ReadError::Failed(SurfaceError::new("WC203", "reading the resource timed out"))),
+        Err(None) => return Err(ReadError::Failed(busy(app))),
+        Err(Some(limit)) => return Err(ReadError::Failed(timed_out_error(app, route, "reading the resource", limit))),
     };
     if res.status >= 400 {
         return Err(ReadError::Failed(clean_error(app, error_from_response(&res))));
@@ -1052,12 +1307,20 @@ pub async fn get_prompt(
     req.route_id = Some(route.id);
     req.headers.insert("content-type".into(), "application/json".into());
     req.body = bytes::Bytes::from(serde_json::to_vec(args).unwrap_or_default());
-    let res = match tokio::time::timeout(time_limit(app, route), Box::pin(app.dispatch(req))).await {
+    let res = match run_held(app, time_limit(app, route), Box::pin(app.dispatch(req)), || None).await {
         Ok(res) => res,
-        Err(_) => return Err(Some(SurfaceError::new("WC203", "rendering the prompt timed out"))),
+        Err(None) => return Err(Some(busy(app))),
+        Err(Some(limit)) => return Err(Some(timed_out_error(app, route, "rendering the prompt", limit))),
     };
     if res.status >= 400 {
         return Err(Some(clean_error(app, error_from_response(&res))));
+    }
+    // The output cap, as for a tool (review round 1: an 8 MB prompt went out under a 1 KiB cap).
+    if let Some(cap) = route.max_output(&app.manifest.server).filter(|c| res.body.len() > *c) {
+        let mut e = SurfaceError::new("WC716", format!("the prompt is {} bytes, over its max_output of {cap}",
+                                                       res.body.len()));
+        e.status = Some(502);
+        return Err(Some(e));
     }
     let hygiene = app.hygiene();
     let text = |role: &str, content: &str| {
@@ -1258,6 +1521,28 @@ pub fn problems(m: &crate::manifest::Manifest) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_timed_out_hold_keeps_its_permit_until_dropped() {
+        // Decision D3: the permit goes back when the body ends, not at the timeout.
+        let sem = Arc::new(tokio::sync::Semaphore::new(2));
+        let stuck = Arc::new(Stuck::new(2, None));
+        let a = Arc::new(SlotHold::new(sem.clone().try_acquire_owned().ok(), stuck.clone()));
+        let b = Arc::new(SlotHold::new(sem.clone().try_acquire_owned().ok(), stuck.clone()));
+        a.timed_out(None);
+        assert_eq!((sem.available_permits(), stuck.running()), (0, 1));
+        assert!(stuck.stuck_for().is_none(), "one slot is still doing honest work");
+        let late = Arc::new(std::sync::Mutex::new(None));
+        let seen = late.clone();
+        b.timed_out(Some(Box::new(move |code| *seen.lock().unwrap() = Some(code))));
+        assert!(stuck.stuck_for().is_some());
+        b.finished(Some("WC002".into()));
+        drop(b);
+        assert_eq!(*late.lock().unwrap(), Some(Some("WC002".to_string())));
+        assert_eq!((sem.available_permits(), stuck.running()), (1, 1));
+        drop(a);
+        assert_eq!((sem.available_permits(), stuck.running()), (2, 0));
+    }
     use crate::manifest::Manifest;
 
     async fn app(extra_routes: Value, flows: Value) -> std::sync::Arc<App> {

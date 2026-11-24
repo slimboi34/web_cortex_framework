@@ -2558,6 +2558,7 @@ class WebCortex:
                 "allowed_hosts": list(self._allowed_hosts),
                 "max_output_bytes": self._tool_max_output,
                 "max_concurrent": self._tool_max_concurrent,
+                "stuck_grace_secs": getattr(self, "_stuck_grace", None),
             },
             "auth": self._auth,
             "cors": self._cors or {"enabled": False},
@@ -3301,6 +3302,17 @@ def _in_call_context(app: "WebCortex", fn: Callable, timeout: float | None, max_
                 return await fn(*args, **kwargs)
 
         wrapper = acall
+    elif inspect.isgeneratorfunction(fn) or inspect.isgeneratorfunction(getattr(fn, "__call__", None)):
+        # The body of a generator runs as it is iterated, after a plain wrapper has returned:
+        # iterate it inside the context, so strict mode, the deadline and the output cap apply
+        # to every step (review round 1: a sync-generator tool ran wholly outside them).
+
+        @functools.wraps(fn)
+        def gen(*args: Any, **kwargs: Any) -> Any:
+            with _CallContext(app, timeout, max_output):
+                yield from fn(*args, **kwargs)
+
+        wrapper = gen
     else:
 
         @functools.wraps(fn)

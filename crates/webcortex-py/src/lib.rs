@@ -238,6 +238,58 @@ struct PythonBridge {
     workers: usize,
 }
 
+/// A reply still to come from a Python handler, holding the agent-surface
+/// call's tool slot (decision D3): if the caller stops waiting (its timeout),
+/// the wait moves to a task that keeps the slot until the handler answers, since
+/// a Python thread cannot be stopped and `max_concurrent` must bound running code.
+struct Pending<T: Send + 'static> {
+    rx: Option<tokio::sync::oneshot::Receiver<T>>,
+    hold: Option<Arc<webcortex_core::surface::SlotHold>>,
+    code: fn(&T) -> Option<String>,
+}
+
+impl<T: Send + 'static> Pending<T> {
+    fn new(rx: tokio::sync::oneshot::Receiver<T>, code: fn(&T) -> Option<String>) -> Self {
+        Pending { rx: Some(rx), hold: webcortex_core::surface::current_hold(), code }
+    }
+
+    async fn wait(mut self) -> Result<T, tokio::sync::oneshot::error::RecvError> {
+        let result = match self.rx.as_mut() {
+            Some(rx) => rx.await,
+            None => unreachable!("waited once"),
+        };
+        self.rx = None; // answered: nothing left to hold for
+        result
+    }
+}
+
+impl<T: Send + 'static> Drop for Pending<T> {
+    fn drop(&mut self) {
+        let (Some(rx), Some(hold)) = (self.rx.take(), self.hold.take()) else { return };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let code = self.code;
+            rt.spawn(async move {
+                if let Ok(value) = rx.await {
+                    hold.finished(code(&value));
+                }
+                drop(hold);
+            });
+        }
+    }
+}
+
+fn reply_code(r: &Result<WebCortexResponse, String>) -> Option<String> {
+    match r {
+        Ok(res) if res.status < 400 => None,
+        Ok(res) => Some(res.error_code().unwrap_or_else(|| format!("HTTP {}", res.status))),
+        Err(_) => Some("WC002".into()),
+    }
+}
+
+fn value_code(r: &Result<serde_json::Value, String>) -> Option<String> {
+    r.as_ref().err().map(|_| "WC002".to_string())
+}
+
 impl PythonBridge {
     /// For `serve` and `eval_call`: the dispatcher must be `_bridge.Dispatcher`.
     fn new(dispatcher: &Bound<'_, PyAny>, workers: usize) -> PyResult<Self> {
@@ -256,8 +308,9 @@ impl PythonBridge {
     ) -> futures::future::BoxFuture<'a, Result<WebCortexResponse, String>> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         dispatch::submit_http(&self.dispatch, handler as usize, req, gate, tx);
+        let pending = Pending::new(rx, reply_code);
         Box::pin(async move {
-            match rx.await {
+            match pending.wait().await {
                 Ok(result) => result,
                 Err(_) => Err("Python handler dropped the request without responding".to_string()),
             }
@@ -338,11 +391,12 @@ impl PyBridge for PythonBridge {
         // Admitted here, without attaching: past the cap it is refused at once
         // with the WC215 text the Python dispatcher made.
         let admitted = dispatch::submit_behaviour(&self.dispatch, def.handler as usize, ctx, input, tx);
+        let pending = Pending::new(rx, value_code);
 
         Box::pin(async move {
             let _waiting = waiting;
             admitted?;
-            match rx.await {
+            match pending.wait().await {
                 Ok(result) => result,
                 Err(_) => Err("behaviour dropped without producing a result".to_string()),
             }

@@ -127,9 +127,10 @@ hooks; it is vetted by its own resolver.
 
 | Limit | Default | Set with | Over it |
 |---|---|---|---|
-| A tool call's time | `request_timeout` (60 s on a ToolServer) | `timeout=` per tool | WC203; the guard's upstream calls and programs stop at the same deadline |
-| A result's encoded size | 1 MiB | `tool_max_output=`, `max_output=` per tool | WC716 ("page it or narrow the query"), or cut with `on_overflow="truncate"` (a string or a list) and marked `truncated` |
-| Tool calls at once | 8 | `tool_max_concurrent=` | WC717, `retryable`, `retry_after: 1` |
+| A tool call's time | `request_timeout` (60 s on a ToolServer) | `timeout=` per tool | WC203, "it may still be running": the guard's upstream calls and programs stop at the same deadline, but Python code cannot be stopped, so the body keeps its slot until it returns; `retryable` only for a read-only or idempotent tool; the audit log records `timeout_still_running`, then `finished_after_timeout` |
+| A result's (or prompt's, or resource's) encoded size | 1 MiB | `tool_max_output=`, `max_output=` per tool | WC716 ("page it or narrow the query"), or cut with `on_overflow="truncate"` (a string or a list) and marked `truncated` |
+| Tool calls, resource reads and prompts at once | 8 | `tool_max_concurrent=` | WC717, `retryable`, `retry_after: 1`; bodies past their timeout count until they return |
+| Every slot held by bodies past their timeout | 60 s (served standalone) | `ToolServer(stuck_grace=)`, `None` for never | health answers 503, then the server exits with status 7 and one stderr line, so the client restarts it |
 | A file read | 1 MiB | `max_bytes=` on `app.files` | WC709 |
 | An upstream response | the smaller of `max_response_bytes` and the tool's `max_output` | `app.upstream(max_response_bytes=)` | WC217 |
 | A stdio line | 32 MiB | | a JSON-RPC parse error, and the server keeps reading |

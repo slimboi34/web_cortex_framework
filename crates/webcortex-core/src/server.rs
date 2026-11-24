@@ -1503,6 +1503,13 @@ async fn control_plane(
     // HEAD is GET without the body; hyper drops the body.
     let method = if method == "HEAD" { "GET" } else { method };
     match (method, rest) {
+        // Every tool slot held by bodies past their timeout for longer than
+        // stuck_grace: unhealthy (decision D3), so a supervisor can restart it.
+        ("GET", "/health") if app.stuck().unhealthy() => WebCortexResponse::json(
+            503,
+            &serde_json::json!({"ok": false, "error": {"code": "WC717",
+                "message": "every tool slot is held by a tool body past its timeout"}}),
+        ),
         // A tool server tells an unauthenticated caller it is alive, nothing
         // more (review round 1: name, version, tool count and pending approvals
         // went to anyone who asked). A web app keeps its documented health

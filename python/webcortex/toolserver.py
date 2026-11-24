@@ -102,6 +102,7 @@ class ToolServer(WebCortex):
         audit: str | None = None,
         allowed_hosts: Sequence[str] | None = None,
         max_connections: int = 64,
+        stuck_grace: int | None = 60,
         **kw: Any,
     ) -> None:
         caller = sys._getframe(1).f_globals.get("__name__")
@@ -112,6 +113,10 @@ class ToolServer(WebCortex):
                          max_connections=max_connections, **kw)
         self.mcp(builtins=False, instructions=instructions)
         self._tools_only = True
+        # Served standalone (`mcp serve`), a server whose every tool slot is held by bodies
+        # past their timeout for this long reports unhealthy and exits with status 7, so the
+        # harness restarts it (decision D3). None: never.
+        self._stuck_grace_config = int(stuck_grace) if stuck_grace else None
         self._module = caller
         self._policy.enforce = "strict"
         self._package = {"name": dist, "version": version or found} if dist else None

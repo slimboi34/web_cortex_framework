@@ -297,6 +297,7 @@ def redact_stdio() -> None:
 def serve(app: Any, opts: dict, *, prog: str) -> int:
     """``<prog> mcp serve``: stdio (the default) or ``--http``."""
     redact_stdio()
+    app._stuck_grace = getattr(app, "_stuck_grace_config", None)
     if opts.get("http") and opts.get("stdio"):
         raise Failure("WC110", "choose --stdio or --http", exit=2)
     if opts.get("env-file"):

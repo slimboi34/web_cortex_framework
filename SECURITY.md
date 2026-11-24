@@ -698,6 +698,25 @@ Rust units in `hygiene.rs` and `http.rs`.
 - `"://"` repeated made cleaning cost about 0.7 s/MB; a URL password now ends at `/`, and the
   scan is linear.
 
+**Review round 1 (2.11): tool execution.** Regression tests: `test_review_exec.py` and the
+`surface.rs` unit test `a_timed_out_hold_keeps_its_permit_until_dropped`.
+
+- A tool that timed out (WC203) kept running, but its concurrency slot was freed at the timeout.
+  With `tool_max_concurrent=2`, eight bodies ran at once, and enough of them starved the Python
+  workers until restart. Python code cannot be stopped, so now:
+  - the slot stays with the body until it returns, and the cap is never exceeded;
+  - the answer says "it may still be running", and is `retryable` only for a read-only or
+    idempotent tool;
+  - the audit log records `timeout_still_running`, then `finished_after_timeout`;
+  - a standalone server whose every slot has been stuck for `stuck_grace` (60 s) answers 503
+    from health, then exits with status 7 so the client restarts it.
+- Prompts had no output cap, and prompts and resource reads did not take a slot. Both now do.
+- A sync-generator tool ran entirely after its call context had closed, outside strict mode and
+  the deadline. It now runs inside them, step by step. A guard refusal raised while the result
+  was being encoded is now reported as that refusal.
+- `--text` output dropped the untrusted marker. It now starts with `[untrusted: ...]`, and
+  `--raw` prints the notice on stderr.
+
 **Log output cannot stop a server (2.11).** The raw-socket fuzz of `mcp serve --http` found that
 every log line was written on the request's own thread, so once stdout or stderr was a pipe nobody
 read (a harness that never drains it), a few hundred unauthenticated requests (one refusal line

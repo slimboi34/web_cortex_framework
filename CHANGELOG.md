@@ -209,6 +209,14 @@ Changed comes first: items 18 to 22 change what an existing app's tools return o
 
 ### Security
 
+- **Review round 1, tool execution.** A timed-out tool body keeps its concurrency slot until it
+  returns (Python cannot be stopped), so `tool_max_concurrent` bounds running code. The WC203
+  answer says it may still be running and is retryable only for read-only or idempotent tools.
+  The audit log records `timeout_still_running`, then `finished_after_timeout`. A standalone
+  server whose every slot stays stuck for `stuck_grace` (60 s; `ToolServer(stuck_grace=)`)
+  reports 503 from health and exits with status 7. Prompts get the output cap, and prompts and
+  resource reads take a slot. Sync-generator tools run inside strict mode and the deadline.
+  `--text` marks untrusted results, and `--raw` notes them on stderr.
 - **Review round 1, result hygiene.** Declared secrets are also masked as hex, lower-case
   percent-encoding, JSON `\u` escapes and base64 at any offset (a Basic credential); invisible
   characters are stripped before secrets are looked for; binary resources are scrubbed; a secret

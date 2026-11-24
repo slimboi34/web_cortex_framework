@@ -96,7 +96,9 @@ pub struct App {
     host_check: bool,
     /// The JSONL audit log of agent-surface calls (`audit=`, `--audit-log`,
     /// `WEBCORTEX_AUDIT_LOG`); records the shared contract's 10.6 shape.
-    call_log: crate::audit::CallLog,
+    call_log: Arc<crate::audit::CallLog>,
+    /// Tool bodies past their timeout that still hold a slot (decision D3).
+    stuck: Arc<crate::surface::Stuck>,
 }
 
 /// Why an in-process app refuses actuators: the emergency stop that governs
@@ -318,9 +320,13 @@ impl App {
                 proxy_clients.insert(name.clone(), client);
             }
         }
-        let call_log = crate::audit::CallLog::open(
+        let call_log = Arc::new(crate::audit::CallLog::open(
             manifest.audit.path.clone().or_else(|| std::env::var("WEBCORTEX_AUDIT_LOG").ok().filter(|p| !p.is_empty())),
-        );
+        ));
+        let stuck = Arc::new(crate::surface::Stuck::new(
+            manifest.server.max_concurrent.unwrap_or(0),
+            manifest.server.stuck_grace_secs.map(std::time::Duration::from_secs),
+        ));
         let manifest_start_halted = manifest.server.start_halted;
         let manifest_max_connections = manifest.server.max_connections;
         let devices = crate::devices::DeviceHub::new(&manifest.devices, client.clone());
@@ -389,10 +395,20 @@ impl App {
             tool_slots,
             host_check,
             call_log,
+            stuck,
         })
     }
 
     /// The JSONL audit log of agent-surface calls (disabled when no path is set).
+    pub fn call_log_arc(&self) -> Arc<crate::audit::CallLog> {
+        self.call_log.clone()
+    }
+
+    /// Tool bodies past their timeout still holding a slot (decision D3).
+    pub fn stuck(&self) -> &Arc<crate::surface::Stuck> {
+        &self.stuck
+    }
+
     pub fn call_log(&self) -> &crate::audit::CallLog {
         &self.call_log
     }

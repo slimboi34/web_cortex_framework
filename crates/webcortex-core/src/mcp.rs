@@ -486,6 +486,7 @@ fn audit_read(app: &App, conn: &Conn<'_>, kind: &'static str, target: Option<&Va
         error: error.as_ref(),
         output_bytes,
         started,
+        outcome: None,
     });
 }
 
