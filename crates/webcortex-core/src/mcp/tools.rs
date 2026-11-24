@@ -162,6 +162,9 @@ pub fn result(outcome: Outcome, era: Era) -> Value {
             let mut meta = serde_json::Map::new();
             if outcome.untrusted != crate::manifest::Untrusted::No {
                 meta.insert("webcortex/untrusted".into(), json!(true));
+                // Beside structuredContent too, which a client may show instead of the text
+                // (review round 1, D8; the field Jongo sets).
+                result["untrusted"] = json!(true);
             }
             if outcome.truncated {
                 meta.insert("webcortex/truncated".into(), json!(true));
@@ -174,11 +177,18 @@ pub fn result(outcome: Outcome, era: Era) -> Value {
             }
             result
         }
-        Err(e) => json!({
-            "content": [{"type": "text", "text": outcome.text}],
-            "structuredContent": {"error": e.to_json()},
-            "isError": true,
-        }),
+        Err(e) => {
+            let mut result = json!({
+                "content": [{"type": "text", "text": outcome.text}],
+                "structuredContent": {"error": e.to_json()},
+                "isError": true,
+            });
+            if outcome.untrusted != crate::manifest::Untrusted::No {
+                result["untrusted"] = json!(true);
+                result["_meta"] = json!({"webcortex/untrusted": true});
+            }
+            result
+        }
     }
 }
 

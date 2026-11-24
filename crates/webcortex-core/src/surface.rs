@@ -724,6 +724,14 @@ fn late_record(
         record["ts"] = json!(crate::audit::rfc3339_now());
         record["outcome"] = json!("finished_after_timeout");
         record["duration_ms"] = json!((started.elapsed().as_secs_f64() * 10_000.0).round() / 10.0);
+        // "final": how the body really ended (shared contract, Jongo 57c66ee).
+        let refused = |c: &str| matches!(c, "WC309" | "WC314" | "WC401" | "WC502" | "WC507" | "WC601" | "WC603"
+            | "WC717" | "WC719") || c.starts_with("WC70") || c.starts_with("WC71");
+        record["final"] = json!(match code.as_deref() {
+            None => "ok",
+            Some(c) if refused(c) => "refused",
+            Some(_) => "error",
+        });
         match code {
             Some(code) => record["code"] = json!(code),
             None => {
@@ -836,7 +844,13 @@ async fn call_unaudited(
         record(app, &ctx, caller, name, Some(&e));
         // The model reads the status as well as the message, as before 2.11.
         let text = format!("tool {name} failed with {}: {}\n\n[{}] {}", res.status, e.message, e.code, e.hint);
-        return Outcome { text, ..fail(e) };
+        // The failure of a tool whose results come from outside can carry that content in its
+        // message: marked like a result (review round 1, D8).
+        let untrusted = match route.untrusted(false) {
+            Untrusted::No => Untrusted::No,
+            _ => Untrusted::Mark,
+        };
+        return Outcome { text, untrusted, ..fail(e) };
     }
 
     // The output cap, measured on the encoded result before it is parsed: a

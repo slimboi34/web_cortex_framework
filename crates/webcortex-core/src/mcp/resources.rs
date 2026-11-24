@@ -107,6 +107,7 @@ pub async fn read(app: &App, params: &Value, caller: &Principal, era: Era) -> Re
             let mut out = json!({"contents": [item]});
             if c.untrusted {
                 out["_meta"] = json!({"webcortex/untrusted": true});
+                out["untrusted"] = json!(true);
             }
             Ok(out)
         }

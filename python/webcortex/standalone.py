@@ -211,6 +211,15 @@ def prepare_http(app: Any, opts: dict, offered: list[str]) -> tuple[str, int]:
         raise Failure("WC730", f"mcp serve --http on {host} needs a token",
                       "Pass --token-env VAR (clients send 'Authorization: Bearer <token>'), or --no-token on a "
                       "loopback bind to rely on the Host and Origin checks alone.", exit=8)
+    if opts.get("scopes"):
+        # --scopes is the most any caller may hold, over HTTP as over stdio: the token's
+        # principal, the app's own keys and tokens, and (with --no-token) the anonymous caller,
+        # who is granted exactly these (review round 1, D4: --scopes was ignored over HTTP).
+        cap = sorted({s.strip() for s in str(opts["scopes"]).split(",") if s.strip()})
+        app._auth["scope_cap"] = cap
+        if opts.get("no-token"):
+            app._auth["anonymous_scopes"] = sorted(set(app._auth.get("anonymous_scopes") or []) | set(cap)
+                                                   | {"webcortex:mcp"})
     app.host, app.port = host, port
     os.environ["WEBCORTEX_HOST"], os.environ["WEBCORTEX_PORT"] = host, str(port)
     app._tools_only = True

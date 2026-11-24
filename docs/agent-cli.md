@@ -87,7 +87,10 @@ Global flags: `--url`, `--key`, `--token-env VAR`, `--scopes a,b`, `--json`, `--
     content from outside the server's control (an `open_world` tool, a resource), `"truncated": true`
     when the tool opted in to truncation and it happened, `"audit_id"` when auditing is on; and
     optional error keys `"capability"` (`net`, `fs`, `proc`, `secret`, `limit`, `policy`) and
-    `"retryable"`.
+    `"retryable"`. An error from an `open_world` tool carries `"untrusted": true` too (its message
+    can hold the outside content); `--text` prints an `[untrusted: ...]` line first, and `--raw`
+    prints it on stderr. In process, a tool's writes to stdout (descriptor 1 included) go to
+    stderr while it runs, so stdout holds the envelope and nothing else.
   - On a terminal, `--text` and `--raw` show ESC and other control characters in tool output as
     `\xNN`, so tool data cannot run escape sequences in your terminal.
   - Agents ignore keys they do not know.
@@ -180,7 +183,7 @@ $ acme mcp pin --write && acme mcp verify
 | `--stdio` (default) | JSON-RPC on stdin/stdout; refusals to start go to stderr with the exit status |
 | `--http [--host 127.0.0.1] [--port N]` | MCP only (no tool routes, no control plane) with the Host check; needs `--token-env VAR` (clients send `Authorization: Bearer <token>`; `x-api-key` works too) or the app's own authentication; `--no-token` is accepted on a loopback bind only, with a warning. A non-loopback bind without a token, or no token and no `--no-token`, is WC730, exit 8 |
 | `--read-only` · `--tools a,b` | Offer only read-only tools, or only these; the others are unknown on every surface |
-| `--scopes a,b` | stdio: scopes granted to this process when no key is set |
+| `--scopes a,b` | stdio: scopes granted to this process when no key is set. `--http`: the most any caller may hold (the token's principal, the app's own keys and tokens), and with `--no-token` what the anonymous caller is granted |
 | `--audit-log PATH\|-` | The JSONL audit log ([MCP](mcp.md#the-audit-log)) |
 | `--env-file PATH` | `KEY=VALUE` lines loaded before serving (a set variable wins); refused unless only its owner can read it (WC714, exit 8). Declared secrets are read again after it loads |
 | `--expect-digest sha256:HEX` | Refuse to start (WC732, exit 8) if the tool definitions changed |

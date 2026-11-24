@@ -1736,8 +1736,9 @@ webcortex check src/{package}/server.py   # security lints (exit 1 on a problem)
 {script} mcp verify
 ```
 
-`.github/workflows/publish.yml` runs the tests, `webcortex check`, `mcp verify`, builds and
-publishes with PyPI trusted publishing (no token in the repository).
+`.github/workflows/publish.yml` runs the tests, `webcortex check` and `mcp verify`, builds with a
+pinned `uv build` in a job without the PyPI token, and publishes from a job that runs no build
+tooling (PyPI trusted publishing: no token in the repository).
 """
 
 TOOL_SERVER_AGENTS = """\
@@ -1765,26 +1766,53 @@ name: publish
 on:
   release:
     types: [published]
+  pull_request:
 
 permissions:
   contents: read
 
 jobs:
-  test-and-publish:
+  test:
     runs-on: ubuntu-latest
-    environment: pypi
-    permissions:
-      id-token: write   # PyPI trusted publishing: no token stored in the repository
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: "3.13"
-      - run: python -m pip install -e ".[dev]" build
+      - run: python -m pip install -e ".[dev]"
       - run: pytest
       - run: webcortex check src/{package}/server.py
       - run: {script} mcp verify
-      - run: python -m build
+  # The build runs in a job of its own, without id-token: a build backend or one of its
+  # dependencies cannot mint a PyPI token. Only the publish job, which runs no build tooling,
+  # may ask for one. uv is pinned to one version.
+  build:
+    if: github.event_name == 'release'
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          version: "0.13.9"
+      - run: uv build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+  publish:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write   # PyPI trusted publishing: no token stored in the repository
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: dist
+          path: dist/
       - uses: pypa/gh-action-pypi-publish@76f52bc884231f62b9a034ebfe128415bbaabdfc  # v1.12.4
 """
 

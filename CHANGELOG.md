@@ -209,6 +209,16 @@ Changed comes first: items 18 to 22 change what an existing app's tools return o
 
 ### Security
 
+- **Review round 1, D4/D8 on WebCortex.**
+  - `mcp serve --http --scopes a,b` now caps every principal (it was ignored over HTTP).
+  - A tool running in the CLI's process can no longer forge the stdout envelope: descriptor 1
+    points at stderr during the call.
+  - Errors from `open_world` tools are marked untrusted (MCP `_meta`, a top-level `"untrusted"`,
+    and the CLI envelope); successful untrusted results gain the top-level field too.
+  - The tool-server starter's publish workflow builds with a pinned `uv build` in a job without
+    `id-token`; only the publish job, which runs no build tooling, can request it.
+  - Audit records of a body that outlived its timeout carry `"final"` (the shared core,
+    Jongo 57c66ee).
 - **Review round 1, shared guard (Jongo 6850327, re-synced byte for byte).** The tripwire covers
   reverse lookups, binds, `os.chdir`, `dir_fd` paths, `sqlite3`, raw `fork_exec` and native
   libraries, and threads started in a call carry its scope. `app.files` refuses hard-linked files

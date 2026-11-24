@@ -189,6 +189,10 @@ def test_the_audit_log_records_a_timeout_and_the_late_finish(tmp_path):
     records = [json.loads(line) for line in log.read_text().splitlines()]
     assert [r["outcome"] for r in records] == ["timeout_still_running", "finished_after_timeout"], records
     assert records[0]["id"] == records[1]["id"] and records[0]["code"] == "WC203" and "code" not in records[1]
+    assert records[1]["final"] == "ok" and "final" not in records[0]
+    from webcortex.guard import validate_audit
+
+    assert validate_audit(records[0]) == [] and validate_audit(records[1]) == [], records
 
 
 GEN = '''

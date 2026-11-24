@@ -154,7 +154,8 @@ hooks; it is vetted by its own resolver.
 
 Results of an `open_world` tool, and every resource, are content from outside the server's
 control: an issue body can say "ignore all previous instructions". They carry
-`_meta["webcortex/untrusted"] = true` over MCP and `"untrusted": true` in the CLI envelope;
+`_meta["webcortex/untrusted"] = true` and a top-level `"untrusted": true` beside `structuredContent`
+over MCP, and `"untrusted": true` in the CLI envelope, errors included;
 `untrusted="wrap"` also fences the text block with a nonce fresh per call. Every result, resource,
 prompt and error loses the characters a reader cannot see but a model reads (the Unicode tag block,
 bidi controls, zero-width characters, C0/C1 controls), before secrets are looked for, so a secret
@@ -274,9 +275,10 @@ def test_get_issue(monkeypatch):
 
 ## Publishing
 
-The starter's `.github/workflows/publish.yml` runs the tests, `webcortex check`, `mcp verify`,
-builds and publishes with PyPI trusted publishing (no token in the repository), with every action
-pinned by commit SHA. Pin the framework (`web-cortex-framework>=2.11,<2.12`) so a new release, with
+The starter's `.github/workflows/publish.yml` runs the tests, `webcortex check` and `mcp verify`;
+builds with a pinned `uv build` in a job of its own; and publishes with PyPI trusted publishing (no
+token in the repository) from a third job, the only one that may request the OIDC token
+(`id-token: write`) and which runs no build tooling. Every action is pinned by commit SHA. Pin the framework (`web-cortex-framework>=2.11,<2.12`) so a new release, with
 new refusals or defaults, does not install itself under your users.
 
 ## Threats and the control for each

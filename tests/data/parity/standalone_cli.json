@@ -115,7 +115,7 @@
   ],
   "exit": 3,
   "ok": false,
-  "untrusted": false,
+  "untrusted": true,
   "keys": [
    "error",
    "error.capability",
@@ -128,7 +128,8 @@
    "error.status",
    "error.type",
    "error.upstream_status",
-   "ok"
+   "ok",
+   "untrusted"
   ],
   "error": {
    "meaning": "upstream_status",
@@ -144,7 +145,7 @@
   ],
   "exit": 1,
   "ok": false,
-  "untrusted": false,
+  "untrusted": true,
   "keys": [
    "error",
    "error.capability",
@@ -157,7 +158,8 @@
    "error.status",
    "error.type",
    "error.upstream_status",
-   "ok"
+   "ok",
+   "untrusted"
   ],
   "error": {
    "meaning": "upstream_status",
@@ -173,7 +175,7 @@
   ],
   "exit": 6,
   "ok": false,
-  "untrusted": false,
+  "untrusted": true,
   "keys": [
    "error",
    "error.capability",
@@ -187,7 +189,8 @@
    "error.status",
    "error.type",
    "error.upstream_status",
-   "ok"
+   "ok",
+   "untrusted"
   ],
   "error": {
    "meaning": "upstream_status",

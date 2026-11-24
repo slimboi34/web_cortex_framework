@@ -767,6 +767,11 @@ pub struct AuthConfig {
     /// MCP clients send). Set by `<prog> mcp serve --http --token-env VAR`.
     #[serde(default)]
     pub bearer_api_keys: bool,
+    /// The most any principal may hold (`mcp serve --http --scopes a,b`): every
+    /// principal's scopes, the token's, an API key's, a JWT's and an anonymous
+    /// caller's, are cut to these (and `webcortex:mcp`). `None`: no cap.
+    #[serde(default)]
+    pub scope_cap: Option<Vec<String>>,
 }
 
 fn default_api_key_header() -> String {

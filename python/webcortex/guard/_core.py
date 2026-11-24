@@ -2352,18 +2352,26 @@ def definitions_digest(definitions: dict) -> dict:
 # -------------------------------------------------------------------------------- audit --
 
 _SURFACES = ("mcp-stdio", "mcp-http", "cli", "http")
-_OUTCOMES = ("ok", "error", "refused", "cancelled", "timeout")
+_OUTCOMES = ("ok", "error", "refused", "cancelled", "timeout", "timeout_still_running", "finished_after_timeout")
+#: The outcomes a body that outlived its timeout can end with ("final" in a finished_after_timeout record).
+_FINALS = ("ok", "error", "refused", "cancelled")
 _TS = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z")
 _AUDIT_KEYS = {"audit", "id", "ts", "server", "surface", "client", "principal", "tool", "resource", "prompt",
                "arguments_sha256", "argument_keys", "destructive", "dry_run", "outcome", "code", "capability",
-               "duration_ms", "output_bytes", "upstream", "arguments"}
+               "duration_ms", "output_bytes", "upstream", "arguments", "final"}
 
 
 def audit_record(*, server: dict, surface: str, principal: str, target: tuple, arguments: dict | None,
                  destructive: bool, dry_run: bool, outcome: str, duration_ms: float, output_bytes: int,
                  code: str | None = None, capability: str | None = None, client: dict | None = None,
-                 upstream: list | None = None, record_values: bool = False, record_id: str | None = None) -> dict:
+                 upstream: list | None = None, record_values: bool = False, record_id: str | None = None,
+                 final: str | None = None) -> dict:
     """One audit record (contract 10.6). ``target`` is ``("tool" | "resource" | "prompt", name)``.
+
+    A call that times out can't be stopped (a thread can't be killed): it is recorded as
+    ``timeout_still_running`` when the caller is answered, then, with the same ``record_id``,
+    as ``finished_after_timeout`` with ``final`` (ok, error, refused, cancelled) when the body
+    really ends.
 
     Arguments are recorded as a sha256 of their canonical JSON and the list of their keys;
     their values only when ``record_values`` (each redacted and cut to 500 characters). Never
@@ -2385,6 +2393,8 @@ def audit_record(*, server: dict, surface: str, principal: str, target: tuple, a
     record[target[0]] = REDACTOR.scrub(str(target[1]), 500)
     record.update({"arguments_sha256": digest, "argument_keys": sorted(str(k) for k in arguments)[:100],
                    "destructive": bool(destructive), "dry_run": bool(dry_run), "outcome": outcome})
+    if final:
+        record["final"] = final
     if code:
         record["code"] = code
     if capability:
@@ -2422,6 +2432,10 @@ def validate_audit(record) -> list[str]:
         problems.append("unknown surface")
     if record.get("outcome") not in _OUTCOMES:
         problems.append("unknown outcome")
+    if (record.get("outcome") == "finished_after_timeout") != ("final" in record):
+        problems.append("final is given exactly when the outcome is finished_after_timeout")
+    elif "final" in record and record["final"] not in _FINALS:
+        problems.append("unknown final outcome")
     if sum(k in record for k in ("tool", "resource", "prompt")) != 1:
         problems.append("exactly one of tool, resource, prompt")
     if isinstance(record.get("arguments_sha256"), str) and not re.fullmatch(r"[0-9a-f]{64}", record["arguments_sha256"]):

@@ -190,6 +190,8 @@ pub struct Authenticator {
     key_ids: std::collections::HashSet<String>,
     /// An API key may also arrive as `Authorization: Bearer <key>`.
     bearer_api_keys: bool,
+    /// Every principal's scopes are cut to these (and `webcortex:mcp`), when set.
+    scope_cap: Option<Vec<String>>,
 }
 
 struct JwtDecoder {
@@ -242,6 +244,7 @@ impl Authenticator {
             anonymous_scopes: cfg.anonymous_scopes.clone(),
             key_ids,
             bearer_api_keys: cfg.bearer_api_keys,
+            scope_cap: cfg.scope_cap.clone(),
         })
     }
 
@@ -281,6 +284,20 @@ impl Authenticator {
     }
 
     pub fn authenticate(
+        &self,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<Principal, AuthError> {
+        // `--scopes` applies to every principal, whatever it presented (review round 1, D4:
+        // the token principal kept every tool's scopes).
+        self.authenticate_uncapped(headers).map(|mut p| {
+            if let Some(cap) = &self.scope_cap {
+                p.scopes.retain(|s| s == "webcortex:mcp" || cap.contains(s));
+            }
+            p
+        })
+    }
+
+    fn authenticate_uncapped(
         &self,
         headers: &BTreeMap<String, String>,
     ) -> Result<Principal, AuthError> {

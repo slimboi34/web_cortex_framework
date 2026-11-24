@@ -152,7 +152,7 @@ def test_definitions_digest(case):
     assert core.definitions_digest(case["definitions"]) == case["expected"]
 
 
-@pytest.mark.parametrize("record", VECTORS["audit"]["valid"], ids=lambda r: r["surface"])
+@pytest.mark.parametrize("record", VECTORS["audit"]["valid"], ids=lambda r: f'{r["surface"]}-{r["outcome"]}')
 def test_audit_valid(record):
     assert core.validate_audit(record) == []
 

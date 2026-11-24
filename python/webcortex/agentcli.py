@@ -117,6 +117,9 @@ class CLIFailure(Exception):
         self.error = {"code": code, "message": message, "hint": hint if hint is not None else _hint(code),
                       **(extra or {})}
         self.exit = exit if exit is not None else exit_code_for(self.error)
+        #: The error came from a tool whose output is untrusted: its message may hold outside
+        #: content, so the envelope says so (review round 1, D8).
+        self.untrusted = False
 
 
 def _hint(code: str) -> str:
@@ -423,7 +426,14 @@ class Program:
         from .mcptools import MCPTransportError
 
         try:
-            answer = self.channel().rpc(method, params, **kw)
+            channel = self.channel()
+            if self.url:
+                answer = channel.rpc(method, params, **kw)
+            else:
+                # In process, the tool runs here: descriptor 1 (and sys.stdout) point at stderr
+                # while it does, so nothing it writes can pass for the envelope (review round 1, D8).
+                with _stdout_to_stderr():
+                    answer = channel.rpc(method, params, **kw)
         except MCPTransportError as e:
             raise CLIFailure(e.code, e.message, e.hint, extra={"status": e.status} if e.status else None) from None
         if "error" in answer:
@@ -772,6 +782,7 @@ class Program:
                 err = {"code": "WC200", "message": text}
             failure = CLIFailure(err.get("code") or "WC200", err.get("message", ""), err.get("hint"),
                                  extra={k: v for k, v in err.items() if k not in ("code", "message", "hint")})
+            failure.untrusted = _marks(result).get("untrusted") is True
             raise failure
         value = structured if structured is not None else _content_text(result)
         if isinstance(value, dict) and value.get("status") == "awaiting_approval":
@@ -964,9 +975,11 @@ def _marks(result: dict) -> dict:
     """The shared contract's optional success keys (10.3) from a result's ``_meta``:
     ``untrusted``, ``truncated`` and ``audit_id``."""
     meta = result.get("_meta") if isinstance(result, dict) else None
-    if not isinstance(meta, dict):
-        return {}
     out: dict = {}
+    if isinstance(result, dict) and result.get("untrusted") is True:  # the sibling marker (D8)
+        out["untrusted"] = True
+    if not isinstance(meta, dict):
+        return out
     if meta.get("webcortex/untrusted") is True:
         out["untrusted"] = True
     if meta.get("webcortex/truncated") is True:
@@ -1008,6 +1021,32 @@ def _line(value: Any) -> str:
 
 def _content_text(result: dict) -> str:
     return "\n".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text")
+
+
+class _stdout_to_stderr:
+    """Descriptor 1 and ``sys.stdout`` point at stderr for the duration (and back after), so a
+    tool running in this process cannot write what looks like the CLI's envelope."""
+
+    def __enter__(self) -> "_stdout_to_stderr":
+        self.saved = None
+        try:
+            sys.stdout.flush()
+            self.saved = os.dup(1)
+            os.dup2(2, 1)
+        except (OSError, ValueError, AttributeError):  # no real descriptors (a captured stream)
+            self.saved = None
+        self.stdout, sys.stdout = sys.stdout, sys.stderr
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        try:
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            pass
+        sys.stdout = self.stdout
+        if self.saved is not None:
+            os.dup2(self.saved, 1)
+            os.close(self.saved)
 
 
 def _write(text: str) -> None:
@@ -1101,7 +1140,7 @@ def main(app: Any, argv: list[str] | None = None, *, prog: str | None = None,
         json_mode = program.json
         return program.run()
     except CLIFailure as e:
-        _report(e.error, program.json if program is not None else json_mode)
+        _report(e.error, program.json if program is not None else json_mode, untrusted=e.untrusted)
         return e.exit
     except KeyboardInterrupt:
         return 130
@@ -1118,9 +1157,13 @@ def main(app: Any, argv: list[str] | None = None, *, prog: str | None = None,
             program.close()
 
 
-def _report(error: dict, json_mode: bool) -> None:
+def _report(error: dict, json_mode: bool, *, untrusted: bool = False) -> None:
+    if untrusted and not json_mode:
+        print(UNTRUSTED_NOTICE, file=sys.stderr)
     if json_mode:
         doc = {"ok": False, "error": {k: v for k, v in error.items() if v is not None}}
+        if untrusted:
+            doc["untrusted"] = True
         try:
             _write(_line(doc) + "\n")
         except BrokenPipeError:

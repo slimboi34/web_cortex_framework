@@ -739,6 +739,23 @@ The Rust side follows the same vectors:
   `quote(safe="")` does;
 - the new metadata addresses.
 
+**Review round 1 (2.11): D4 and D8 checked on WebCortex.** These were demonstrated on Jongo.
+Each has a repro in `test_review_framework.py`.
+- **Reproduced and fixed:**
+  - `mcp serve --http --scopes` was ignored. It now caps every principal's scopes (the token's,
+    the app's keys and tokens, and the anonymous caller's with `--no-token`).
+  - A tool's write to descriptor 1 could forge the CLI's envelope. Descriptor 1 now points at
+    stderr during an in-process call.
+  - An `open_world` tool's errors were not marked untrusted. MCP results now also carry a
+    top-level `"untrusted"` beside `structuredContent`.
+  - The starter's publish job ran `pip install` and `python -m build` with `id-token: write`. Now
+    a pinned `uv build` runs in a job without it, and only a publish job with no build tooling can
+    request the token.
+- **Not reproduced (kept as tests):**
+  - The definitions digest covers definitions only; WebCortex has no dynamic resource lists.
+  - `--audit-log -` already went through the non-blocking writer, and drops are reported.
+  - A timed-out destructive call already answers `retryable: false`.
+
 **Log output cannot stop a server (2.11).** The raw-socket fuzz of `mcp serve --http` found that
 every log line was written on the request's own thread, so once stdout or stderr was a pipe nobody
 read (a harness that never drains it), a few hundred unauthenticated requests (one refusal line
