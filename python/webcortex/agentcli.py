@@ -786,8 +786,15 @@ class Program:
         return 0
 
     def mcp(self, rest: list[str]) -> int:
-        if rest[:1] != ["serve"]:
+        if rest[:1] != ["serve"] or len(rest) > 1:
             raise CLIFailure("WC110", "use: mcp serve --stdio")
+        for flag, _ in self.args.flags:
+            # Every flag is the CLI's own here: an unknown one is refused, never
+            # ignored (`--http` used to be dropped and stdio served instead).
+            if flag == "--http":
+                raise CLIFailure("WC110", f"{self.prog} mcp serve speaks stdio only",
+                                 "use: mcp serve --stdio, or `webcortex run` to serve the app over HTTP.")
+            raise CLIFailure("WC110", f"mcp serve has no flag {flag}", "use: mcp serve --stdio [--scopes a,b]")
         from .mcpserve import serve
 
         app = self.app

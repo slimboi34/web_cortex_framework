@@ -43,7 +43,7 @@ same expectations.
 | `<tool> [flags]` | Shorthand when the name is not a reserved word |
 | `resource list` · `resource read <uri>` | MCP resources |
 | `prompt list` · `prompt get <name> [--arg value ...]` | MCP prompts |
-| `mcp serve --stdio` | The app as a stdio MCP server |
+| `mcp serve --stdio` | The app as a stdio MCP server (any other flag is refused with WC110, never ignored) |
 | `agents-md [--write] [--file AGENTS.md]` | The AGENTS.md block for this CLI and MCP server |
 | `--help` · `<tool> --help` · `--version` | |
 

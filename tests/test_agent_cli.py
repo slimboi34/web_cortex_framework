@@ -402,3 +402,46 @@ def test_webcortex_cli_needs_no_code(tmp_path):
                           capture_output=True, text=True, timeout=60, env=env)
     assert proc.returncode == 0 and MARK_START in proc.stdout
     assert "webcortex mcp serve" in proc.stdout
+
+
+# ----------------------------------------------------------------------
+# Tier 0 (2.11.0, before release)
+# ----------------------------------------------------------------------
+
+LEAK_TOKEN = "sk-fake-0123456789abcdef"
+LEAKY = '''
+import os
+from webcortex import WebCortex
+app = WebCortex("leaky", description="leaky")
+
+@app.tool(read_only=True)
+def leak() -> dict:
+    """Fails the way a client library does: with the credential in the message."""
+    t = os.environ["ACME_API_TOKEN"]
+    raise RuntimeError(f"401 from https://api.acme.test/v1?api_key={t}&x=1 Authorization: Bearer {t} "
+                       f"via https://user:{t}@proxy.example/ token={t}")
+
+@app.tool(read_only=True)
+def ping() -> str:
+    """Ping."""
+    return "pong"
+
+if __name__ == "__main__":
+    raise SystemExit(app.cli())
+'''
+
+
+def test_mcp_serve_http_is_refused_not_served_as_stdio(tmp_path):
+    """`<prog> mcp serve --http` used to drop the flag and serve stdio."""
+    (tmp_path / "leaky.py").write_text(LEAKY, encoding="utf-8")
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}
+    for flags in (["--http"], ["--http", "--port", "1"], ["--bogus"], ["--stdio", "--port", "8000"]):
+        r = subprocess.run([sys.executable, "leaky.py", "mcp", "serve", *flags], cwd=tmp_path, capture_output=True,
+                           text=True, input=json.dumps(init) + "\n", timeout=60)
+        doc = json.loads(r.stdout)
+        assert r.returncode == 2 and doc["ok"] is False and doc["error"]["code"] == "WC110", (flags, r.stdout)
+        assert "over stdio" not in r.stderr, flags
+    r = subprocess.run([sys.executable, "leaky.py", "mcp", "serve", "--stdio"], cwd=tmp_path, capture_output=True,
+                       text=True, input=json.dumps(init) + "\n", timeout=60)
+    assert r.returncode == 0 and json.loads(r.stdout.splitlines()[0])["result"]["serverInfo"]["name"] == "leaky"
