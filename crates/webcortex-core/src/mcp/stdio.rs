@@ -12,6 +12,7 @@
 //! process's own stdout at stderr before this runs, and logs go to stderr.
 
 use super::{Conn, RpcError, error_obj};
+use futures::FutureExt as _;
 use crate::app::App;
 use crate::auth::Principal;
 use crate::surface::{ProgressSink, Surface, progress_notification};
@@ -104,7 +105,21 @@ where
         let mut registry = in_flight.lock().unwrap_or_else(|p| p.into_inner());
         let handle = tasks.spawn(async move {
             let _permit = permit;
-            let answer = one_message(&app, msg, &caller, &tx).await;
+            // A panic anywhere in the handling is this request's coded error, never a request
+            // left unanswered (review round 4, W-A: a panic dropped the answer).
+            let id = msg.get("id").cloned();
+            let answer = match std::panic::AssertUnwindSafe(one_message(&app, msg, &caller, &tx)).catch_unwind().await {
+                Ok(answer) => answer,
+                Err(payload) => {
+                    let detail = payload
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_default();
+                    tracing::error!(panic = %detail, "an MCP request panicked over stdio; answered with WC001");
+                    id.map(|id| error_obj(id, &RpcError::new(-32603, "internal error", "WC001")))
+                }
+            };
             let still_wanted = match &key_task {
                 Some(k) => in_flight_task.lock().unwrap_or_else(|p| p.into_inner()).remove(k).is_some(),
                 None => true,

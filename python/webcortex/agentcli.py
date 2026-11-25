@@ -1039,6 +1039,33 @@ def seal_stdout() -> None:
     sys.stdout = sys.stderr
 
 
+def _private_dup(fd: int) -> int:
+    """A duplicate of ``fd`` that tool code is unlikely to reach: close-on-exec (no child process
+    inherits it) and at a high number, past the descriptors code scans for (review round 4, B5: a
+    tool writing to every descriptor from 3 to 255 found the saved stdout and put a forged envelope
+    ahead of the real one). Not a guarantee against deliberate code in this process, which can
+    walk every descriptor; it closes the easy path."""
+    try:
+        import fcntl
+    except ImportError:  # Windows: a plain duplicate, not inherited by children
+        return os.dup(fd)
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = 4096 if hard == resource.RLIM_INFINITY else min(hard, 4096)
+        if soft != resource.RLIM_INFINITY and soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+            soft = want
+        low = 1024 if soft == resource.RLIM_INFINITY or soft > 1100 else max(3, soft - 8)
+    except (ImportError, ValueError, OSError):  # Windows, or a limit that can't be raised
+        low = 3
+    try:
+        return fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, low)
+    except OSError:
+        return os.dup(fd)
+
+
 class _stdout_to_stderr:
     """Descriptor 1 and ``sys.stdout`` point at stderr for the duration (and back after), so a
     tool running in this process cannot write what looks like the CLI's envelope."""
@@ -1047,7 +1074,7 @@ class _stdout_to_stderr:
         self.saved = None
         try:
             sys.stdout.flush()
-            self.saved = os.dup(1)
+            self.saved = _private_dup(1)
             os.dup2(2, 1)
         except (OSError, ValueError, AttributeError):  # no real descriptors (a captured stream)
             self.saved = None

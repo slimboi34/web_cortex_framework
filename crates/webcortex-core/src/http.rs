@@ -311,7 +311,9 @@ pub fn lenient_json(text: &str) -> Option<serde_json::Value> {
             i += 1;
             continue;
         }
-        let token = ["-Infinity", "Infinity", "NaN"].into_iter().find(|t| text[i..].starts_with(t));
+        // Compared as bytes: `i` walks bytes, and a non-ASCII character outside a string (plain
+        // text such as "café") would put a str slice inside it (review round 4, W-A: a panic).
+        let token = ["-Infinity", "Infinity", "NaN"].into_iter().find(|t| b[i..].starts_with(t.as_bytes()));
         if let Some(t) = token {
             out.push_str(&text[copied..i]);
             out.push_str("null");
@@ -406,6 +408,16 @@ pub(crate) fn percent_decode(s: &str, plus_as_space: bool) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn non_json_text_with_non_ascii_characters_does_not_panic() {
+        // Review round 4 (W-A): "café" outside a string put a str slice inside a character.
+        let res = |body: &str| WebCortexResponse { status: 200, headers: vec![], body: Bytes::from(body.to_string()) };
+        assert_eq!(res("café, not JSON").json_value(), json!("café, not JSON"));
+        assert_eq!(res("NaN é [").json_value(), json!("NaN é ["));
+        assert_eq!(res("{\"a\": NaN, \"é\": 1}").json_value(), json!({"a": null, "é": 1}));
+        assert!(lenient_json("é NaN").is_none());
+    }
 
     #[test]
     fn python_json_with_nan_or_a_lone_surrogate_is_read() {

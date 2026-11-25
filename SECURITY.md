@@ -739,6 +739,44 @@ The Rust side follows the same vectors:
   `quote(safe="")` does;
 - the new metadata addresses.
 
+**Review round 4 (2.11), the final fix round.** Repros are in `test_review_round4.py`, plus Rust
+units in `http.rs` and `hygiene.rs`.
+- **W-A (reproduced, fixed):** a non-JSON upstream body with a non-ASCII character outside a
+  string ("café") panicked the result repair. HTTP answered 500, and stdio never answered the
+  request. The token match is now byte-safe, every string slice in the crate was reviewed, and a
+  panic in a stdio request becomes that request's WC001 error.
+- **B1 (reproduced, fixed):** a tool returning `map(...)`, a generator expression, `filter`,
+  `zip`, a dict view, a custom iterable or a `model_dump()` object was evaluated by the encoder
+  after the scope had closed, outside strict mode. Results are now materialised inside the scope,
+  using the encoder's own conversions.
+- **B2 (reproduced, fixed):** a timed-out tool that was only "not destructive" was called
+  retryable. Now only read-only or idempotent tools are.
+- **B3 (reproduced, fixed):** a tool-server connection must authenticate within 5 s of its accept,
+  however many anonymous requests it has made. When places run out, the oldest unauthenticated
+  connection is evicted for the new one; authenticated connections never are. Ten idle and
+  anonymous sockets from 127.0.0.1 no longer starve a real client there (95% or more of its calls
+  succeed; before, 1 in 40).
+- **B4:**
+  - Shared redactor: masks never split a JSON escape, HTML references without `;` are matched,
+    secrets holding invisible characters are registered stripped too, and the mixed-encoding
+    pass runs only when an escape is present. These are in the core (Jongo 6860e8e, synced) and
+    ported to Rust.
+  - WebCortex streams: `\r` releases the hold, and logging `extra=` fields are scrubbed.
+  - Documented as not redacted: streams captured at import, a secret straddling the 8 KiB hold,
+    and held text on a SIGTERM over stdio.
+- **B5 (reproduced, mitigated):** a tool writing to every descriptor from 3 to 255 found the CLI's
+  saved stdout and put a forged envelope first. The saved descriptor is now close-on-exec and
+  above 1024 (the soft limit is raised if needed). Deliberate code in the same process can still
+  walk every descriptor; no in-process design prevents that.
+- **B6 (reproduced, fixed):** health answers 503 for 3 s before a stuck server exits with 7.
+- **W-B (reproduced, fixed):** remote `--url` read a whole event-stream line before checking the
+  cap. It now reads with a limit.
+- **W-C (fixed):**
+  - `--host LOCALHOST` is loopback.
+  - A malformed `--url` is WC110, exit 2.
+  - The `--no-token` warning said "no token: any ...", which the credential pattern `token:
+    <value>` masked. It is reworded.
+
 **Review round 3 (2.11): the shared guard, re-synced.** `_core.py`, `_lint.py` and the vectors are
 Jongo's round-3 re-freeze (78dc776), byte-identical.
 - **H1:** a strict ATTACH or VACUUM INTO (and a strict `sqlite3.connect`) allows only `""`,

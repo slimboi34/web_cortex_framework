@@ -163,7 +163,7 @@ def offer(app: Any, *, read_only: bool, tools: str | None) -> list[str]:
 
 
 def _loopback(host: str) -> bool:
-    if host == "localhost":
+    if host.lower() == "localhost":
         return True
     try:
         return ipaddress.ip_address(host.strip("[]")).is_loopback
@@ -260,9 +260,12 @@ class _RedactingStream:
             return self._raw.write(s)
         with self._lock:
             self._buf += s
-            if "\n" in self._buf:
-                head, _, self._buf = self._buf.rpartition("\n")
-                self._emit(head + "\n")
+            # A line ends at "\n", or at "\r" so a progress bar updates live (review round 4, B4);
+            # what is before it is redacted as one piece.
+            cut = max(self._buf.rfind("\n"), self._buf.rfind("\r"))
+            if cut >= 0:
+                head, self._buf = self._buf[:cut + 1], self._buf[cut + 1:]
+                self._emit(head)
             if len(self._buf) > self.HOLD:
                 text, self._buf = self._buf, ""
                 self._emit(text)
@@ -320,6 +323,20 @@ def redact_stdio() -> None:
 
     logging.setLogRecordFactory(factory)
 
+    # extra= fields are set on the record after the factory made it: scrub them as they land
+    # (review round 4, B4: "user=<token>" through a formatter went out raw).
+    standard = set(vars(logging.LogRecord("x", 0, "x", 0, "x", None, None))) | {"message", "asctime"}
+    make = logging.Logger.makeRecord
+
+    def make_record(self: Any, *args: Any, **kwargs: Any) -> logging.LogRecord:
+        record = make(self, *args, **kwargs)
+        for key, value in list(vars(record).items()):
+            if key not in standard and isinstance(value, str):
+                setattr(record, key, REDACTOR.scrub(value))
+        return record
+
+    logging.Logger.makeRecord = make_record
+
 
 def serve(app: Any, opts: dict, *, prog: str) -> int:
     """``<prog> mcp serve``: stdio (the default) or ``--http``."""
@@ -351,8 +368,10 @@ def serve(app: Any, opts: dict, *, prog: str) -> int:
         # (review round 2, J2: it went to stdout raw).
         sys.stdout = sys.stderr
         if opts.get("no-token"):
-            print(f"{prog} mcp: WARNING serving {host}:{port} with no token: any local process can call the tools; "
-                  "the Host and Origin checks stop browsers only.", file=sys.stderr, flush=True)
+            # Worded without "token:" before a word: the redactor masks what follows that as a
+            # credential (review round 4, W-C: "any" was printed as "[redacted]").
+            print(f"{prog} mcp: WARNING serving {host}:{port} without a token, so every local process can call "
+                  "the tools; the Host and Origin checks stop browsers only.", file=sys.stderr, flush=True)
         print(f"{prog} mcp: serving {app.name} over HTTP at http://{host}:{port}"
               f"{getattr(app, 'control_prefix', '/_webcortex')}/mcp (MCP only)", file=sys.stderr, flush=True)
         try:

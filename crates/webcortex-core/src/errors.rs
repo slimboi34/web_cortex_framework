@@ -468,7 +468,7 @@ mod tests {
                     files += 1;
                     let text = std::fs::read_to_string(&path).expect("source");
                     for (i, _) in text.match_indices("\"WC") {
-                        let code = &text[i + 1..(i + 6).min(text.len())];
+                        let Some(code) = text.get(i + 1..(i + 6).min(text.len())) else { continue };
                         if code.len() == 5 && code[2..].chars().all(|c| c.is_ascii_digit()) {
                             assert!(lookup(code).is_some(), "{code} used in {} is not catalogued", path.display());
                         }

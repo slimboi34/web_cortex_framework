@@ -1,6 +1,6 @@
 {
  "vectors_version": 1,
- "core_sha256": "ce88e7fdcb027193a5f0c464ece3a80cc1c84e18fb5cb2f0a8a6cff0b1558e89",
+ "core_sha256": "1b01758772965ab2eb02c23f2d3d923ccb8f8afd5b1884da0b821a2a83de2365",
  "lint_sha256": "4af95f8eea9fe84767f6a23f533c610cc4e1817db7d78944447b3e9b042eaaf5",
  "install_sha256": "11ed8f5eb8a7247c08d5787bbd28a6c34bb0d71b982900d5b01e64dfc8bec8d1",
  "about": "Shared conformance vectors for the guard core (PLAN-shared 8.1). Identical bytes in Jongo and WebCortex. Every refusal names the stable (kind, reason) the core raises; each framework maps them to its own codes.",
@@ -1365,6 +1365,62 @@
    "absent": [
     "v8wT2mN4pL6rB"
    ]
+  },
+  {
+   "secrets": {
+    "K": "nabcdef0123456789"
+   },
+   "text": "{\"a\": \"line\\nabcdef0123456789 end\"}",
+   "absent": [
+    "abcdef0123456789",
+    "\\["
+   ],
+   "json_valid": true,
+   "note": "round 4 B4: a mask starting on an escaped character takes the backslash"
+  },
+  {
+   "secrets": {
+    "K": "nabcdef0123456789"
+   },
+   "text": "{\"a\": \"x\\\\nabcdef0123456789\"}",
+   "absent": [
+    "abcdef0123456789"
+   ],
+   "json_valid": true
+  },
+  {
+   "secrets": {
+    "K": "nabcdef0123456789"
+   },
+   "text": "\"\\u006eabcdef0123456789\"",
+   "absent": [
+    "abcdef0123456789"
+   ],
+   "json_valid": true
+  },
+  {
+   "secrets": {
+    "S": "Zx9/kQ+v8wT2mN4pL6rB"
+   },
+   "text": "a Zx9&#47kQ&#43v8wT2mN4pL6rB b Zx9&#x2fkQ&#x2Bv8wT2mN4pL6rB c",
+   "absent": [
+    "v8wT2mN4pL6rB"
+   ],
+   "present": [
+    "a [secret:S] b [secret:S] c"
+   ],
+   "note": "round 4 B4: HTML numeric references without ';'"
+  },
+  {
+   "secrets": {
+    "I": "abc\u200bdef123456"
+   },
+   "text": "x abc\u200bdef123456 y abcdef123456 z",
+   "absent": [
+    "abcdef123456",
+    "def123456"
+   ],
+   "note": "round 4 B4: a secret holding an invisible character is registered stripped too"
   }
  ],
  "invisible": [
@@ -2234,6 +2290,12 @@
     "suffix": "\n",
     "max_seconds": 0.25,
     "note": "round 3 H3: 1 MB of base64 alphabet on one line plus one newline (0.03 s idle; the wrapped-base64 scan is linear)"
+   },
+   {
+    "unit": "100% ",
+    "times": 200000,
+    "max_seconds": 0.5,
+    "note": "round 4 B4: a '%' that starts no %XX escape doesn't start the mixed-encoding pass"
    }
   ]
  },

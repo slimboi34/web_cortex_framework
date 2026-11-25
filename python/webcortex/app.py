@@ -3302,7 +3302,7 @@ def _in_call_context(app: "WebCortex", fn: Callable, timeout: float | None, max_
         @functools.wraps(fn)
         async def acall(*args: Any, **kwargs: Any) -> Any:
             with _CallContext(app, timeout, max_output):
-                return await fn(*args, **kwargs)
+                return _materialize(await fn(*args, **kwargs))
 
         wrapper = acall
     elif inspect.isgeneratorfunction(fn) or inspect.isgeneratorfunction(getattr(fn, "__call__", None)):
@@ -3321,11 +3321,33 @@ def _in_call_context(app: "WebCortex", fn: Callable, timeout: float | None, max_
         @functools.wraps(fn)
         def call(*args: Any, **kwargs: Any) -> Any:
             with _CallContext(app, timeout, max_output):
-                return fn(*args, **kwargs)
+                return _materialize(fn(*args, **kwargs))
 
         wrapper = call
     wrapper.__webcortex_call_context__ = True
     return wrapper
+
+
+def _materialize(value: Any, depth: int = 0) -> Any:
+    """``value`` with everything the encoder would evaluate later evaluated now, inside the call's
+    scope, deadline and slot (review round 4, B1: ``map(...)``, a generator expression, ``zip``,
+    a dict view, a custom iterable or a ``model_dump()`` ran after the scope had exited, outside
+    strict mode). Each conversion is the encoder's own (``_bridge._fallback``), so what is sent is
+    unchanged; a Response, bytes and plain JSON values are left as they are."""
+    from ._bridge import Response, _fallback
+
+    if value is None or isinstance(value, (str, bool, int, float, bytes, bytearray, memoryview, Response)):
+        return value
+    if depth > 200:
+        raise ValueError("the result nests more than 200 levels deep")
+    if isinstance(value, dict):
+        return {k: _materialize(v, depth + 1) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_materialize(v, depth + 1) for v in value]
+    converted = _fallback(value)
+    if converted is value:
+        return value
+    return _materialize(converted, depth + 1)
 
 
 def _is_async_callable(fn: Any) -> bool:

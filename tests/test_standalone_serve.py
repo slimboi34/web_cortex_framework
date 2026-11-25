@@ -147,7 +147,7 @@ def test_no_token_on_loopback_serves_with_a_warning(pkg):
         proc.terminate()
         proc.wait(10)
         err = proc.log_path.read_text(encoding="utf-8")
-    assert "WARNING" in err and "no token" in err
+    assert "WARNING" in err and "without a token" in err
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")

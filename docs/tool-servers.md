@@ -319,8 +319,9 @@ new refusals or defaults, does not install itself under your users.
 ## Not redacted
 
 Standalone, what tool code writes with `print()`, `sys.stdout`, `sys.stderr`, `sys.__stdout__`,
-`sys.__stderr__` and `logging` passes the redactor a line at a time; a partial line is held until
-its newline, 8 KiB or exit, even across `flush()`, so a secret written in pieces is masked whole.
+`sys.__stderr__` and `logging` (`extra=` fields included) passes the redactor a line at a time; a
+partial line is held until its newline (or `\r`, so a progress bar updates), 8 KiB or exit, even
+across `flush()`, so a secret written in pieces is masked whole.
 Results, errors, resources and prompts are cleaned in the runtime. These are **not** redacted:
 
 - `os.write(1, ...)` and `os.write(2, ...)`: raw writes to the descriptors (over stdio and in the
@@ -333,7 +334,15 @@ Results, errors, resources and prompts are cleaned in the runtime. These are **n
 - child processes: a declared program's captured output is returned to the tool, and is cleaned
   only if the tool returns it as a result; anything a child writes straight to an inherited
   descriptor is not;
-- transformed copies of a secret (reversed, upper-cased, split across fields or messages).
+- transformed copies of a secret (reversed, upper-cased, split across fields or messages);
+- a stream a module captured at import (`ERR = sys.stderr` at the top of the tool module): the
+  module is imported before the redacting streams are installed, so the object it holds is the
+  raw one;
+- a secret that straddles the 8 KiB point of one line with no newline: the hold writes the first
+  8 KiB on its own;
+- a held partial line when the process is killed by a signal before exit (SIGTERM over stdio
+  kills the process without running atexit; over HTTP, SIGTERM is a graceful shutdown and the
+  held text is written).
 
 ## What is not protected
 

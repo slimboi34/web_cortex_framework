@@ -197,6 +197,7 @@ where
     // in-flight requests were severed when the process exited. Idle keep-alive
     // connections were never told to close, either.
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let live: Arc<Live> = Arc::default();
     tokio::pin!(shutdown);
 
     loop {
@@ -216,123 +217,39 @@ where
                         continue;
                     }
                 };
-                // Past max_connections a connection is answered and closed
-                // here, without a task, so a flood costs the server nothing
-                // more than the accept. 2.6.0 had no ceiling at all.
-                // One peer holds at most max_connections_per_peer (8 on a tool server), so its
-                // idle connections cannot take every slot from another peer (review round 2, J1).
-                let Some(peer_slot) = app.admit_peer(peer.ip()) else {
-                    tracing::debug!(%peer, "connection refused: this peer holds max_connections_per_peer");
-                    refuse(stream, !app.manifest.server.tools_only);
-                    continue;
-                };
-                let Some(slot) = app.admit_connection() else {
-                    tracing::debug!(%peer, max = cfg.max_connections, "connection refused: max_connections open");
-                    refuse(stream, !app.manifest.server.tools_only);
-                    continue;
-                };
                 let app = app.clone();
                 let mut header_timeout = header_read_timeout(app.manifest.server.request_timeout_secs);
                 if app.manifest.server.tools_only {
                     header_timeout = header_timeout.min(std::time::Duration::from_secs(TOOL_SERVER_HEADER_READ_SECS));
                 }
-                let mut stop = stop_rx.clone();
-                tokio::spawn(async move {
-                    let _slot = slot;
-                    let _peer_slot = peer_slot;
-                    // hyper's header timeout starts once it reads; the auto
-                    // builder's protocol sniff before that waits forever, so
-                    // a client that connects and sends nothing is dropped here.
-                    tokio::select! {
-                        ready = tokio::time::timeout(header_timeout, stream.readable()) => {
-                            if ready.is_err() {
-                                tracing::debug!(%peer, "connection sent nothing; closed");
-                                return;
-                            }
-                        }
-                        _ = stop.changed() => return,
-                    }
-                    let activity = Arc::new(Activity::new());
-                    let io = TokioIo::new(Tracked { inner: stream, activity: activity.clone() });
-                    let in_service = activity.clone();
-                    let svc = service_fn(move |req| {
-                        let app = app.clone();
-                        let client_ip = peer.ip().to_string();
-                        let busy = in_service.begin();
-                        let activity = in_service.clone();
-                        async move {
-                            let mut res = handle(app, req, client_ip).await;
-                            // The connection stays busy until the client has
-                            // taken the whole body, not merely until it was
-                            // built: hyper writes it after this returns.
-                            res.body_mut().arm(activity.start_sending());
-                            drop(busy);
-                            Ok::<_, Infallible>(res)
-                        }
-                    });
-                    let mut builder = auto::Builder::new(TokioExecutor::new());
-                    // hyper applies a header read timeout only when it has a
-                    // timer; without one, slow or silent clients were held forever.
-                    builder.http1().timer(TokioTimer::new()).header_read_timeout(header_timeout);
-                    // Keep-alive pings find a peer that has gone without
-                    // closing; the stream cap bounds what one connection holds.
-                    builder
-                        .http2()
-                        .timer(TokioTimer::new())
-                        .max_concurrent_streams(MAX_H2_STREAMS)
-                        .keep_alive_interval(Some(header_timeout))
-                        .keep_alive_timeout(header_timeout);
-                    let conn = builder.serve_connection_with_upgrades(io, svc);
-                    tokio::pin!(conn);
-                    // hyper's header timeout covers HTTP/1 only. An HTTP/2
-                    // connection — or one that sent part of the HTTP/2
-                    // preface, which the protocol sniff waits on forever —
-                    // was held open indefinitely, so idle sockets could be
-                    // piled up past every timeout. A connection with nothing
-                    // in flight and no bytes moving for the header timeout is
-                    // now closed, whatever its protocol.
-                    //
-                    // A response the client does not read is bounded too.
-                    // Through 2.8.0 any byte moved counted as activity, so a
-                    // client that opened HTTP/2 streams with a zero window
-                    // and pinged, or read 4 KB every few seconds, held every
-                    // response it asked for in memory indefinitely. Now each
-                    // response body must make progress — the client taking
-                    // a piece of it — within the header timeout, or the
-                    // connection is closed; reads and pings do not count.
-                    let tick = (header_timeout / 4).max(std::time::Duration::from_millis(250));
-                    let mut draining = false;
-                    let mut cut_off_at: Option<tokio::time::Instant> = None;
-                    let result = loop {
-                        tokio::select! {
-                            r = conn.as_mut() => break r,
-                            _ = stop.changed(), if !draining => {
-                                // Finish the request in flight, answer it with
-                                // `connection: close`, and close an idle one now.
-                                conn.as_mut().graceful_shutdown();
-                                draining = true;
-                            }
-                            _ = tokio::time::sleep(tick) => {
-                                if activity.send_stalled_for().is_some_and(|d| d >= header_timeout) {
-                                    tracing::debug!(%peer, stalled_secs = header_timeout.as_secs(),
-                                                    "a response was not read; connection closed");
-                                    break Ok(());
-                                }
-                                if cut_off_at.is_some_and(|at| tokio::time::Instant::now() >= at) {
-                                    break Ok(());
-                                }
-                                if !draining && activity.idle_for() >= header_timeout {
-                                    tracing::debug!(%peer, "idle connection closed");
-                                    conn.as_mut().graceful_shutdown();
-                                    draining = true;
-                                    cut_off_at = Some(tokio::time::Instant::now() + header_timeout);
-                                }
-                            }
-                        }
+                let stop = stop_rx.clone();
+                if !app.manifest.server.tools_only {
+                    // Past max_connections a connection is answered and closed here, without a
+                    // task, so a flood costs the server nothing more than the accept.
+                    let Some(peer_slot) = app.admit_peer(peer.ip()) else {
+                        refuse(stream, true);
+                        continue;
                     };
-                    if let Err(e) = result {
-                        tracing::debug!(%peer, error = %e, "connection closed");
-                    }
+                    let Some(slot) = app.admit_connection() else {
+                        tracing::debug!(%peer, max = cfg.max_connections, "connection refused: max_connections open");
+                        refuse(stream, true);
+                        continue;
+                    };
+                    tokio::spawn(serve_connection(app, stream, peer, slot, peer_slot, header_timeout, stop, None));
+                    continue;
+                }
+                // A tool server: when the peer's places (8) or every place (64) are taken, the
+                // oldest connection that has not authenticated is closed to make room; an
+                // authenticated one is never evicted (review round 4, B3: eight idle sockets
+                // from 127.0.0.1 starved a real client on 127.0.0.1).
+                let live = live.clone();
+                tokio::spawn(async move {
+                    let Some((slot, peer_slot)) = admit_evicting(&app, &live, peer).await else {
+                        tracing::debug!(%peer, "connection refused: no place, and none to evict");
+                        refuse(stream, false);
+                        return;
+                    };
+                    serve_connection(app, stream, peer, slot, peer_slot, header_timeout, stop, Some(live)).await;
                 });
             }
         }
@@ -367,6 +284,215 @@ where
     }
     crate::logpipe::flush(std::time::Duration::from_secs(1));
     Ok(())
+}
+
+/// One connection, from its first byte to its close: the protocol sniff, hyper, and the
+/// idle, stalled-response and (on a tool server) pre-auth deadlines.
+#[allow(clippy::too_many_arguments)]
+async fn serve_connection(
+    app: Arc<App>,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    slot: crate::app::ConnectionSlot,
+    peer_slot: crate::app::PeerSlot,
+    header_timeout: std::time::Duration,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    live: Option<Arc<Live>>,
+) {
+    let _slot = slot;
+    let _peer_slot = peer_slot;
+    let accepted = tokio::time::Instant::now();
+    // On a tool server a connection must present a credential within the header timeout of its
+    // accept, whatever anonymous requests (health, 401s) it had answered; and it may be evicted
+    // for a newer one until it does (review round 4, B3).
+    let established = Arc::new(std::sync::atomic::AtomicBool::new(live.is_none()));
+    let evict = Arc::new(tokio::sync::Notify::new());
+    let _registered = live.as_ref().map(|l| l.register(peer.ip(), established.clone(), evict.clone()));
+    // hyper's header timeout starts once it reads; the auto builder's protocol sniff before that
+    // waits forever, so a client that connects and sends nothing is dropped here.
+    tokio::select! {
+        ready = tokio::time::timeout(header_timeout, stream.readable()) => {
+            if ready.is_err() {
+                tracing::debug!(%peer, "connection sent nothing; closed");
+                return;
+            }
+        }
+        _ = stop.changed() => return,
+        _ = evict.notified() => return,
+    }
+        let activity = Arc::new(Activity::new());
+        let io = TokioIo::new(Tracked { inner: stream, activity: activity.clone() });
+        let in_service = activity.clone();
+        let mark = ConnMark(established.clone());
+        let svc = service_fn(move |mut req: Request<Incoming>| {
+            req.extensions_mut().insert(mark.clone());
+            let app = app.clone();
+            let client_ip = peer.ip().to_string();
+            let busy = in_service.begin();
+            let activity = in_service.clone();
+            async move {
+                let mut res = handle(app, req, client_ip).await;
+                // The connection stays busy until the client has
+                // taken the whole body, not merely until it was
+                // built: hyper writes it after this returns.
+                res.body_mut().arm(activity.start_sending());
+                drop(busy);
+                Ok::<_, Infallible>(res)
+            }
+        });
+        let mut builder = auto::Builder::new(TokioExecutor::new());
+        // hyper applies a header read timeout only when it has a
+        // timer; without one, slow or silent clients were held forever.
+        builder.http1().timer(TokioTimer::new()).header_read_timeout(header_timeout);
+        // Keep-alive pings find a peer that has gone without
+        // closing; the stream cap bounds what one connection holds.
+        builder
+            .http2()
+            .timer(TokioTimer::new())
+            .max_concurrent_streams(MAX_H2_STREAMS)
+            .keep_alive_interval(Some(header_timeout))
+            .keep_alive_timeout(header_timeout);
+        let conn = builder.serve_connection_with_upgrades(io, svc);
+        tokio::pin!(conn);
+        // hyper's header timeout covers HTTP/1 only. An HTTP/2
+        // connection — or one that sent part of the HTTP/2
+        // preface, which the protocol sniff waits on forever —
+        // was held open indefinitely, so idle sockets could be
+        // piled up past every timeout. A connection with nothing
+        // in flight and no bytes moving for the header timeout is
+        // now closed, whatever its protocol.
+        //
+        // A response the client does not read is bounded too.
+        // Through 2.8.0 any byte moved counted as activity, so a
+        // client that opened HTTP/2 streams with a zero window
+        // and pinged, or read 4 KB every few seconds, held every
+        // response it asked for in memory indefinitely. Now each
+        // response body must make progress — the client taking
+        // a piece of it — within the header timeout, or the
+        // connection is closed; reads and pings do not count.
+        let tick = (header_timeout / 4).max(std::time::Duration::from_millis(250));
+        let mut draining = false;
+        let mut cut_off_at: Option<tokio::time::Instant> = None;
+        let result = loop {
+            tokio::select! {
+                r = conn.as_mut() => break r,
+                _ = evict.notified() => {
+                    tracing::debug!(%peer, "connection evicted: not authenticated, and a newer one needed its place");
+                    break Ok(());
+                }
+                _ = stop.changed(), if !draining => {
+                    // Finish the request in flight, answer it with
+                    // `connection: close`, and close an idle one now.
+                    conn.as_mut().graceful_shutdown();
+                    draining = true;
+                }
+                _ = tokio::time::sleep(tick) => {
+                    if !established.load(std::sync::atomic::Ordering::Acquire) && accepted.elapsed() >= header_timeout {
+                        tracing::debug!(%peer, "no credential within the pre-auth deadline; connection closed");
+                        break Ok(());
+                    }
+                    if activity.send_stalled_for().is_some_and(|d| d >= header_timeout) {
+                        tracing::debug!(%peer, stalled_secs = header_timeout.as_secs(),
+                                        "a response was not read; connection closed");
+                        break Ok(());
+                    }
+                    if cut_off_at.is_some_and(|at| tokio::time::Instant::now() >= at) {
+                        break Ok(());
+                    }
+                    if !draining && activity.idle_for() >= header_timeout {
+                        tracing::debug!(%peer, "idle connection closed");
+                        conn.as_mut().graceful_shutdown();
+                        draining = true;
+                        cut_off_at = Some(tokio::time::Instant::now() + header_timeout);
+                    }
+                }
+            }
+        };
+        if let Err(e) = result {
+            tracing::debug!(%peer, error = %e, "connection closed");
+        }
+}
+
+/// Marks the connection a request arrived on as authenticated (see [`serve_connection`]).
+#[derive(Clone)]
+struct ConnMark(Arc<std::sync::atomic::AtomicBool>);
+
+/// A tool server's open connections, for eviction (review round 4, B3).
+#[derive(Default)]
+struct Live {
+    next: std::sync::atomic::AtomicU64,
+    conns: std::sync::Mutex<Vec<LiveConn>>,
+}
+
+struct LiveConn {
+    id: u64,
+    peer: std::net::IpAddr,
+    established: Arc<std::sync::atomic::AtomicBool>,
+    evict: Arc<tokio::sync::Notify>,
+}
+
+/// Removes a connection from [`Live`] when it ends.
+struct Registered(Arc<Live>, u64);
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        self.0.conns.lock().unwrap_or_else(|p| p.into_inner()).retain(|c| c.id != self.1);
+    }
+}
+
+impl Live {
+    fn register(self: &Arc<Self>, peer: std::net::IpAddr, established: Arc<std::sync::atomic::AtomicBool>,
+                evict: Arc<tokio::sync::Notify>) -> Registered {
+        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let peer = crate::app::peer_key(peer);
+        self.conns.lock().unwrap_or_else(|p| p.into_inner()).push(LiveConn { id, peer, established, evict });
+        Registered(self.clone(), id)
+    }
+
+    /// Tell the oldest connection that has not authenticated (of `peer`, when given) to close.
+    fn evict_oldest(&self, peer: Option<std::net::IpAddr>) -> bool {
+        let conns = self.conns.lock().unwrap_or_else(|p| p.into_inner());
+        let peer = peer.map(crate::app::peer_key);
+        match conns.iter().find(|c| {
+            !c.established.load(std::sync::atomic::Ordering::Acquire) && peer.is_none_or(|p| p == c.peer)
+        }) {
+            Some(c) => {
+                c.evict.notify_one();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// A place for a new connection on a tool server: when the peer's or the server's places are
+/// taken, the oldest unauthenticated connection is told to close, and its place awaited briefly.
+async fn admit_evicting(
+    app: &Arc<App>,
+    live: &Live,
+    peer: SocketAddr,
+) -> Option<(crate::app::ConnectionSlot, crate::app::PeerSlot)> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut asked = false;
+    loop {
+        let peer_slot = app.admit_peer(peer.ip());
+        let peer_full = peer_slot.is_none();
+        if let Some(p) = peer_slot
+            && let Some(slot) = app.admit_connection()
+        {
+            return Some((slot, p));
+        }
+        if !asked {
+            if !live.evict_oldest(peer_full.then_some(peer.ip())) {
+                return None;
+            }
+            asked = true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
 }
 
 /// What a connection is doing: when bytes last moved, how many requests are
@@ -998,6 +1124,14 @@ async fn route_request(
         }
     };
     let principal_id = principal.id.clone();
+    // The connection has authenticated: a credential the app accepts, or, on a tool server with no
+    // authentication at all (`--no-token`), a call to the MCP endpoint (review round 4, B3).
+    if let Some(mark) = req.extensions().get::<ConnMark>() {
+        let auth_configured = !app.manifest.auth.api_keys.is_empty() || app.manifest.auth.jwt.is_some();
+        if !principal.is_anonymous() || (!auth_configured && control_rest(app, &path) == Some("/mcp")) {
+            mark.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
 
     // 3. Rate limit, keyed by principal so one tenant cannot exhaust another,
     //    falling back to client IP for anonymous traffic.

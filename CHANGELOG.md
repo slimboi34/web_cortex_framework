@@ -209,6 +209,20 @@ Changed comes first: items 18 to 22 change what an existing app's tools return o
 
 ### Security
 
+- **Review round 4.**
+  - A non-JSON upstream body with non-ASCII text no longer panics, and a stdio request always
+    gets an answer.
+  - Lazy tool results are evaluated inside the call's scope.
+  - Only read-only or idempotent tools are retryable after a timeout.
+  - A tool server cuts connections that don't authenticate within 5 s, and evicts the oldest
+    unauthenticated one when it runs out of places.
+  - Masks never split a JSON escape, HTML references without `;` and invisible-holding secrets
+    are matched, and the mixed-encoding pass is lazy (shared core, Jongo 6860e8e, and Rust).
+  - `\r` releases the stream hold, and logging extras are scrubbed.
+  - The CLI's saved stdout is close-on-exec and above 1024.
+  - Health is 503 for 3 s before a stuck exit.
+  - The `--url` event-stream cap holds inside one line.
+  - `--host LOCALHOST`, a malformed `--url` (WC110) and the `--no-token` warning text are fixed.
 - **Review round 3, shared guard (Jongo 78dc776, re-synced byte for byte).**
   - Strict ATTACH, VACUUM INTO and `sqlite3.connect` refuse every URI form.
   - A cross-origin 307/308 with a body is refused.

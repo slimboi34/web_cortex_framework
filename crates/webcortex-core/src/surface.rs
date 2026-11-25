@@ -109,6 +109,9 @@ pub fn progress_notification(token: &Value, p: &Progress) -> Value {
 // Honest timeouts (review round 1, decision D3)
 // ---------------------------------------------------------------------------
 
+/// How long health answers 503 before a stuck server exits (review round 4, B6).
+const UNHEALTHY_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Tool bodies that outlived their timeout and still hold a slot: when all
 /// `capacity` slots are held by them for `grace`, the server is stuck.
 #[derive(Debug)]
@@ -160,6 +163,13 @@ impl Stuck {
             rt.spawn(async move {
                 tokio::time::sleep(grace).await;
                 if me.stuck_for().is_some_and(|d| d >= grace) {
+                    // Health answers 503 from the grace on; the exit waits a few seconds more so a
+                    // supervisor polling health sees the 503 first (review round 4, B6).
+                    tracing::error!(slots = me.capacity, grace_secs = grace.as_secs(),
+                                    "every tool slot is held by a timed-out body: unhealthy, exiting soon");
+                    tokio::time::sleep(UNHEALTHY_WINDOW).await;
+                }
+                if me.stuck_for().is_some_and(|d| d >= grace + UNHEALTHY_WINDOW) {
                     tracing::error!(slots = me.capacity, grace_secs = grace.as_secs(), "stuck");
                     eprintln!(
                         "webcortex: every tool slot ({}) has been held by a timed-out tool body for {} s \
@@ -242,7 +252,7 @@ pub fn current_hold() -> Option<Arc<SlotHold>> {
 }
 
 /// The answer to a call that ran past its time limit: honest about the body.
-fn timed_out_error(app: &App, route: &Route, what: &str, limit: std::time::Duration) -> SurfaceError {
+fn timed_out_error(route: &Route, what: &str, limit: std::time::Duration) -> SurfaceError {
     let mut e = SurfaceError::new(
         "WC203",
         format!("{what} did not finish within {} s; it may still be running", limit.as_secs()),
@@ -251,7 +261,9 @@ fn timed_out_error(app: &App, route: &Route, what: &str, limit: std::time::Durat
         "The call was abandoned, not stopped: its effects may still happen. A read-only or idempotent tool may \
          be retried; check before retrying anything else.",
     );
-    let retryable = route.tool.read_only || route.tool.idempotent || app.manifest.destructive_of(route) == Some(false);
+    // Read-only or declared idempotent only: "not destructive" is not "safe to repeat" (review
+    // round 4, B2: a tool that appends a row was called retryable).
+    let retryable = route.tool.read_only || route.tool.idempotent;
     e.extra.insert("retryable".into(), Value::Bool(retryable));
     e
 }
@@ -813,7 +825,7 @@ async fn call_unaudited(
             return fail(e);
         }
         Err(Some(limit)) => {
-            let mut e = timed_out_error(app, route, "the tool", limit);
+            let mut e = timed_out_error(route, "the tool", limit);
             e.trace_id = edge_trace.lock().unwrap_or_else(|p| p.into_inner()).take();
             record(app, &ctx, caller, name, Some(&e));
             return Outcome { still_running: true, ..fail(e) };
@@ -1284,7 +1296,7 @@ pub async fn read_resource(app: &App, uri: &str, caller: &Principal) -> Result<R
     let res = match run_held(app, time_limit(app, route), Box::pin(app.dispatch(req)), || None).await {
         Ok(res) => res,
         Err(None) => return Err(ReadError::Failed(busy(app))),
-        Err(Some(limit)) => return Err(ReadError::Failed(timed_out_error(app, route, "reading the resource", limit))),
+        Err(Some(limit)) => return Err(ReadError::Failed(timed_out_error(route, "reading the resource", limit))),
     };
     if res.status >= 400 {
         let mut e = clean_error(app, error_from_response(&res));
@@ -1389,7 +1401,7 @@ pub async fn get_prompt(
     let res = match run_held(app, time_limit(app, route), Box::pin(app.dispatch(req)), || None).await {
         Ok(res) => res,
         Err(None) => return Err(Some(busy(app))),
-        Err(Some(limit)) => return Err(Some(timed_out_error(app, route, "rendering the prompt", limit))),
+        Err(Some(limit)) => return Err(Some(timed_out_error(route, "rendering the prompt", limit))),
     };
     if res.status >= 400 {
         return Err(Some(clean_error(app, error_from_response(&res))));

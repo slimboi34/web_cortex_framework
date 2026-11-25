@@ -193,7 +193,7 @@ impl Drop for PeerSlot {
 /// The peer an address belongs to: an IPv4 address itself (also when it arrives as
 /// `::ffff:a.b.c.d` on a dual-stack bind), an IPv6 address's /64, which one host usually holds
 /// whole (review round 3, K1: one host rotating addresses within its /64 was many peers).
-fn peer_key(ip: std::net::IpAddr) -> std::net::IpAddr {
+pub fn peer_key(ip: std::net::IpAddr) -> std::net::IpAddr {
     match ip {
         std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
             Some(v4) => std::net::IpAddr::V4(v4),

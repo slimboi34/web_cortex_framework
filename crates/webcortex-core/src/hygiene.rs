@@ -261,7 +261,13 @@ fn match_alt(text: &str, pos: usize, alt: &Alt) -> Option<usize> {
             }
             i += 1;
         }
-        (b.get(i) == Some(&b';')).then_some(i + 1)
+        // The ";" may be missing (browsers read "&#47k" as "/k"), but then no further digit may
+        // follow (review round 4, B4).
+        let more = b.get(i).is_some_and(|c| if prefix == "&#x" { c.is_ascii_hexdigit() } else { c.is_ascii_digit() });
+        if more {
+            return None;
+        }
+        Some(if b.get(i) == Some(&b';') { i + 1 } else { i })
     };
     match alt {
         Alt::Lit(s) => match_ci(text, pos, s),
@@ -323,7 +329,10 @@ pub struct Hygiene {
 impl Hygiene {
     /// Register `value` under `name` (ignored when shorter than [`MIN_REDACT`] or a placeholder).
     pub fn add(&mut self, name: &str, value: &str) {
-        for v in [value, value.trim()] {
+        // A value holding an invisible character is registered stripped too: clean() strips them
+        // first, so that is the form it can find (review round 4, B4).
+        let bare = strip_invisible(value).into_owned();
+        for v in [value, value.trim(), bare.as_str(), bare.trim()] {
             if v.chars().count() < MIN_REDACT || is_placeholder(v) {
                 continue;
             }
@@ -456,7 +465,11 @@ fn is_b64(c: u8) -> bool {
 /// of values up to [`FLEX_MAX`] characters. Overlapping matches merge into one mask. `None`: none.
 fn registered<'e>(text: &str, entries: impl Iterator<Item = &'e Entry>) -> Option<String> {
     let b = text.as_bytes();
-    let escaped = text.contains(['%', '\\', '+', '&']);
+    // The mixed-encoding pass only when some escape it can read is present (review round 4, B4: any
+    // "%" made cleaning 8x slower): a %XX, a JSON escape, an HTML reference; or "+" for a secret
+    // holding a space.
+    let escaped = has_escape(text);
+    let plus = text.contains('+');
     let blocks = if text.contains('\n') { b64_blocks(text) } else { Vec::new() };
     let mut spans: Vec<(usize, usize, &'e str)> = Vec::new();
     for e in entries {
@@ -485,7 +498,7 @@ fn registered<'e>(text: &str, entries: impl Iterator<Item = &'e Entry>) -> Optio
                 from = end;
             }
         }
-        if escaped && let Some(flex) = &e.flex {
+        if (escaped || (plus && e.value.contains(' '))) && let Some(flex) = &e.flex {
             flex_spans(text, flex, &e.name, &mut spans);
         }
         // MIME/PEM base64 wrapped at 64 or 76 columns: joined, then searched (review round 2, G7).
@@ -507,9 +520,19 @@ fn registered<'e>(text: &str, entries: impl Iterator<Item = &'e Entry>) -> Optio
             _ => merged.push((start, end, name)),
         }
     }
+    // Widened so a mask never splits a JSON escape (review round 4, B4), then merged again.
+    let mut safe: Vec<(usize, usize, &str)> = Vec::new();
+    for (start, end, name) in merged {
+        let (start, end) = escape_safe(text, start, end);
+        match safe.last_mut() {
+            Some(last) if start < last.1 => last.1 = last.1.max(end),
+            _ => safe.push((start, end, name)),
+        }
+    }
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
-    for (start, end, name) in merged {
+    for (start, end, name) in safe {
+        let start = start.max(last);
         out.push_str(&text[last..start]);
         out.push_str(&format!("[secret:{name}]"));
         last = end;
@@ -585,6 +608,83 @@ fn b64_blocks(text: &str) -> Vec<(usize, usize)> {
         }
     }
     out
+}
+
+/// Whether `text` holds an escape the mixed-encoding pass can read (`_ESCAPED`): `%XX`, a JSON
+/// escape (`\\ \/ \" \b \f \n \r \t \u`), `&#`, or a named reference `&name;`.
+fn has_escape(text: &str) -> bool {
+    let b = text.as_bytes();
+    for i in 0..b.len() {
+        match b[i] {
+            b'%' if b.len() > i + 2 && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit() => return true,
+            b'\\' if b.get(i + 1).is_some_and(|c| b"\\/\"bfnrtu".contains(c)) => return true,
+            b'&' => {
+                if b.get(i + 1) == Some(&b'#') {
+                    return true;
+                }
+                if b.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic()) {
+                    let mut j = i + 2;
+                    while j < b.len() && j - i <= 32 && b[j].is_ascii_alphanumeric() {
+                        j += 1;
+                    }
+                    if j - i >= 3 && b.get(j) == Some(&b';') {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the byte at `index` follows an odd run of backslashes (it is escaped).
+fn escaped_at(b: &[u8], index: usize) -> bool {
+    let mut run = 0;
+    while index > run && b[index - run - 1] == b'\\' {
+        run += 1;
+    }
+    run % 2 == 1
+}
+
+/// Widen a mask so it never splits a JSON escape (`_escape_safe`): one that starts on an escaped
+/// character takes its backslash, one that starts or ends inside `\uXXXX` takes the whole escape,
+/// and one that ends on a lone backslash takes the character it escapes.
+fn escape_safe(text: &str, mut start: usize, mut end: usize) -> (usize, usize) {
+    let b = text.as_bytes();
+    let hex = |from: usize, to: usize| from <= to && b[from..to].iter().all(u8::is_ascii_hexdigit);
+    let mut inside = false;
+    for back in 2..6 {
+        if start >= back {
+            let j = start - back;
+            if b[j] == b'\\' && b.get(j + 1) == Some(&b'u') && !escaped_at(b, j) && hex(j + 2, start) {
+                start = j;
+                inside = true;
+                break;
+            }
+        }
+    }
+    if !inside && start > 0 && escaped_at(b, start) {
+        start -= 1;
+    }
+    if end < b.len() && escaped_at(b, end) {
+        end += if b[end] == b'u' { 5 } else { text[end..].chars().next().map_or(1, char::len_utf8) };
+    } else {
+        for back in 2..6 {
+            if end >= back {
+                let j = end - back;
+                if b[j] == b'\\' && b.get(j + 1) == Some(&b'u') && !escaped_at(b, j) && end < j + 6 && hex(j + 2, end) {
+                    end = j + 6;
+                    break;
+                }
+            }
+        }
+    }
+    let mut end = end.min(b.len());
+    while !text.is_char_boundary(end) {
+        end += 1;
+    }
+    (start, end)
 }
 
 /// Every non-overlapping match of a value's mixed-encoding pattern, leftmost first.

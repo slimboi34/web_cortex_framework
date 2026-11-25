@@ -137,6 +137,43 @@ _PERCENT = re.compile(r"%[0-9A-F]{2}")
 _B64_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/-_")
 _B64_URLSAFE = str.maketrans("+/", "-_")
 _B64_LINE = re.compile(r"[A-Za-z0-9+/=]{1,128}")
+#: Some escape the mixed-encoding pass can read: a percent escape, a JSON escape, an HTML reference.
+_ESCAPED = re.compile(r"%[0-9A-Fa-f]{2}|\\[\\/\"bfnrtu]|&#|&[A-Za-z][A-Za-z0-9]{1,31};")
+_HEX = frozenset("0123456789abcdefABCDEF")
+
+
+def _escaped_at(text: str, index: int) -> bool:
+    """Whether the character at ``index`` follows an odd run of backslashes (it is escaped)."""
+    run = 0
+    while index - run - 1 >= 0 and text[index - run - 1] == "\\":
+        run += 1
+    return run % 2 == 1
+
+
+def _escape_safe(text: str, start: int, end: int) -> tuple:
+    """Widen a mask so it never splits a JSON (or Python) escape: one that starts on an escaped
+    character takes its backslash (``\\n`` + secret must not become ``\\[secret:...]``, an
+    invalid escape), one that starts or ends inside ``\\uXXXX`` takes the whole escape, and one
+    that ends on a lone backslash takes the character it escapes."""
+    for back in range(2, 6):  # inside \uXXXX
+        j = start - back
+        if j >= 0 and text[j] == "\\" and text[j + 1:j + 2] == "u" and not _escaped_at(text, j) \
+                and all(c in _HEX for c in text[j + 2:start]):
+            start = j
+            break
+    else:
+        if start > 0 and _escaped_at(text, start):
+            start -= 1
+    if end < len(text) and _escaped_at(text, end):
+        end += 5 if text[end] == "u" else 1
+    else:
+        for back in range(2, 6):
+            j = end - back
+            if j >= 0 and text[j] == "\\" and text[j + 1:j + 2] == "u" and not _escaped_at(text, j) \
+                    and end < j + 6 and all(c in _HEX for c in text[j + 2:end]):
+                end = j + 6
+                break
+    return start, min(end, len(text))
 
 
 def _wrapped_blocks(text: str) -> list:
@@ -216,7 +253,8 @@ def _flex(value: str):
         alternatives = [re.escape(char), "".join(f"%{b:02x}" for b in encoded),
                         "".join(f"%25{b:02x}" for b in encoded)]
         code = ord(char)
-        alternatives += [f"&#0{{0,8}}{code};", f"&#x0{{0,8}}{code:x};"]
+        # An HTML numeric reference may end without its ";" (browsers read "&#47k" as "/k").
+        alternatives += [f"&#0{{0,8}}{code}(?![0-9]);?", f"&#x0{{0,8}}{code:x}(?![0-9a-f]);?"]
         alternatives += [re.escape("&" + name) for name in named.get(char, ())]
         if code < 0x10000:
             alternatives.append(rf"\\u{code:04x}")
@@ -290,6 +328,9 @@ class Redactor:
             known = self._names.setdefault(name, set())
             if value in known:
                 return
+        bare = strip_invisible(value)
+        if bare != value and len(bare) >= MIN_REDACT:
+            self.add(name, bare)   # scrub() strips invisible characters first: this is the form it can find
         literals, fragments = _forms(value)
         flex = _flex(value) if len(value) <= _FLEX_MAX else None
         with self._lock:
@@ -317,7 +358,8 @@ class Redactor:
     @staticmethod
     def _registered(text: str, entries) -> str:
         spans = []
-        escaped = "%" in text or "\\" in text or "+" in text or "&" in text
+        escaped = _ESCAPED.search(text) is not None   # only then the slower mixed-encoding pass
+        plus = "+" in text
         size = len(text)
         blocks = _wrapped_blocks(text) if "\n" in text else []
         for _value, name, literals, fragments, flex in entries:
@@ -338,7 +380,7 @@ class Redactor:
                         end += 1
                     spans.append((start, end, name))
                     at = text.find(fragment, end)
-            if flex is not None and escaped:
+            if flex is not None and (escaped or (plus and " " in _value)):
                 spans.extend((m.start(), m.end(), name) for m in flex.finditer(text) if m.end() > m.start())
             for start, end in blocks:  # MIME/PEM base64, wrapped at 64 or 76 columns: joined, then searched
                 joined = _WRAP.sub("", text[start:end])
@@ -349,6 +391,7 @@ class Redactor:
         spans.sort(key=lambda span: (span[0], -span[1]))
         merged = []
         for start, end, name in spans:
+            start, end = _escape_safe(text, start, end)
             if merged and start < merged[-1][1]:
                 if end > merged[-1][1]:
                     merged[-1][1] = end

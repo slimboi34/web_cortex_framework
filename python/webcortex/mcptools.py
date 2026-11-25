@@ -18,6 +18,7 @@ import shutil
 import sys
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -90,6 +91,16 @@ class RemoteMCP:
                  key_header: str = "x-api-key", timeout: float = 600.0, insecure_http: bool | None = None) -> None:
         from ._http import display, plain_http_refusal
 
+        try:
+            parts = urllib.parse.urlsplit(url)
+            valid = parts.scheme in ("http", "https") and bool(parts.hostname)
+            parts.port  # noqa: B018 - raises on a bad port
+        except ValueError:
+            valid = False
+        if not valid:
+            # A usage error, exit 2, not a traceback (review round 4, W-C).
+            raise MCPTransportError("WC110", "--url must be an http:// or https:// URL with a host",
+                                    "For example --url http://127.0.0.1:8000 (the app's base URL or its MCP endpoint).")
         self.url = url
         self.shown = display(url)  # for messages: no password, no query
         self.timeout = timeout
@@ -165,7 +176,12 @@ class RemoteMCP:
 
         final = None
         seen = 0
-        for raw in res:
+        while True:
+            # readline with a limit: one huge line is never read whole before the cap is
+            # checked (review round 4, W-B: a 300 MiB line used 786 MB).
+            raw = res.readline(MAX_RESPONSE - seen + 1)
+            if not raw:
+                break
             seen += len(raw)
             if seen > MAX_RESPONSE:
                 raise MCPTransportError("WC217", f"the event stream is over {MAX_RESPONSE // (1024 * 1024)} MiB; "
