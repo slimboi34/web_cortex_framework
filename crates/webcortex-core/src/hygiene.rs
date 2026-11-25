@@ -690,24 +690,55 @@ fn escape_safe(text: &str, mut start: usize, mut end: usize) -> (usize, usize) {
 /// Every non-overlapping match of a value's mixed-encoding pattern, leftmost first.
 fn flex_spans<'e>(text: &str, flex: &[Vec<Alt>], name: &'e str, spans: &mut Vec<(usize, usize, &'e str)>) {
     let Some(first) = flex.first() else { return };
-    let starts: Vec<char> = first
-        .iter()
-        .filter_map(|a| match a {
+    // Where a match can start: an ASCII byte table (both cases), the non-ASCII first characters,
+    // and "&" only where an HTML reference actually begins ("&#" or "&name;"), so text full of
+    // "&" does not make every one a candidate (review round 4 follow-up: 10x slower).
+    let mut ascii = [false; 128];
+    let mut wide: Vec<char> = Vec::new();
+    let mut amp = false;
+    for alt in first {
+        let c = match alt {
             Alt::Lit(s) => s.chars().next(),
             Alt::Dec(_) | Alt::Hex(_) => Some('&'),
-        })
-        .collect();
+        };
+        match c {
+            Some('&') => amp = true,
+            Some(c) if c.is_ascii() => {
+                ascii[c.to_ascii_lowercase() as usize] = true;
+                ascii[c.to_ascii_uppercase() as usize] = true;
+            }
+            Some(c) => wide.push(c),
+            None => {}
+        }
+    }
+    let b = text.as_bytes();
+    let reference_at = |i: usize| -> bool {
+        match b.get(i + 1) {
+            Some(b'#') => true,
+            Some(c) if c.is_ascii_alphabetic() => {
+                let mut j = i + 2;
+                while j < b.len() && j - i <= 32 && b[j].is_ascii_alphanumeric() {
+                    j += 1;
+                }
+                b.get(j) == Some(&b';')
+            }
+            _ => false,
+        }
+    };
     let mut i = 0;
-    while i < text.len() {
-        let c = text[i..].chars().next().expect("a char at a boundary");
-        if starts.iter().any(|s| same_ci(*s, c))
-            && let Some(end) = flex_match(text, i, flex)
-        {
+    while i < b.len() {
+        let c = b[i];
+        let candidate = if c < 0x80 {
+            ascii[c as usize] || (c == b'&' && amp && reference_at(i))
+        } else {
+            !wide.is_empty() && text[i..].chars().next().is_some_and(|ch| wide.iter().any(|w| same_ci(*w, ch)))
+        };
+        if candidate && let Some(end) = flex_match(text, i, flex) {
             spans.push((i, end, name));
             i = end;
             continue;
         }
-        i += c.len_utf8();
+        i += if c < 0x80 { 1 } else { text[i..].chars().next().map_or(1, char::len_utf8) };
     }
 }
 
@@ -1289,6 +1320,24 @@ mod tests {
             assert!(out.contains("[secret:T]"), "{leak} -> {out}");
         }
         assert_eq!(b64_blocks("QUFBQUFBQUFB\nQkJCQkJCQkJC\n!"), vec![(0, 25)], "the last full line is the final one");
+    }
+
+    #[test]
+    fn text_full_of_ampersands_is_cleaned_at_plain_speed() {
+        // Review round 4 follow-up: with one escape anywhere, every "&" was a candidate start for
+        // the HTML-reference forms (10x slower). Only "&#" and "&name;" are now.
+        let mut h = Hygiene::default();
+        h.add("X", "registered-secret-0123456789");
+        let time = |text: &str| {
+            let t = std::time::Instant::now();
+            let _ = h.clean(text);
+            t.elapsed()
+        };
+        let plain = time(&"x".repeat(400_000));
+        let amps = time(&format!("{}%41", "&".repeat(400_000)));
+        let words = time(&format!("{}%41", "a&b ".repeat(100_000)));
+        let bound = plain * 3 + std::time::Duration::from_millis(40);
+        assert!(amps < bound && words < bound, "plain {plain:?}, &: {amps:?}, a&b: {words:?}");
     }
 
     #[test]

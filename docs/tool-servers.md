@@ -212,12 +212,39 @@ most 8 from one peer address, loopback included (`max_connections_per_peer=`), c
 one at once, and gives a connection 5 seconds to send its headers; its unauthenticated
 `/_webcortex/health` answers `{"ok": true}` and nothing else.
 
-What the built-in server withstands: idle and slow connections (each peer can hold 8 at most, for
-5 seconds before it authenticates), header and body floods (bounded, and read only after
-authentication), request smuggling, and a refused request's log line (budgeted, never blocking). What
-it does not: many peers at once (a botnet's 64 addresses take every slot), or volumetric traffic.
-For anything beyond this machine, put a reverse proxy in front (Caddy, nginx) that terminates TLS
-and limits connections and rates per client. Bind the tool server to loopback behind it. All flags:
+What the built-in server withstands:
+- Connections that never authenticate. Each peer holds at most 8 (32 for loopback, which every
+  local client shares), and each connection gets 5 seconds from its accept to present a
+  credential.
+- Exhausted places. The oldest unauthenticated connection is evicted for a new one, sparing
+  connections younger than half a second so a client that sends at once can authenticate first.
+  Authenticated connections are never evicted.
+- Header and body floods (bounded, and the body is read only after authentication), request
+  smuggling, and refused-request log lines (budgeted, never blocking).
+
+Measured against one address shared with the attacker (`127.0.0.1`), with a token required:
+- **Keep-alive client:** 100% of calls succeed against idle sockets and against a non-stop flood
+  of new connections.
+- **Client opening a new connection per call:** 100% against eight idle sockets, but about a third
+  against a non-stop flood, and 40% against bursts timed to its own connects. Until a connection
+  authenticates, nothing tells the client and the attacker apart on one address.
+
+What it does not withstand:
+- an unauthenticated flood from the client's own address, against clients that open a
+  connection per call;
+- many peers at once (64 addresses take every place);
+- volumetric traffic.
+
+So:
+- For a local harness, use stdio (`acme mcp serve`, what MCP clients launch). There is no socket
+  to flood.
+- Over HTTP on loopback, keep connections alive.
+- For anything beyond this machine, put a reverse proxy in front (Caddy, nginx) that terminates
+  TLS and limits connections and rates per client, and bind the tool server to loopback behind it.
+
+With `--no-token` there is no credential to tell clients and attackers apart: any local process
+can already call every tool, so a local denial of service is in scope only in token mode. A
+loopback peer's 32 places keep a few busy local clients from crowding each other out. All flags:
 [Agent CLI](agent-cli.md#mcp-serve-config-install-pin-verify).
 
 Log output never holds up a request. Lines go to a writer thread through a bounded queue; when

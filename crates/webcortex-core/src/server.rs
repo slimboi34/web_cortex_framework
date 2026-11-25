@@ -417,6 +417,9 @@ async fn serve_connection(
 #[derive(Clone)]
 struct ConnMark(Arc<std::sync::atomic::AtomicBool>);
 
+/// How long a new connection is safe from eviction (review round 4 follow-up).
+const EVICTION_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// A tool server's open connections, for eviction (review round 4, B3).
 #[derive(Default)]
 struct Live {
@@ -427,6 +430,7 @@ struct Live {
 struct LiveConn {
     id: u64,
     peer: std::net::IpAddr,
+    accepted: std::time::Instant,
     established: Arc<std::sync::atomic::AtomicBool>,
     evict: Arc<tokio::sync::Notify>,
 }
@@ -445,17 +449,32 @@ impl Live {
                 evict: Arc<tokio::sync::Notify>) -> Registered {
         let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let peer = crate::app::peer_key(peer);
-        self.conns.lock().unwrap_or_else(|p| p.into_inner()).push(LiveConn { id, peer, established, evict });
+        let accepted = std::time::Instant::now();
+        self.conns.lock().unwrap_or_else(|p| p.into_inner()).push(LiveConn { id, peer, accepted, established, evict });
         Registered(self.clone(), id)
     }
 
     /// Tell the oldest connection that has not authenticated (of `peer`, when given) to close.
     fn evict_oldest(&self, peer: Option<std::net::IpAddr>) -> bool {
+        self.evict_oldest_at(peer, std::time::Instant::now())
+    }
+
+    fn evict_oldest_at(&self, peer: Option<std::net::IpAddr>, now: std::time::Instant) -> bool {
         let conns = self.conns.lock().unwrap_or_else(|p| p.into_inner());
         let peer = peer.map(crate::app::peer_key);
-        match conns.iter().find(|c| {
-            !c.established.load(std::sync::atomic::Ordering::Acquire) && peer.is_none_or(|p| p == c.peer)
-        }) {
+        // The oldest unauthenticated connection past EVICTION_GRACE goes first, so a client that
+        // sends at once has time to authenticate before a burst arriving with it takes its place;
+        // only when every candidate is younger does the oldest of them go, so a flood of fresh
+        // connections cannot lock everyone out (review round 4 follow-up).
+        let candidates = || {
+            conns.iter().filter(|c| {
+                !c.established.load(std::sync::atomic::Ordering::Acquire) && peer.is_none_or(|p| p == c.peer)
+            })
+        };
+        let chosen = candidates()
+            .find(|c| now.saturating_duration_since(c.accepted) >= EVICTION_GRACE)
+            .or_else(|| candidates().next());
+        match chosen {
             Some(c) => {
                 c.evict.notify_one();
                 true
@@ -1970,6 +1989,41 @@ fn to_hyper(res: WebCortexResponse, source: Body) -> Response<OutBody> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eviction_prefers_connections_past_the_grace_then_the_oldest() {
+        // Review round 4 follow-up: a fresh connection (the client that just sent its request) is
+        // spared while an older unauthenticated one exists; an authenticated one never goes.
+        let live = Live::default();
+        let t0 = std::time::Instant::now();
+        let peer: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let conn = |id: u64, age_ms: u64, established: bool| LiveConn {
+            id,
+            peer,
+            accepted: t0 + std::time::Duration::from_millis(1000 - age_ms),
+            established: Arc::new(std::sync::atomic::AtomicBool::new(established)),
+            evict: Arc::new(tokio::sync::Notify::new()),
+        };
+        let now = t0 + std::time::Duration::from_millis(1000);
+        {
+            let mut conns = live.conns.lock().unwrap();
+            conns.push(conn(1, 900, true)); // authenticated: never
+            conns.push(conn(2, 100, false)); // fresh
+            conns.push(conn(3, 700, false)); // past the grace
+        }
+        let notified = |id: u64| {
+            let conns = live.conns.lock().unwrap();
+            let c = conns.iter().find(|c| c.id == id).unwrap();
+            futures::FutureExt::now_or_never(c.evict.notified()).is_some()
+        };
+        assert!(live.evict_oldest_at(Some(peer), now));
+        assert!(notified(3) && !notified(2) && !notified(1));
+        live.conns.lock().unwrap().retain(|c| c.id != 3);
+        assert!(live.evict_oldest_at(Some(peer), now), "only fresh ones left: the oldest of them goes");
+        assert!(notified(2) && !notified(1));
+        live.conns.lock().unwrap().retain(|c| c.id != 2);
+        assert!(!live.evict_oldest_at(Some(peer), now), "an authenticated connection is never evicted");
+    }
 
     #[test]
     fn repeated_request_headers_are_joined_and_non_ascii_is_kept() {

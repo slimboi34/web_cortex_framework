@@ -209,6 +209,13 @@ Changed comes first: items 18 to 22 change what an existing app's tools return o
 
 ### Security
 
+- **Review round 4 follow-up.**
+  - A new tool-server connection is spared from eviction for 500 ms while an older
+    unauthenticated one exists.
+  - A loopback peer holds 32 connections (`max_connections_per_loopback_peer`).
+  - What the built-in server withstands is documented with measurements.
+  - `--url` with spaces or control characters is WC110.
+  - Text full of `&` is cleaned at plain speed.
 - **Review round 4.**
   - A non-JSON upstream body with non-ASCII text no longer panics, and a stdio request always
     gets an answer.

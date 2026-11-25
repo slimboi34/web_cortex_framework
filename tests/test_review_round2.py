@@ -154,7 +154,7 @@ def test_one_peer_cannot_hold_another_peers_connections(pkg):
                     continue
                 else:
                     continue
-            assert alive <= 8, alive
+            assert alive <= 32, alive  # a loopback peer's cap (review round 4: 32; 8 elsewhere)
         finally:
             for s in idle:
                 s.close()

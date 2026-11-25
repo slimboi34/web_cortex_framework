@@ -1088,6 +1088,10 @@ pub struct ServerConfig {
     /// `None`: no per-peer cap.
     #[serde(default)]
     pub max_connections_per_peer: Option<usize>,
+    /// The same for a loopback peer, which every local client shares (a tool server sets 32).
+    /// `None`: `max_connections_per_peer`.
+    #[serde(default)]
+    pub max_connections_per_loopback_peer: Option<usize>,
     /// Seconds every tool slot may be held by bodies past their timeout before
     /// the server reports unhealthy and exits with status 7 (decision D3; a
     /// standalone tool server sets 60). `None`: never.
@@ -1152,6 +1156,7 @@ impl Default for ServerConfig {
             max_concurrent: None,
             stuck_grace_secs: None,
             max_connections_per_peer: None,
+            max_connections_per_loopback_peer: None,
         }
     }
 }

@@ -156,6 +156,8 @@ pub struct ConnectionSlot(#[allow(dead_code)] Option<tokio::sync::OwnedSemaphore
 #[derive(Debug)]
 pub struct PeerCount {
     cap: usize,
+    /// A loopback peer's cap: every local client shares the one address (review round 4).
+    loopback_cap: usize,
     open: Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
 }
 
@@ -163,9 +165,10 @@ impl PeerCount {
     /// A place for one more connection from `ip`, or `None` when that peer holds `cap`.
     pub fn admit(self: &Arc<Self>, ip: std::net::IpAddr) -> Option<PeerSlot> {
         let ip = peer_key(ip);
+        let cap = if ip.is_loopback() { self.loopback_cap } else { self.cap };
         let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
         let n = open.entry(ip).or_insert(0);
-        if *n >= self.cap {
+        if *n >= cap {
             return None;
         }
         *n += 1;
@@ -383,6 +386,7 @@ impl App {
         let manifest_start_halted = manifest.server.start_halted;
         let manifest_max_connections = manifest.server.max_connections;
         let manifest_per_peer = manifest.server.max_connections_per_peer;
+        let manifest_loopback_peer = manifest.server.max_connections_per_loopback_peer;
         let devices = crate::devices::DeviceHub::new(&manifest.devices, client.clone());
         let recorder = crate::status::Recorder::new(&manifest);
         let tracer = Arc::new(crate::trace::Tracer::new(&manifest.tracing));
@@ -439,9 +443,10 @@ impl App {
             }))),
             connections: (manifest_max_connections > 0)
                 .then(|| Arc::new(tokio::sync::Semaphore::new(manifest_max_connections))),
-            peers: manifest_per_peer
-                .filter(|n| *n > 0)
-                .map(|cap| Arc::new(PeerCount { cap, open: Default::default() })),
+            peers: manifest_per_peer.filter(|n| *n > 0).map(|cap| {
+                let loopback_cap = manifest_loopback_peer.filter(|n| *n > 0).unwrap_or(cap);
+                Arc::new(PeerCount { cap, loopback_cap, open: Default::default() })
+            }),
             shutdown: tokio::sync::watch::Sender::new(false),
             devices,
             recorder,
@@ -2288,7 +2293,7 @@ mod tests {
     #[test]
     fn a_peer_holds_at_most_its_cap_and_gets_places_back() {
         // Review round 2 (J1): one peer's connections can't take another's.
-        let count = Arc::new(PeerCount { cap: 2, open: Default::default() });
+        let count = Arc::new(PeerCount { cap: 2, loopback_cap: 2, open: Default::default() });
         let admit = |ip: &str| count.admit(ip.parse().unwrap());
         let a = admit("127.0.0.1").unwrap();
         let _b = admit("::ffff:127.0.0.1").expect("the same peer, written as IPv6");
@@ -2301,7 +2306,7 @@ mod tests {
     #[test]
     fn ipv6_peers_are_counted_by_their_64() {
         // Review round 3 (K1): an IPv6 host holds a whole /64, so one peer is one /64.
-        let count = Arc::new(PeerCount { cap: 2, open: Default::default() });
+        let count = Arc::new(PeerCount { cap: 2, loopback_cap: 2, open: Default::default() });
         let admit = |ip: &str| count.admit(ip.parse().unwrap());
         let _a = admit("2001:db8:1:2::1").unwrap();
         let _b = admit("2001:db8:1:2:ffff::9").expect("same /64, second place");

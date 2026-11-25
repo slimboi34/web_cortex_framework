@@ -477,3 +477,58 @@ def test_carriage_returns_release_the_hold_and_logging_extras_are_redacted(tmp_p
     assert done.returncode == 0, done.stderr
     assert TOKEN not in done.stderr, done.stderr
     assert "step 1 [secret:ACME_TOKEN]" in done.stderr and "user=bob [secret:ACME_TOKEN]" in done.stderr
+
+
+@pytest.mark.parametrize("url", ["http://a b", "http://127.0.0.1:1/\x07", "http://127.0.0.1:1/x y"])
+def test_a_url_with_spaces_or_controls_is_a_usage_error(tmp_path, url):
+    path = _tiny(tmp_path)
+    done = subprocess.run([sys.executable, str(path), "ping", "--url", url], cwd=tmp_path, capture_output=True,
+                          text=True, timeout=60, env=env())
+    assert done.returncode == 2 and "Traceback" not in done.stderr, done.stderr[-300:]
+    assert json.loads(done.stdout)["error"]["code"] == "WC110"
+
+
+def test_established_keep_alive_attackers_on_no_token_leave_room_for_a_client(pkg):
+    """Round 4 follow-up: on a --no-token server eight connections kept alive with tools/list (so
+    counted as authenticated) took every place of the loopback peer, and a client got 0 of 139.
+    A loopback peer now holds 32."""
+    import socket
+    import threading
+    import time
+
+    port = free_port()
+    stop = threading.Event()
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode()
+
+    def attacker() -> None:
+        while not stop.is_set():
+            try:
+                s = socket.create_connection(("127.0.0.1", port), timeout=3)
+                while not stop.is_set():
+                    s.sendall(f"POST /_webcortex/mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: "
+                              f"application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+                    s.recv(65536)
+                    stop.wait(1)
+            except OSError:
+                time.sleep(0.05)
+
+    with http_server([pkg["acme"], "mcp", "serve", "--http", "--port", str(port), "--no-token"],
+                     cwd=pkg["root"] / "work", environ=env(ACME_API_TOKEN=TOKEN), port=port):
+        threads = [threading.Thread(target=attacker, daemon=True) for _ in range(8)]
+        for t in threads:
+            t.start()
+        time.sleep(1)
+        ok = 0
+        try:
+            for _ in range(20):
+                try:
+                    status, _ = raw(port, "POST", "/_webcortex/mcp", [("Host", f"127.0.0.1:{port}"),
+                                                                      ("Content-Type", "application/json")],
+                                    json.dumps(call("token_length")).encode())
+                    ok += status == 200
+                except (OSError, IndexError):
+                    pass
+                time.sleep(0.1)
+        finally:
+            stop.set()
+        assert ok >= 19, f"{ok}/20"

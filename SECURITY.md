@@ -739,6 +739,34 @@ The Rust side follows the same vectors:
   `quote(safe="")` does;
 - the new metadata addresses.
 
+**Review round 4 follow-up (2.11).** These were measured with review/wc-net/r28 against a token
+server on 127.0.0.1, the attacker sharing the client's address.
+
+| Attacker | Client | Before | After |
+|---|---|---|---|
+| idle8 | new connection per call | 46% | 100% |
+| idle8 | keep-alive | 93% | 100% |
+| flood | new connection per call | 23% | 33% |
+| flood | keep-alive | 98% | 100% |
+| bursts timed to the client's connects | new connection per call | 0% | 40% |
+| eight `--no-token` keep-alive attackers | any | 0 of 139 | 137 of 137 |
+
+Two changes made the difference:
+- A new connection is spared from eviction for 500 ms while an older unauthenticated one exists.
+- A loopback peer holds 32 connections, since every local client shares the address.
+
+This is a denial of service, not a confidentiality or integrity hole. What remains is documented
+in docs/tool-servers.md: an unauthenticated flood from the same address against a client opening
+a connection per call. The advice is stdio for local harnesses, keep-alive on loopback, and a
+reverse proxy beyond this machine. With `--no-token`, local DoS is out of scope: any local process
+can already call every tool.
+
+Also:
+- `--url` with spaces or control characters (`http://a b`) is WC110, exit 2, not an InvalidURL
+  traceback.
+- Rust cleaning no longer treats every `&` as a possible HTML reference: text full of `&` with one
+  escape elsewhere was about 10x slower.
+
 **Review round 4 (2.11), the final fix round.** Repros are in `test_review_round4.py`, plus Rust
 units in `http.rs` and `hygiene.rs`.
 - **W-A (reproduced, fixed):** a non-JSON upstream body with a non-ASCII character outside a

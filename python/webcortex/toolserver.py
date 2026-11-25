@@ -103,6 +103,7 @@ class ToolServer(WebCortex):
         allowed_hosts: Sequence[str] | None = None,
         max_connections: int = 64,
         max_connections_per_peer: int | None = 8,
+        max_connections_per_loopback_peer: int | None = 32,
         stuck_grace: int | None = 60,
         **kw: Any,
     ) -> None:
@@ -120,6 +121,9 @@ class ToolServer(WebCortex):
         self._stuck_grace_config = int(stuck_grace) if stuck_grace else None
         # One peer address holds at most this many connections (review round 2, J1); loopback too.
         self._max_connections_per_peer = int(max_connections_per_peer) if max_connections_per_peer else None
+        # Every local client shares 127.0.0.1 (or ::1): loopback gets more (review round 4).
+        self._max_connections_per_loopback_peer = (int(max_connections_per_loopback_peer)
+                                                   if max_connections_per_loopback_peer else None)
         self._module = caller
         self._policy.enforce = "strict"
         self._package = {"name": dist, "version": version or found} if dist else None

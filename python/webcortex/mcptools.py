@@ -10,6 +10,7 @@ write a reference to ``WEBCORTEX_API_KEY`` in each client's own syntax.
 
 from __future__ import annotations
 
+import http.client
 import itertools
 import json
 import os
@@ -95,6 +96,9 @@ class RemoteMCP:
             parts = urllib.parse.urlsplit(url)
             valid = parts.scheme in ("http", "https") and bool(parts.hostname)
             parts.port  # noqa: B018 - raises on a bad port
+            # No spaces or control characters anywhere: http.client refuses them later with a
+            # traceback (review round 4 follow-up: --url 'http://a b').
+            valid = valid and not any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in url)
         except ValueError:
             valid = False
         if not valid:
@@ -141,6 +145,9 @@ class RemoteMCP:
                 raise MCPTransportError("WC217", f"{self.shown}: {too_big}", status=502) from None
         except ResponseTooLarge as e:
             raise MCPTransportError("WC217", f"{self.shown}: {e}", status=502) from None
+        except (http.client.InvalidURL, ValueError) as e:
+            raise MCPTransportError("WC110", f"--url is not a URL the client can use: {type(e).__name__}",
+                                    "For example --url http://127.0.0.1:8000.") from None
         except RedirectRefused as e:
             # Never followed: the key and the token go to the URL given and
             # nowhere else (a redirect could hand them to any host).
