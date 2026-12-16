@@ -3,6 +3,87 @@
 Notable changes per release. Versions follow [semantic versioning](https://semver.org); before 2.0, minor
 bumps could contain breaking changes.
 
+## [2.10.0] — 2026-12-16
+
+Swarms: four arrangements for several agents working on one job, each a declaration the
+runtime executes. Until now a flow was a fixed arrangement (a pipeline, a set of parallel
+branches, a router). Dividing a job between as many workers as it has parts, asking several
+agents the same question, or sending a draft back until it is good enough meant a Behaviour
+and a Python loop. Nothing is removed and no existing declaration changes meaning. The docs
+have a new page, [Swarms](docs/swarms.md), and there is a new starter:
+`webcortex new myapp --template swarm`.
+
+### Added
+
+- **Fan-out: `app.flow(name, map=worker, over=…, plan=…, reduce=…)`.** One worker call per
+  item of a list, at most `concurrency` at a time (default 4, at most 32), results in the
+  order of the items. `plan=` is a step that runs first and produces the list (a planner
+  agent with an `output=` type); `over=` says where the list is (`"$.topics"`,
+  `"$input.items"`; without it, the value itself or its `items`); `reduce=` is a step that
+  receives the results. A list longer than `max_items` (default 50, at most 1000) is refused
+  before any worker runs, because the list is usually a model's answer. `on_error="skip"`
+  leaves a failed item's result `null` and lists it under `failed` instead of failing the
+  flow. The budget is read as each item's turn comes: items past it are not started, and the
+  result says how many (`not_started`).
+- **Vote: `app.flow(name, vote=[...], judge=…)`.** Every voter answers the same input
+  concurrently (at most 16; repeat a name to ask one agent several times). With a judge, the
+  judge is shown the task and every candidate and decides. Without one the plurality wins,
+  comparing text without case or runs of whitespace, a tie going to the answer given first.
+  The result carries the `tally`, who `abstained` (a voter that fails abstains) and
+  `decided_by`.
+- **Refine: `app.flow(name, refine=worker, critic=…, max_rounds=3)`.** The worker drafts, the
+  critic answers `{"passed": bool, "feedback": str}`, and the worker revises with the
+  feedback until the critic passes the draft or has reviewed `max_rounds` times (at most
+  10). Running out of rounds is the status `max_rounds`, not an error: the last draft comes
+  back with the critic's last feedback. The critic can be any tool, so a linter or a test
+  run can be the reviewer.
+- **Peers: `app.swarm(name, agents=[...], entry=…)`.** Every member gains a handoff to every
+  other, and the swarm is a route (`/swarms/<name>`) and a tool that starts at the entry
+  agent. It is the existing handoff mechanism declared once instead of on each agent, so the
+  run's `max_steps` and `token_budget` are the entry agent's and bound members passing a
+  conversation back and forth.
+- **A `swarm` starter** with a planner, researchers, a writer and an editor arranged all four
+  ways, and an eval.
+- **Two error codes.** `WC321`, a map flow with no list to fan out over or one longer than
+  `max_items`; `WC322`, a refine flow's critic that gave no verdict.
+- `webcortex check` and `app.security_report()` list swarms; `webcortex context` describes
+  each new shape and teaches the API to the model writing the app.
+
+### What holds for all of them
+
+The new shapes are flows, and the guarantees of a flow were not relaxed for them. One
+`token_budget` bounds the whole tree, nested flows and agents included. Steps run as the
+flow's delegated principal, so no worker can do what the caller could not. A flow still
+cannot wait for a human: an approval-gated tool anywhere in a new shape (as worker, voter,
+judge, critic, planner or reducer, or inside a nested flow) is a boot error, as it is in a
+pipeline. Every run is audited and is one trace, with each worker under the flow. All of it
+runs offline under `WEBCORTEX_FAKE_PROVIDER=1` and from cassettes.
+
+### Changed
+
+- **A flow step that is an agent now accepts an `input` that is not text.** A list or an
+  object under `input` is sent to the agent as its JSON. Before, the agent refused the call
+  (`agent invocation requires an 'input' string`), so a flow that answered a list could not
+  feed an agent in an outer flow. This turns a call that always failed into one that works;
+  nothing that worked changes.
+- `app.flow()` raises `ValueError` when given an option that belongs to another shape
+  (`merge=` on a pipeline, `default=` on a parallel). Before, such an option was dropped in
+  silence. An app that passed one by mistake now fails at import and says which.
+
+### Limits
+
+Stated in [Swarms](docs/swarms.md#limits): no streaming (a flow answers when it is done, inside
+`agent_timeout`), no resume after a failure part-way, the fan-out is in one process, a
+fan-out can overshoot its budget by the calls already in flight, and plurality compares
+text, not meaning.
+
+### Tests
+
+Rust: 369 → 377. Python: 58 new tests in `tests/test_swarms.py`, which declare every shape and
+drive each one over HTTP against the fake provider (order, concurrency in flight, skipped
+and failed items, a spent budget, the tally, a judge, both ends of a refine loop, nesting,
+MCP, traces, peers); 1,132 pass. On Linux, CPython 3.13.
+
 ## [2.9.1] — 2026-11-22
 
 Fixes from machine-driven testing of the published 2.9.0 wheel. Where 2.9.0 came from people
