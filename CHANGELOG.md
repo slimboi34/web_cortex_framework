@@ -70,6 +70,16 @@ runs offline under `WEBCORTEX_FAKE_PROVIDER=1` and from cassettes.
   (`merge=` on a pipeline, `default=` on a parallel). Before, such an option was dropped in
   silence. An app that passed one by mistake now fails at import and says which.
 
+### Security
+
+- **Locked dependencies moved past five advisories published since 2.9.1.** `serde_json`
+  1.0.151 → 1.0.157 (RUSTSEC-2026-0649, -0650, -0659: a stack overflow parsing deeply
+  nested untrusted JSON among them), `url` 2.5.8 → 2.5.9 (RUSTSEC-2026-0592) and
+  `jsonwebtoken` 11 → 12, which brings a patched `curve25519-dalek` (RUSTSEC-2026-0620).
+  With `jsonwebtoken` 12, `cargo audit` is clean even without the two exceptions recorded
+  in `.cargo/audit.toml`; they are left in place for this release. JWT verification is
+  unchanged in behaviour and the HS, RS, ES and EdDSA tests pass as before.
+
 ### Limits
 
 Stated in [Swarms](docs/swarms.md#limits): no streaming (a flow answers when it is done, inside

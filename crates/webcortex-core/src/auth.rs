@@ -434,6 +434,7 @@ fn build_jwt_decoder(cfg: &JwtConfig) -> Result<JwtDecoder, String> {
                 ));
             }
             jsonwebtoken::DecodingKey::from_secret(secret.as_bytes())
+                .map_err(|e| format!("invalid HMAC secret in {}: {e}", cfg.secret_env))?
         }
         A::RS256 | A::RS384 | A::RS512 => jsonwebtoken::DecodingKey::from_rsa_pem(secret.as_bytes())
             .map_err(|e| format!("invalid RSA public key in {}: {e}", cfg.secret_env))?,
@@ -606,7 +607,7 @@ mod tests {
         jsonwebtoken::encode(
             &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
             &claims,
-            &jsonwebtoken::EncodingKey::from_secret(b"a-test-secret-that-is-long-enough-123456"),
+            &jsonwebtoken::EncodingKey::from_secret(b"a-test-secret-that-is-long-enough-123456").expect("key"),
         )
         .expect("sign")
     }

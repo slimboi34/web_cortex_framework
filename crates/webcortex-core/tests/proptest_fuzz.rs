@@ -1046,7 +1046,7 @@ proptest! {
         let token = jsonwebtoken::encode(
             &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
             &Value::Object(claims.clone()),
-            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()).expect("key"),
         ).expect("sign");
         let mut headers = BTreeMap::new();
         headers.insert("authorization".to_string(), format!("Bearer {token}"));
