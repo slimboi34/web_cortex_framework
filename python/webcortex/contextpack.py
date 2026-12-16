@@ -98,6 +98,11 @@ app.flow("report", pipeline=["researcher", "writer"], token_budget=200_000)
 app.flow("audit", parallel=["a", "b"], merge="collect|merge")
 app.flow("desk", route={"billing": "billing_agent", "tech": "tech_agent"}, default="general", classify_with="fast")
 # step mapping: {"tool": "x", "input": {"id": "$.id", "q": "$input.query"}}  ($ = incoming, $input = original)
+# swarm shapes (2.10); a critic answers {"passed": bool, "feedback": str}
+app.flow("survey", plan="planner", map="researcher", over="$.topics", reduce="writer", concurrency=4, max_items=50, on_error="fail|skip")
+app.flow("answer", vote=["a", "a", "b"], judge="referee")   # no judge: plurality
+app.flow("polish", refine="writer", critic="editor", max_rounds=3)
+app.swarm("support", agents=["triage", "billing"])   # peers
 
 Rules the runtime enforces: agent/behaviour/flow scopes are intersected with the caller's;
 approval="required" tools suspend a run (resume via POST /_webcortex/approvals/{id});
@@ -255,6 +260,18 @@ def build(app: Any) -> str:
                 shape = " → ".join(s["tool"] for s in k["steps"])
             elif k["kind"] == "parallel":
                 shape = f"parallel [{', '.join(s['tool'] for s in k['branches'])}] merge={k['merge']}"
+            elif k["kind"] == "map":
+                shape = f"map {k['worker']['tool']} over {k.get('over') or 'the list'}"
+                if k.get("plan"):
+                    shape = f"plan {k['plan']['tool']} → {shape}"
+                if k.get("reduce"):
+                    shape += f" → reduce {k['reduce']['tool']}"
+                shape += f" (concurrency={k['concurrency']}, max_items={k['max_items']}, on_error={k['on_error']})"
+            elif k["kind"] == "vote":
+                shape = f"vote [{', '.join(s['tool'] for s in k['voters'])}]"
+                shape += f" judge={k['judge']['tool']}" if k.get("judge") else " (plurality)"
+            elif k["kind"] == "refine":
+                shape = f"refine {k['worker']['tool']} with critic {k['critic']['tool']} (max_rounds={k['max_rounds']})"
             else:
                 routes_ = ", ".join(f"{label}→{s['tool']}" for label, s in k["routes"].items())
                 shape = f"route {{{routes_}}}"
@@ -264,6 +281,15 @@ def build(app: Any) -> str:
             budget = f"; token_budget={f['token_budget']}" if f.get("token_budget") else ""
             add(f"- **{f['name']}** — {f.get('description') or shape}")
             add(f"  {shape}; scopes={f['scopes']}{budget}")
+        add("")
+
+    # --- Swarms ---------------------------------------------------------
+    swarms = sec.get("swarms") or []
+    if swarms:
+        add(f"## Swarms ({len(swarms)})")
+        for sw in swarms:
+            add(f"- **{sw['name']}** — peers {', '.join(sw['agents'])}; starts at {sw['entry']}; "
+                f"expose_scopes={sw['scopes']}")
         add("")
 
     # --- Context providers ---------------------------------------------

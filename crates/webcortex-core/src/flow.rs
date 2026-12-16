@@ -1,10 +1,16 @@
 //! Flows: orchestration as data, executed in Rust.
 //!
-//! Three shapes cover most multi-agent arrangements:
+//! Six shapes cover most multi-agent arrangements:
 //!
 //! * **Pipeline** — steps in order, each fed the previous output.
 //! * **Parallel** — every branch fed the same input, run concurrently.
 //! * **Route** — a cheap model classifies the input; one branch runs.
+//! * **Map** — one worker call per item of a list, a bounded number at a
+//!   time; optionally a planner before and a reducer after.
+//! * **Vote** — several voters answer the same input; a judge or the
+//!   plurality decides.
+//! * **Refine** — a worker drafts and a critic reviews, until the critic
+//!   passes the draft or the rounds run out.
 //!
 //! Every step is a tool call through the same dispatcher everything else uses,
 //! under a delegated principal, one nesting level deeper, against the flow's
@@ -14,8 +20,9 @@ use crate::agent::{CompletionRequest, Conversation, Message, SharedBudget, ToolS
 use crate::app::App;
 use crate::audit::AuditEvent;
 use crate::auth::Principal;
-use crate::manifest::{AgentDef, FlowDef, FlowKind, FlowStep, MergeStrategy, Op};
-use serde_json::{Value, json};
+use crate::manifest::{AgentDef, FlowDef, FlowKind, FlowStep, MapOnError, MergeStrategy, Op};
+use futures::StreamExt;
+use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -48,6 +55,9 @@ pub async fn run(
 
     let mut records: Vec<StepRecord> = Vec::new();
     let mut status = "completed";
+    // What a shape reports beside its output: a fan-out's item count and
+    // failures, a vote's tally, a refine's rounds.
+    let mut extra: Map<String, Value> = Map::new();
 
     let output = match &def.kind {
         FlowKind::Pipeline { steps } => {
@@ -78,7 +88,13 @@ pub async fn run(
         }
         // A flow started inside a tree that has already spent its budget does
         // no work — the classifier is a model call too — and says why.
-        FlowKind::Parallel { .. } | FlowKind::Route { .. } if budget.exhausted() => {
+        FlowKind::Parallel { .. }
+        | FlowKind::Route { .. }
+        | FlowKind::Map { .. }
+        | FlowKind::Vote { .. }
+        | FlowKind::Refine { .. }
+            if budget.exhausted() =>
+        {
             status = "budget_exhausted";
             Value::Null
         }
@@ -153,11 +169,43 @@ pub async fn run(
                 }
             }
         }
+        FlowKind::Map { .. } | FlowKind::Vote { .. } | FlowKind::Refine { .. } => {
+            let cx = Cx { app, name: &def.name, input: &input, actor: &actor, depth, budget: &budget, span };
+            let outcome = match &def.kind {
+                FlowKind::Map { worker, over, plan, reduce, concurrency, max_items, on_error } => {
+                    let shape = MapShape {
+                        worker,
+                        over: over.as_deref(),
+                        plan: plan.as_ref(),
+                        reduce: reduce.as_ref(),
+                        concurrency: *concurrency,
+                        max_items: *max_items,
+                        on_error: *on_error,
+                    };
+                    run_map(&cx, &shape, &mut records, &mut extra).await
+                }
+                FlowKind::Vote { voters, judge } => run_vote(&cx, voters, judge.as_ref(), &mut records, &mut extra).await,
+                FlowKind::Refine { worker, critic, max_rounds } => {
+                    run_refine(&cx, worker, critic, *max_rounds, &mut records, &mut extra).await
+                }
+                _ => unreachable!("matched above"),
+            };
+            match outcome {
+                Ok((value, ended)) => {
+                    status = ended;
+                    value
+                }
+                Err(e) => {
+                    app.audit.record(AuditEvent::flow_finished(&run_id, &def.name, "failed", budget.used()));
+                    return Err(e);
+                }
+            }
+        }
     };
 
     app.audit.record(AuditEvent::flow_finished(&run_id, &def.name, status, budget.used()));
     app.ledger().count_run();
-    Ok(json!({
+    let mut envelope = json!({
         "flow": def.name,
         "run_id": run_id,
         "status": status,
@@ -165,7 +213,396 @@ pub async fn run(
         "steps": records,
         "usage": {"tree_tokens": budget.used()},
         "duration_ms": started.elapsed().as_millis() as u64,
-    }))
+    });
+    if let Value::Object(m) = &mut envelope {
+        m.extend(extra);
+    }
+    Ok(envelope)
+}
+
+/// What every step of one flow run shares.
+struct Cx<'a> {
+    app: &'a App,
+    name: &'a str,
+    input: &'a Value,
+    actor: &'a Principal,
+    depth: u32,
+    budget: &'a Arc<SharedBudget>,
+    span: Option<&'a crate::trace::TraceCtx>,
+}
+
+impl Cx<'_> {
+    async fn step(&self, step: &FlowStep, incoming: &Value) -> (StepRecord, Result<Value, String>) {
+        call_step(self.app, step, incoming, self.input, self.actor, self.depth, self.budget, self.span).await
+    }
+
+    async fn step_with(&self, step: &FlowStep, args: Value) -> (StepRecord, Result<Value, String>) {
+        call_step_with(self.app, step, args, self.actor, self.depth, self.budget, self.span).await
+    }
+
+    fn is_agent(&self, step: &FlowStep) -> bool {
+        target_kind(self.app, &step.tool) == "agent"
+    }
+
+    /// The flow's input as the task it states: the `input` of an
+    /// `{"input": …}` body, else the whole body.
+    fn task(&self) -> &Value {
+        match self.input {
+            Value::Object(m) if m.contains_key("input") => &m["input"],
+            other => other,
+        }
+    }
+}
+
+struct MapShape<'a> {
+    worker: &'a FlowStep,
+    over: Option<&'a str>,
+    plan: Option<&'a FlowStep>,
+    reduce: Option<&'a FlowStep>,
+    concurrency: u32,
+    max_items: u32,
+    on_error: MapOnError,
+}
+
+fn kind_of(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "a list",
+        Value::Object(_) => "an object",
+    }
+}
+
+/// Fan-out. The list is found, each item is one worker call with at most
+/// `concurrency` in flight, and the results keep the items' order whatever
+/// order the calls finish in.
+async fn run_map(
+    cx: &Cx<'_>,
+    shape: &MapShape<'_>,
+    records: &mut Vec<StepRecord>,
+    extra: &mut Map<String, Value>,
+) -> Result<(Value, &'static str), String> {
+    let source = match shape.plan {
+        Some(plan) => {
+            let (rec, result) = cx.step(plan, cx.input).await;
+            records.push(rec);
+            result?
+        }
+        None => cx.input.clone(),
+    };
+    let (found, place) = match shape.over {
+        Some(path) => (resolve_template(&Value::String(path.to_string()), &source, cx.input), path.to_string()),
+        None => match &source {
+            Value::Array(_) => (source.clone(), "the value".to_string()),
+            Value::Object(m) if m.contains_key("items") => (m["items"].clone(), "\"items\"".to_string()),
+            _ => (Value::Null, "the value (which has no \"items\" either)".to_string()),
+        },
+    };
+    let from = if shape.plan.is_some() { "the plan's output" } else { "the flow's input" };
+    let Value::Array(items) = found else {
+        return Err(format!(
+            "flow {:?}: nothing to fan out over (WC321): {place} in {from} is {}, not a list",
+            cx.name,
+            kind_of(&found)
+        ));
+    };
+    if items.len() > shape.max_items as usize {
+        return Err(format!(
+            "flow {:?}: nothing to fan out over (WC321): the list has {} items and max_items is {}; \
+             no worker was run",
+            cx.name,
+            items.len(),
+            shape.max_items
+        ));
+    }
+    extra.insert("items".into(), json!(items.len()));
+    if items.is_empty() {
+        // Nothing to do, and nothing for a reducer to reduce.
+        return Ok((json!([]), "completed"));
+    }
+
+    // An item whose turn comes after the budget ran out is not started.
+    // Boxed so the stream has one nameable future type; nothing runs until
+    // the stream polls it, so the budget is read when an item's turn comes.
+    type Call<'c> = futures::future::BoxFuture<'c, Option<(StepRecord, Result<Value, String>)>>;
+    let mut calls: Vec<Call<'_>> = Vec::with_capacity(items.len());
+    for item in &items {
+        calls.push(Box::pin(map_item(cx, shape.worker, item)));
+    }
+    let mut stream = futures::stream::iter(calls).buffered(shape.concurrency as usize);
+    let mut outputs: Vec<Value> = Vec::with_capacity(items.len());
+    let mut failed: Vec<Value> = Vec::new();
+    let mut first_err: Option<String> = None;
+    let mut unstarted = 0usize;
+    while let Some(done) = stream.next().await {
+        let index = outputs.len();
+        match done {
+            None => {
+                unstarted += 1;
+                outputs.push(Value::Null);
+            }
+            Some((rec, result)) => {
+                records.push(rec);
+                match result {
+                    Ok(v) => outputs.push(v),
+                    Err(e) => {
+                        if shape.on_error == MapOnError::Fail {
+                            // Dropping the stream cancels the calls in flight.
+                            return Err(e);
+                        }
+                        failed.push(json!({"index": index, "error": e}));
+                        first_err.get_or_insert(e);
+                        outputs.push(Value::Null);
+                    }
+                }
+            }
+        }
+    }
+    let ran = items.len() - unstarted;
+    if !failed.is_empty() {
+        if failed.len() == ran {
+            // Every worker that ran failed: there is nothing to return.
+            return Err(first_err.unwrap_or_default());
+        }
+        extra.insert("failed".into(), Value::Array(failed));
+    }
+    if unstarted > 0 {
+        extra.insert("not_started".into(), json!(unstarted));
+        return Ok((Value::Array(outputs), "budget_exhausted"));
+    }
+    let outputs = Value::Array(outputs);
+    let Some(reduce) = shape.reduce else {
+        let status = if cx.budget.exhausted() { "budget_exhausted" } else { "completed" };
+        return Ok((outputs, status));
+    };
+    if cx.budget.exhausted() {
+        return Ok((outputs, "budget_exhausted"));
+    }
+    let (rec, result) = cx.step(reduce, &outputs).await;
+    records.push(rec);
+    let value = result?;
+    Ok((value, if cx.budget.exhausted() { "budget_exhausted" } else { "completed" }))
+}
+
+async fn map_item(cx: &Cx<'_>, worker: &FlowStep, item: &Value) -> Option<(StepRecord, Result<Value, String>)> {
+    if cx.budget.exhausted() {
+        return None;
+    }
+    Some(cx.step(worker, item).await)
+}
+
+/// How two answers are compared when votes are counted: text ignoring case
+/// and runs of whitespace, anything else by its JSON.
+fn vote_key(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase(),
+        other => other.to_string(),
+    }
+}
+
+/// Ensemble. Voters that fail abstain; with a judge the candidates go to it,
+/// without one the answer most voters gave wins, the earliest on a tie.
+async fn run_vote(
+    cx: &Cx<'_>,
+    voters: &[FlowStep],
+    judge: Option<&FlowStep>,
+    records: &mut Vec<StepRecord>,
+    extra: &mut Map<String, Value>,
+) -> Result<(Value, &'static str), String> {
+    let results = futures::future::join_all(voters.iter().map(|v| cx.step(v, cx.input))).await;
+    let mut candidates: Vec<(&str, Value)> = Vec::new();
+    let mut first_err = None;
+    for (voter, (rec, result)) in voters.iter().zip(results) {
+        records.push(rec);
+        match result {
+            Ok(v) => candidates.push((voter.tool.as_str(), v)),
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Err(first_err.unwrap_or_else(|| format!("flow {:?}: no voter answered", cx.name)));
+    }
+
+    // The tally, in the order answers were first given.
+    let mut tally: Vec<(String, Value, Vec<&str>)> = Vec::new();
+    for (voter, answer) in &candidates {
+        let key = vote_key(answer);
+        match tally.iter_mut().find(|(k, _, _)| *k == key) {
+            Some((_, _, who)) => who.push(voter),
+            None => tally.push((key, answer.clone(), vec![voter])),
+        }
+    }
+    extra.insert(
+        "tally".into(),
+        Value::Array(
+            tally
+                .iter()
+                .map(|(_, answer, who)| json!({"answer": answer, "votes": who.len(), "voters": who}))
+                .collect(),
+        ),
+    );
+    extra.insert("abstained".into(), json!(voters.len() - candidates.len()));
+    let mut leader = 0;
+    for (i, (_, _, who)) in tally.iter().enumerate() {
+        if who.len() > tally[leader].2.len() {
+            leader = i;
+        }
+    }
+    let plurality = tally[leader].1.clone();
+
+    let Some(judge) = judge else {
+        extra.insert("decided_by".into(), json!("plurality"));
+        return Ok((plurality, if cx.budget.exhausted() { "budget_exhausted" } else { "completed" }));
+    };
+    if cx.budget.exhausted() {
+        // No tokens left to ask the judge: the plurality stands, and the
+        // status says the judge was not asked.
+        extra.insert("decided_by".into(), json!("plurality"));
+        return Ok((plurality, "budget_exhausted"));
+    }
+    let listed: Vec<Value> =
+        candidates.iter().map(|(voter, answer)| json!({"voter": voter, "answer": answer})).collect();
+    let incoming = json!({"input": cx.task(), "candidates": listed});
+    let args = if judge.input.is_none() && cx.is_agent(judge) {
+        let mut prompt = format!("Task:\n{}\n\nCandidate answers:\n", crate::context::render(cx.task()));
+        for (i, (_, answer)) in candidates.iter().enumerate() {
+            prompt.push_str(&format!("\n--- Candidate {} ---\n{}\n", i + 1, crate::context::render(answer)));
+        }
+        prompt.push_str(
+            "\nGive the single best answer to the task: choose the best candidate or combine them. \
+             Answer with the answer itself, not with a discussion of the candidates.",
+        );
+        json!({"input": prompt})
+    } else {
+        build_args(cx.app, judge, &incoming, cx.input)
+    };
+    let (rec, result) = cx.step_with(judge, args).await;
+    records.push(rec);
+    let value = result?;
+    extra.insert("decided_by".into(), json!("judge"));
+    Ok((value, if cx.budget.exhausted() { "budget_exhausted" } else { "completed" }))
+}
+
+/// The critic's answer as `(passed, feedback)`. An object with a boolean
+/// `passed` (or `pass`, which a Python dataclass cannot name a field); a
+/// critic agent with no output type may have written that object as text.
+fn verdict(v: &Value) -> Option<(bool, String)> {
+    let recovered;
+    let obj = match v {
+        Value::Object(m) => m,
+        Value::String(s) => {
+            recovered = recover_json(s)?;
+            recovered.as_object()?
+        }
+        _ => return None,
+    };
+    let pass = obj.get("passed").or_else(|| obj.get("pass"))?.as_bool()?;
+    let feedback = match obj.get("feedback") {
+        None | Some(Value::Null) => String::new(),
+        Some(f) => crate::context::render(f),
+    };
+    Some((pass, feedback))
+}
+
+/// Evaluator and optimizer. One draft, then up to `max_rounds` reviews, each
+/// failed review but the last followed by a revision.
+async fn run_refine(
+    cx: &Cx<'_>,
+    worker: &FlowStep,
+    critic: &FlowStep,
+    max_rounds: u32,
+    records: &mut Vec<StepRecord>,
+    extra: &mut Map<String, Value>,
+) -> Result<(Value, &'static str), String> {
+    let task = cx.task();
+    let task_text = crate::context::render(task);
+    let state = |draft: &Value, feedback: Option<&str>, round: u32| {
+        json!({"input": task, "draft": draft, "feedback": feedback, "round": round})
+    };
+
+    // The first draft: the worker gets the flow's input, as a first pipeline
+    // step would, unless it maps its own arguments.
+    let (rec, result) = match &worker.input {
+        Some(_) => cx.step(worker, &state(&Value::Null, None, 0)).await,
+        None => cx.step(worker, cx.input).await,
+    };
+    records.push(rec);
+    let mut draft = result?;
+    let mut rounds = 0u32;
+    let mut passed = false;
+    let mut last_feedback = String::new();
+    let mut status = "max_rounds";
+
+    for round in 1..=max_rounds {
+        if cx.budget.exhausted() {
+            status = "budget_exhausted";
+            break;
+        }
+        let draft_text = crate::context::render(&draft);
+        let args = if critic.input.is_some() {
+            build_args(cx.app, critic, &state(&draft, None, round), cx.input)
+        } else if cx.is_agent(critic) {
+            json!({"input": format!(
+                "Task:\n{task_text}\n\nDraft:\n{draft_text}\n\nReview the draft against the task. \
+                 Answer with a JSON object: \"passed\" (true when the draft is good enough to send, \
+                 otherwise false) and \"feedback\" (what to change when it is not)."
+            )})
+        } else {
+            json!({"input": task, "draft": draft, "round": round})
+        };
+        let (rec, result) = cx.step_with(critic, args).await;
+        records.push(rec);
+        let answer = result?;
+        rounds = round;
+        let Some((pass, feedback)) = verdict(&answer) else {
+            return Err(format!(
+                "flow {:?}: the critic {:?} gave no verdict (WC322): expected an object with a boolean \
+                 \"passed\", got {}",
+                cx.name,
+                critic.tool,
+                crate::context::clip(&answer.to_string(), 200)
+            ));
+        };
+        if pass {
+            passed = true;
+            status = "completed";
+            break;
+        }
+        last_feedback = feedback;
+        if round == max_rounds {
+            break;
+        }
+        if cx.budget.exhausted() {
+            status = "budget_exhausted";
+            break;
+        }
+        let args = if worker.input.is_some() {
+            build_args(cx.app, worker, &state(&draft, Some(&last_feedback), round), cx.input)
+        } else if cx.is_agent(worker) {
+            json!({"input": format!(
+                "Task:\n{task_text}\n\nYour previous draft:\n{draft_text}\n\nReviewer feedback:\n{last_feedback}\n\n\
+                 Revise the draft to address the feedback. Answer with the revised draft only."
+            )})
+        } else {
+            json!({"input": task, "draft": draft, "feedback": last_feedback, "round": round})
+        };
+        let (rec, result) = cx.step_with(worker, args).await;
+        records.push(rec);
+        draft = result?;
+    }
+    extra.insert("rounds".into(), json!(rounds));
+    extra.insert("passed".into(), json!(passed));
+    if !passed && rounds > 0 {
+        extra.insert("feedback".into(), json!(last_feedback));
+    }
+    if passed && cx.budget.exhausted() {
+        status = "budget_exhausted";
+    }
+    Ok((draft, status))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -179,8 +616,21 @@ async fn call_step(
     budget: &Arc<SharedBudget>,
     parent: Option<&crate::trace::TraceCtx>,
 ) -> (StepRecord, Result<Value, String>) {
-    let started = std::time::Instant::now();
     let args = build_args(app, step, incoming, original);
+    call_step_with(app, step, args, actor, depth, budget, parent).await
+}
+
+/// Run one step with arguments the flow has already built.
+async fn call_step_with(
+    app: &App,
+    step: &FlowStep,
+    args: Value,
+    actor: &Principal,
+    depth: u32,
+    budget: &Arc<SharedBudget>,
+    parent: Option<&crate::trace::TraceCtx>,
+) -> (StepRecord, Result<Value, String>) {
+    let started = std::time::Instant::now();
     let mut span = app.tracer().scoped(parent, "tool", &format!("tool {}", step.tool));
     span.set("gen_ai.operation.name", json!("execute_tool"));
     span.set("gen_ai.tool.name", json!(step.tool));
@@ -257,6 +707,15 @@ pub fn build_args(app: &App, step: &FlowStep, incoming: &Value, original: &Value
     }
     match target_kind(app, &step.tool) {
         "agent" => match incoming {
+            // An agent's input is text. A list or an object under `input`
+            // (a nested flow handed one on) is sent as its JSON, where
+            // before 2.10 the agent refused the call.
+            Value::Object(m) if m.contains_key("input") && !m["input"].is_string() => {
+                let mut m = m.clone();
+                let text = serde_json::to_string(&m["input"]).unwrap_or_default();
+                m.insert("input".into(), json!(text));
+                Value::Object(m)
+            }
             Value::Object(m) if m.contains_key("input") => incoming.clone(),
             Value::String(s) => json!({"input": s}),
             other => json!({"input": serde_json::to_string(other).unwrap_or_default()}),
@@ -511,6 +970,229 @@ mod tests {
         let err = run(&app, &def, json!({}), &Principal::anonymous(), 0, None, None).await.unwrap_err();
         assert!(err.contains("WC309") && err.contains("purge"), "{err}");
         assert!(!err.contains("purged"), "the gated tool ran: {err}");
+    }
+
+    /// Static tools are enough to drive the 2.10 shapes: `ok` and `same`
+    /// answer, `boom` fails, `yes` and `no` are critics.
+    async fn swarm_app(flows: Value) -> Arc<App> {
+        let m: Manifest = serde_json::from_value(json!({
+            "name": "s",
+            "routes": [
+                {"id": 0, "method": "POST", "path": "/ok", "op": {"kind": "static", "body": {"ok": true}},
+                 "tool": {"expose": true, "name": "ok"}},
+                {"id": 1, "method": "POST", "path": "/boom", "op": {"kind": "static", "status": 500, "body": {"boom": true}},
+                 "tool": {"expose": true, "name": "boom"}},
+                {"id": 2, "method": "POST", "path": "/other", "op": {"kind": "static", "body": "Paris"},
+                 "tool": {"expose": true, "name": "other"}},
+                {"id": 3, "method": "POST", "path": "/same", "op": {"kind": "static", "body": "  paris "},
+                 "tool": {"expose": true, "name": "same"}},
+                {"id": 4, "method": "POST", "path": "/lyon", "op": {"kind": "static", "body": "Lyon"},
+                 "tool": {"expose": true, "name": "lyon"}},
+                {"id": 5, "method": "POST", "path": "/yes", "op": {"kind": "static", "body": {"pass": true}},
+                 "tool": {"expose": true, "name": "yes"}},
+                {"id": 6, "method": "POST", "path": "/no", "op": {"kind": "static", "body": {"pass": false, "feedback": "shorter"}},
+                 "tool": {"expose": true, "name": "no"}},
+                {"id": 7, "method": "POST", "path": "/purge", "op": {"kind": "static", "body": {"purged": true}},
+                 "tool": {"expose": true, "name": "purge"}, "approval": "required"}
+            ],
+            "flows": flows
+        }))
+        .unwrap();
+        App::build_without_python(m).await.expect("app").into_arc()
+    }
+
+    async fn run_named(app: &App, name: &str, input: Value) -> Result<Value, String> {
+        run(app, flow(app, name), input, &Principal::anonymous(), 0, None, None).await
+    }
+
+    #[tokio::test]
+    async fn a_map_runs_one_worker_per_item_in_order_and_reduces() {
+        let app = swarm_app(json!([
+            {"name": "plain", "kind": {"kind": "map", "worker": {"tool": "ok"}}},
+            {"name": "pathed", "kind": {"kind": "map", "worker": {"tool": "ok"}, "over": "$input.topics", "concurrency": 2}},
+            {"name": "planned", "kind": {"kind": "map", "plan": {"tool": "ok"}, "worker": {"tool": "ok"}, "over": "$input.topics",
+                                         "reduce": {"tool": "other"}}}
+        ]))
+        .await;
+        let out = run_named(&app, "plain", json!(["a", "b", "c"])).await.unwrap();
+        assert_eq!(out["status"], "completed");
+        assert_eq!(out["items"], 3);
+        assert_eq!(out["output"], json!([{"ok": true}, {"ok": true}, {"ok": true}]));
+        assert_eq!(out["steps"].as_array().unwrap().len(), 3);
+
+        // `items` is where a list is looked for when there is no `over`.
+        let out = run_named(&app, "plain", json!({"items": [1, 2]})).await.unwrap();
+        assert_eq!(out["items"], 2);
+
+        let out = run_named(&app, "pathed", json!({"topics": ["x", "y", "z", "w", "v"]})).await.unwrap();
+        assert_eq!(out["output"].as_array().unwrap().len(), 5);
+
+        let out = run_named(&app, "planned", json!({"topics": ["x", "y"]})).await.unwrap();
+        assert_eq!(out["output"], "Paris", "the reducer's answer is the flow's");
+        let tools: Vec<_> = out["steps"].as_array().unwrap().iter().map(|s| s["tool"].as_str().unwrap()).collect();
+        assert_eq!(tools, ["ok", "ok", "ok", "other"], "plan, two workers, reduce");
+    }
+
+    #[tokio::test]
+    async fn a_map_with_no_list_or_too_long_a_list_runs_nothing() {
+        let app = swarm_app(json!([
+            {"name": "m", "kind": {"kind": "map", "worker": {"tool": "ok"}, "max_items": 2}},
+            {"name": "p", "kind": {"kind": "map", "worker": {"tool": "ok"}, "over": "$.topics"}}
+        ]))
+        .await;
+        let err = run_named(&app, "m", json!({"input": "no list here"})).await.unwrap_err();
+        assert!(err.contains("WC321") && err.contains("not a list"), "{err}");
+        let err = run_named(&app, "p", json!({"topics": "a, b"})).await.unwrap_err();
+        assert!(err.contains("WC321") && err.contains("$.topics") && err.contains("a string"), "{err}");
+        let err = run_named(&app, "m", json!([1, 2, 3])).await.unwrap_err();
+        assert!(err.contains("WC321") && err.contains("3 items") && err.contains("max_items is 2"), "{err}");
+        // An empty list is not an error: no worker, no reducer.
+        let out = run_named(&app, "m", json!([])).await.unwrap();
+        assert_eq!(out["output"], json!([]));
+        assert!(out["steps"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failing_worker_fails_the_map_or_is_skipped() {
+        let app = swarm_app(json!([
+            {"name": "strict", "kind": {"kind": "map", "worker": {"tool": "boom"}}},
+            {"name": "lenient", "kind": {"kind": "map", "worker": {"tool": "boom"}, "on_error": "skip"}}
+        ]))
+        .await;
+        let err = run_named(&app, "strict", json!([1, 2])).await.unwrap_err();
+        assert!(err.contains("boom"), "{err}");
+        // Skipping is for some failures; when every worker failed there is
+        // nothing to return, and the flow says why.
+        let err = run_named(&app, "lenient", json!([1, 2])).await.unwrap_err();
+        assert!(err.contains("boom"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_vote_is_decided_by_the_plurality_or_by_the_judge() {
+        let app = swarm_app(json!([
+            {"name": "v", "kind": {"kind": "vote", "voters": [{"tool": "lyon"}, {"tool": "other"}, {"tool": "same"}, {"tool": "boom"}]}},
+            {"name": "tie", "kind": {"kind": "vote", "voters": [{"tool": "lyon"}, {"tool": "other"}]}},
+            {"name": "judged", "kind": {"kind": "vote", "voters": [{"tool": "lyon"}, {"tool": "other"}], "judge": {"tool": "ok"}}},
+            {"name": "nobody", "kind": {"kind": "vote", "voters": [{"tool": "boom"}, {"tool": "boom"}]}}
+        ]))
+        .await;
+        let out = run_named(&app, "v", json!({"input": "capital of France?"})).await.unwrap();
+        assert_eq!(out["output"], "Paris", "two voters said Paris, compared without case or spacing");
+        assert_eq!(out["decided_by"], "plurality");
+        assert_eq!(out["abstained"], 1, "the failed voter abstained");
+        assert_eq!(out["tally"][0]["votes"], 1);
+        assert_eq!(out["tally"][1], json!({"answer": "Paris", "votes": 2, "voters": ["other", "same"]}));
+
+        let out = run_named(&app, "tie", json!({})).await.unwrap();
+        assert_eq!(out["output"], "Lyon", "a tie goes to the answer given first");
+
+        let out = run_named(&app, "judged", json!({"input": "q"})).await.unwrap();
+        assert_eq!(out["output"], json!({"ok": true}));
+        assert_eq!(out["decided_by"], "judge");
+
+        let err = run_named(&app, "nobody", json!({})).await.unwrap_err();
+        assert!(err.contains("boom"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_refine_stops_when_the_critic_passes_or_the_rounds_run_out() {
+        let app = swarm_app(json!([
+            {"name": "good", "kind": {"kind": "refine", "worker": {"tool": "other"}, "critic": {"tool": "yes"}}},
+            {"name": "never", "kind": {"kind": "refine", "worker": {"tool": "other"}, "critic": {"tool": "no"}, "max_rounds": 2}},
+            {"name": "mute", "kind": {"kind": "refine", "worker": {"tool": "other"}, "critic": {"tool": "ok"}}}
+        ]))
+        .await;
+        let out = run_named(&app, "good", json!({"input": "write"})).await.unwrap();
+        assert_eq!((out["status"].as_str(), out["rounds"].as_u64(), out["passed"].as_bool()), (Some("completed"), Some(1), Some(true)));
+        assert_eq!(out["output"], "Paris");
+        assert_eq!(out["steps"].as_array().unwrap().len(), 2, "one draft, one review");
+
+        let out = run_named(&app, "never", json!({"input": "write"})).await.unwrap();
+        assert_eq!(out["status"], "max_rounds");
+        assert_eq!(out["rounds"], 2);
+        assert_eq!(out["passed"], false);
+        assert_eq!(out["feedback"], "shorter");
+        assert_eq!(out["output"], "Paris", "the last draft is still returned");
+        let tools: Vec<_> = out["steps"].as_array().unwrap().iter().map(|s| s["tool"].as_str().unwrap()).collect();
+        assert_eq!(tools, ["other", "no", "other", "no"], "draft, review, revision, review; no revision after the last review");
+
+        let err = run_named(&app, "mute", json!({"input": "write"})).await.unwrap_err();
+        assert!(err.contains("WC322") && err.contains("passed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn the_new_shapes_do_no_work_on_a_spent_budget() {
+        let app = swarm_app(json!([
+            {"name": "m", "kind": {"kind": "map", "worker": {"tool": "ok"}}},
+            {"name": "v", "kind": {"kind": "vote", "voters": [{"tool": "ok"}]}},
+            {"name": "r", "kind": {"kind": "refine", "worker": {"tool": "ok"}, "critic": {"tool": "yes"}}}
+        ]))
+        .await;
+        for name in ["m", "v", "r"] {
+            let spent = SharedBudget::new("outer", Some(10));
+            let _ = spent.charge(10);
+            let out = run(&app, flow(&app, name), json!([1]), &Principal::anonymous(), 0, Some(spent), None).await.unwrap();
+            assert_eq!(out["status"], "budget_exhausted", "{name}");
+            assert!(out["steps"].as_array().unwrap().is_empty(), "{name}: no step ran");
+        }
+    }
+
+    #[test]
+    fn the_new_shapes_are_validated_like_the_old_ones() {
+        let build = |kind: Value| -> Result<(), String> {
+            let m: Manifest = serde_json::from_value(json!({
+                "name": "g",
+                "routes": [
+                    {"id": 0, "method": "POST", "path": "/ok", "op": {"kind": "static", "body": 1},
+                     "tool": {"expose": true, "name": "ok"}},
+                    {"id": 1, "method": "POST", "path": "/purge", "op": {"kind": "static", "body": 1},
+                     "tool": {"expose": true, "name": "purge"}, "approval": "required"}
+                ],
+                "flows": [{"name": "f", "kind": kind}]
+            }))
+            .map_err(|e| e.to_string())?;
+            m.validate()
+        };
+        let ok = json!({"tool": "ok"});
+        let gated = json!({"tool": "purge"});
+        assert!(build(json!({"kind": "map", "worker": ok})).is_ok());
+        // A gated tool anywhere in a shape is a boot error, as in a pipeline.
+        for kind in [
+            json!({"kind": "map", "worker": gated}),
+            json!({"kind": "map", "worker": ok, "reduce": gated}),
+            json!({"kind": "map", "worker": ok, "plan": gated}),
+            json!({"kind": "vote", "voters": [ok, gated]}),
+            json!({"kind": "vote", "voters": [ok], "judge": gated}),
+            json!({"kind": "refine", "worker": ok, "critic": gated}),
+        ] {
+            let err = build(kind.clone()).unwrap_err();
+            assert!(err.contains("approval-gated") && err.contains("purge"), "{kind}: {err}");
+        }
+        for (kind, needle) in [
+            (json!({"kind": "map", "worker": ok, "concurrency": 0}), "concurrency"),
+            (json!({"kind": "map", "worker": ok, "concurrency": 33}), "concurrency"),
+            (json!({"kind": "map", "worker": ok, "max_items": 1001}), "max_items"),
+            (json!({"kind": "map", "worker": ok, "over": "topics"}), "not a path"),
+            (json!({"kind": "map", "worker": {"tool": "nope"}}), "not an exposed route"),
+            (json!({"kind": "vote", "voters": []}), "no voters"),
+            (json!({"kind": "refine", "worker": ok, "critic": ok, "max_rounds": 0}), "max_rounds"),
+            (json!({"kind": "refine", "worker": ok, "critic": {"tool": "f"}}), "contains itself"),
+        ] {
+            let err = build(kind.clone()).unwrap_err();
+            assert!(err.contains(needle), "{kind}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_verdict_is_an_object_with_a_boolean_pass() {
+        assert_eq!(verdict(&json!({"pass": true})), Some((true, String::new())));
+        assert_eq!(verdict(&json!({"passed": false, "feedback": "z"})), Some((false, "z".into())));
+        assert_eq!(verdict(&json!({"passed": true, "pass": false})), Some((true, String::new())), "passed is read first");
+        assert_eq!(verdict(&json!({"pass": false, "feedback": "x"})), Some((false, "x".into())));
+        assert_eq!(verdict(&json!("Here: {\"pass\": false, \"feedback\": \"y\"}")), Some((false, "y".into())));
+        assert_eq!(verdict(&json!({"pass": "yes"})), None);
+        assert_eq!(verdict(&json!("looks fine")), None);
+        assert_eq!(verdict(&json!(true)), None);
     }
 
     #[test]

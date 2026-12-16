@@ -455,16 +455,92 @@ pub enum FlowKind {
         #[serde(default)]
         classify_prompt: Option<String>,
     },
+    /// Fan-out (2.10): one `worker` call per item of a list, at most
+    /// `concurrency` at a time, results in item order. `plan`, when given,
+    /// runs first on the flow's input and produces the value the list is read
+    /// from; `reduce`, when given, receives the list of results.
+    Map {
+        worker: FlowStep,
+        /// Where the list is: `$`, `$.a.b`, `$input` or `$input.a.b`, read
+        /// against the plan's output (the flow's input without a plan).
+        /// Absent: the value itself when it is a list, else its `items`.
+        #[serde(default)]
+        over: Option<String>,
+        #[serde(default)]
+        plan: Option<FlowStep>,
+        #[serde(default)]
+        reduce: Option<FlowStep>,
+        #[serde(default = "default_map_concurrency")]
+        concurrency: u32,
+        #[serde(default = "default_map_max_items")]
+        max_items: u32,
+        #[serde(default)]
+        on_error: MapOnError,
+    },
+    /// Ensemble (2.10): every voter answers the same input concurrently; the
+    /// `judge` picks from the candidates, or without one the plurality wins.
+    Vote {
+        voters: Vec<FlowStep>,
+        #[serde(default)]
+        judge: Option<FlowStep>,
+    },
+    /// Evaluator and optimizer (2.10): `worker` drafts, `critic` answers
+    /// `{"passed": bool, "feedback": str}`, and the worker revises until the
+    /// critic passes the draft or `max_rounds` reviews have been made.
+    Refine {
+        worker: FlowStep,
+        critic: FlowStep,
+        #[serde(default = "default_refine_rounds")]
+        max_rounds: u32,
+    },
+}
+
+/// The most worker calls a fan-out may have in flight at once.
+pub const MAP_CONCURRENCY_MAX: u32 = 32;
+/// The longest list a fan-out may be declared to accept.
+pub const MAP_ITEMS_MAX: u32 = 1000;
+/// The most voters a vote may declare.
+pub const VOTERS_MAX: usize = 16;
+/// The most reviews a refine loop may be declared to make.
+pub const REFINE_ROUNDS_MAX: u32 = 10;
+
+fn default_map_concurrency() -> u32 {
+    4
+}
+
+fn default_map_max_items() -> u32 {
+    50
+}
+
+fn default_refine_rounds() -> u32 {
+    3
+}
+
+/// What a fan-out does when one item's worker fails.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MapOnError {
+    /// The flow fails with that item's error.
+    #[default]
+    Fail,
+    /// The item's result is `null`, the failure is listed, the rest run.
+    Skip,
 }
 
 impl FlowKind {
     /// Every step the flow can run: a pipeline's steps, a parallel's
-    /// branches, a router's routes and its default.
+    /// branches, a router's routes and its default, a fan-out's plan, worker
+    /// and reduce, a vote's voters and judge, a refine's worker and critic.
     pub fn steps(&self) -> Vec<&FlowStep> {
         match self {
             FlowKind::Pipeline { steps } => steps.iter().collect(),
             FlowKind::Parallel { branches, .. } => branches.iter().collect(),
             FlowKind::Route { routes, default, .. } => routes.values().chain(default.iter()).collect(),
+            FlowKind::Map { worker, plan, reduce, .. } => {
+                plan.iter().chain(std::iter::once(worker)).chain(reduce.iter()).collect()
+            }
+            FlowKind::Vote { voters, judge } => voters.iter().chain(judge.iter()).collect(),
+            FlowKind::Refine { worker, critic, .. } => vec![worker, critic],
         }
     }
 }
@@ -1525,6 +1601,51 @@ impl Manifest {
                         return Err(format!("flow {:?} is a router with no routes", f.name));
                     }
                     routes.values().chain(default.iter()).collect()
+                }
+                FlowKind::Map { over, concurrency, max_items, .. } => {
+                    if !(1..=MAP_CONCURRENCY_MAX).contains(concurrency) {
+                        return Err(format!(
+                            "flow {:?}: concurrency must be between 1 and {MAP_CONCURRENCY_MAX}, got {concurrency}",
+                            f.name
+                        ));
+                    }
+                    if !(1..=MAP_ITEMS_MAX).contains(max_items) {
+                        return Err(format!(
+                            "flow {:?}: max_items must be between 1 and {MAP_ITEMS_MAX}, got {max_items}",
+                            f.name
+                        ));
+                    }
+                    if let Some(over) = over
+                        && !(over == "$" || over == "$input" || over.starts_with("$.") || over.starts_with("$input."))
+                    {
+                        return Err(format!(
+                            "flow {:?}: over={over:?} is not a path; write \"$\", \"$.a.b\", \"$input\" or \"$input.a.b\"",
+                            f.name
+                        ));
+                    }
+                    f.kind.steps()
+                }
+                FlowKind::Vote { voters, .. } => {
+                    if voters.is_empty() {
+                        return Err(format!("flow {:?} is a vote with no voters", f.name));
+                    }
+                    if voters.len() > VOTERS_MAX {
+                        return Err(format!(
+                            "flow {:?} is a vote with {} voters; the most is {VOTERS_MAX}",
+                            f.name,
+                            voters.len()
+                        ));
+                    }
+                    f.kind.steps()
+                }
+                FlowKind::Refine { max_rounds, .. } => {
+                    if !(1..=REFINE_ROUNDS_MAX).contains(max_rounds) {
+                        return Err(format!(
+                            "flow {:?}: max_rounds must be between 1 and {REFINE_ROUNDS_MAX}, got {max_rounds}",
+                            f.name
+                        ));
+                    }
+                    f.kind.steps()
                 }
             };
             for s in steps {

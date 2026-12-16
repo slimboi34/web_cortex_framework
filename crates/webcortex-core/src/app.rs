@@ -953,7 +953,14 @@ impl App {
                 WebCortexResponse::json(200, &value)
             }
             Err(e) => {
-                let code = if e.contains("token budget") { "WC402" } else { "WC315" };
+                let code = if e.contains("token budget") {
+                    "WC402"
+                } else {
+                    // A flow says which of its own failures this is; any
+                    // other code in the text belongs to a step, and the
+                    // flow's failure is that a step failed.
+                    crate::errors::code_in(&e).filter(|c| matches!(*c, "WC321" | "WC322")).unwrap_or("WC315")
+                };
                 if let Some(span) = &span {
                     self.tracer.end(span, crate::trace::SpanStatus::Error, Some(code), vec![
                         ("webcortex.flow.name", serde_json::json!(def.name)),

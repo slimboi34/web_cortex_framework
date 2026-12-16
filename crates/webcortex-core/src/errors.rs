@@ -160,6 +160,10 @@ pub static CATALOGUE: &[ErrorInfo] = &[
        "A run replayed from a cassette asked for a model response the cassette does not hold: the agent's system prompt, model, tools or options changed since it was recorded, or the run now takes a different path. If the change is intended, record again with `webcortex eval --record`."),
     e!("WC320", "agent", None, "Unreadable cassette or eval",
        "An eval could not be run: its cassette file is not valid JSON or not a cassette this version reads, or the eval names a target that is not a tool. Delete the cassette and record again with `webcortex eval --record`, or fix the target in app.eval(...)."),
+    e!("WC321", "agent", Some(500), "Nothing to fan out over",
+       "A map flow found no list where it looked, or a list longer than its max_items. over= names where the list is (\"$.topics\" in the plan's output, \"$input.items\" in the flow's input); without it the value itself must be a list or hold one under \"items\". Give a planner agent an output= type so its list is a real list, and raise max_items if the list is meant to be that long."),
+    e!("WC322", "agent", Some(500), "Critic gave no verdict",
+       "A refine flow's critic must answer an object with a boolean \"passed\" (\"pass\" is read too) and, when it is false, a \"feedback\" string. Give a critic agent an output= type with those two fields, or return that object from the critic's handler."),
 
     // ---- WC4xx budgets and limits ---------------------------------------
     e!("WC401", "limits", Some(429), "Rate limited",

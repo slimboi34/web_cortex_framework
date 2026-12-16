@@ -11,6 +11,8 @@ declared things are things Rust can execute and agents can read.
 
 from __future__ import annotations
 
+import copy
+import difflib
 import functools
 import inspect
 import json
@@ -245,6 +247,7 @@ class WebCortex:
         self._agents: list[dict] = []
         self._behaviours: list[dict] = []
         self._flows: list[dict] = []
+        self._swarms: list[dict] = []
         self._contexts: list[dict] = []
         self._memories: list[dict] = []
         self._devices: list[dict] = []
@@ -1297,6 +1300,18 @@ class WebCortex:
         default: Any = None,
         classify_with: str | None = None,
         classify_prompt: str | None = None,
+        map: Any = None,
+        over: str | None = None,
+        plan: Any = None,
+        reduce: Any = None,
+        concurrency: int = 4,
+        max_items: int = 50,
+        on_error: str = "fail",
+        vote: Sequence[Any] | None = None,
+        judge: Any = None,
+        refine: Any = None,
+        critic: Any = None,
+        max_rounds: int = 3,
         description: str = "",
         scopes: Sequence[str] = (),
         expose_scopes: Sequence[str] | None = None,
@@ -1307,7 +1322,8 @@ class WebCortex:
     ) -> None:
         """Declare an orchestration as data, executed in Rust.
 
-        Three shapes cover most multi-agent arrangements:
+        Six shapes cover most multi-agent arrangements. Three for a fixed
+        arrangement:
 
             # each step receives the previous step's output
             app.flow("report", pipeline=["researcher", "writer"], token_budget=200_000)
@@ -1319,6 +1335,28 @@ class WebCortex:
             app.flow("front_desk",
                      route={"billing": "billing_agent", "technical": "tech_agent"},
                      default="general_agent", classify_with="fast")
+
+        and three for a swarm (2.10), where the work is divided, repeated or
+        checked:
+
+            # fan-out: one worker run per item of a list, 8 at a time, then one reducer
+            app.flow("survey", plan="planner", map="researcher", over="$.topics",
+                     reduce="writer", concurrency=8, token_budget=400_000)
+
+            # ensemble: every voter answers; the judge (or the plurality) decides
+            app.flow("answer", vote=["solver", "solver", "solver"], judge="referee")
+
+            # evaluator and optimizer: draft, review, revise until the critic passes it
+            app.flow("polish", refine="writer", critic="editor", max_rounds=3)
+
+        `map=` takes its list from `over=` (`"$.a.b"` in the plan's output, or
+        in the flow's input when there is no plan; `"$input.a.b"` always the
+        flow's input); without `over=` the value itself must be a list, or
+        hold one under `"items"`. A list longer than `max_items` is refused
+        before any worker runs. `on_error="skip"` leaves a failed item's
+        result `null` and lists it under `failed` instead of failing the flow.
+        `critic=` must answer `{"passed": bool, "feedback": str}`: give a
+        critic agent an `output=` type with those fields.
 
         A step is a tool name — an agent, a behaviour, another flow, or any
         route marked `tool=True` — or a dict `{"tool": name, "input": {...}}`
@@ -1332,9 +1370,32 @@ class WebCortex:
         agents costs at most what you said, not three times what each said.
         A flow is itself a tool, so flows nest and agents can invoke them.
         """
-        given = [k for k, v in (("pipeline", pipeline), ("parallel", parallel), ("route", route)) if v is not None]
+        shapes = (("pipeline", pipeline), ("parallel", parallel), ("route", route),
+                  ("map", map), ("vote", vote), ("refine", refine))
+        given = [k for k, v in shapes if v is not None]
         if len(given) != 1:
-            raise ValueError("flow(): pass exactly one of pipeline=, parallel=, or route=")
+            raise ValueError(
+                "flow(): pass exactly one of pipeline=, parallel=, route=, map=, vote= or refine="
+            )
+        # An option that belongs to another shape is a mistake worth a boot
+        # error: `reduce=` on a pipeline would otherwise be dropped in silence.
+        belongs = {
+            "map": (("over", over is not None), ("plan", plan is not None), ("reduce", reduce is not None),
+                    ("concurrency", concurrency != 4), ("max_items", max_items != 50),
+                    ("on_error", on_error != "fail")),
+            "vote": (("judge", judge is not None),),
+            "refine": (("critic", critic is not None), ("max_rounds", max_rounds != 3)),
+            "route": (("default", default is not None), ("classify_with", classify_with is not None),
+                      ("classify_prompt", classify_prompt is not None)),
+            "parallel": (("merge", merge != "collect"),),
+        }
+        for shape, options in belongs.items():
+            if shape != given[0]:
+                for option, was_set in options:
+                    if was_set:
+                        raise ValueError(
+                            f"flow {name!r}: {option}= belongs to {shape}=, and this flow is a {given[0]}"
+                        )
         if any(f["name"] == name for f in self._flows):
             raise ValueError(f"flow {name!r} is already declared")
 
@@ -1359,8 +1420,7 @@ class WebCortex:
             if not branches:
                 raise ValueError(f"flow {name!r}: a parallel needs at least one branch")
             kind = {"kind": "parallel", "branches": branches, "merge": merge}
-        else:
-            assert route is not None
+        elif route is not None:
             if not route:
                 raise ValueError(f"flow {name!r}: a router needs at least one route")
             kind = {
@@ -1370,6 +1430,48 @@ class WebCortex:
                 "classify_with": classify_with,
                 "classify_prompt": classify_prompt,
             }
+        elif map is not None:
+            if on_error not in ("fail", "skip"):
+                raise ValueError("flow(): on_error must be 'fail' or 'skip'")
+            if isinstance(concurrency, bool) or not isinstance(concurrency, int) or not 1 <= concurrency <= 32:
+                raise ValueError(f"flow {name!r}: concurrency must be an integer from 1 to 32, got {concurrency!r}")
+            if isinstance(max_items, bool) or not isinstance(max_items, int) or not 1 <= max_items <= 1000:
+                raise ValueError(f"flow {name!r}: max_items must be an integer from 1 to 1000, got {max_items!r}")
+            if over is not None and not (
+                isinstance(over, str) and (over in ("$", "$input") or over.startswith(("$.", "$input.")))
+            ):
+                raise ValueError(
+                    f"flow {name!r}: over={over!r} is not a path; write \"$\", \"$.a.b\", "
+                    f"\"$input\" or \"$input.a.b\""
+                )
+            kind = {
+                "kind": "map",
+                "worker": step(map),
+                "over": over,
+                "plan": step(plan) if plan is not None else None,
+                "reduce": step(reduce) if reduce is not None else None,
+                "concurrency": concurrency,
+                "max_items": max_items,
+                "on_error": on_error,
+            }
+        elif vote is not None:
+            if isinstance(vote, (str, dict)):
+                raise ValueError(
+                    f"flow {name!r}: vote= takes a list of voters; repeat a name to ask one agent several times"
+                )
+            voters = [step(s) for s in vote]
+            if not voters:
+                raise ValueError(f"flow {name!r}: a vote needs at least one voter")
+            if len(voters) > 16:
+                raise ValueError(f"flow {name!r}: a vote takes at most 16 voters, got {len(voters)}")
+            kind = {"kind": "vote", "voters": voters, "judge": step(judge) if judge is not None else None}
+        else:
+            assert refine is not None
+            if critic is None:
+                raise ValueError(f"flow {name!r}: refine= needs critic=, the step that reviews each draft")
+            if isinstance(max_rounds, bool) or not isinstance(max_rounds, int) or not 1 <= max_rounds <= 10:
+                raise ValueError(f"flow {name!r}: max_rounds must be an integer from 1 to 10, got {max_rounds!r}")
+            kind = {"kind": "refine", "worker": step(refine), "critic": step(critic), "max_rounds": max_rounds}
 
         schema = input_schema or {
             "type": "object",
@@ -1397,6 +1499,82 @@ class WebCortex:
             read_only=False, idempotent=False,
             scopes=guard,
         )
+
+    def swarm(
+        self,
+        name: str,
+        *,
+        agents: Sequence[str],
+        entry: str | None = None,
+        description: str = "",
+        expose_at: str | None = None,
+        expose_scopes: Sequence[str] | None = None,
+        tool: bool = True,
+    ) -> None:
+        """Declare a group of peer agents that pass one conversation between them (2.10).
+
+            app.agent("triage",    description="Finds out what is needed.", system="...")
+            app.agent("billing",   description="Invoices and refunds.", tools=[...], scopes=["billing"])
+            app.agent("technical", description="Bugs and outages.",     tools=[...], scopes=["support"])
+            app.swarm("support", agents=["triage", "billing", "technical"], entry="triage")
+
+        Every member gains a handoff to every other member, so any of them can
+        pass the conversation on (`transfer_to_<name>`) and take it back; the
+        handoffs a member already declares are kept. The swarm is a route
+        (`/swarms/<name-with-hyphens>`, or `expose_at`) and a tool named
+        `name`, and a run started there starts at `entry` (the first member by
+        default).
+
+        It is the handoff mechanism and nothing more, so its rules are the
+        handoff rules: the run's `max_steps` and `token_budget` are the entry
+        agent's and travel with the conversation, which is what stops two
+        members passing it back and forth for ever, and authority only shrinks
+        along the chain. Who may start a run is `expose_scopes`, by default
+        whatever guards the entry agent's own route. Declare the members
+        first; a member that is not a declared agent is an error here.
+        """
+        members = list(agents)
+        if len(members) < 2:
+            raise ValueError(f"swarm {name!r}: a swarm needs at least two agents")
+        if len(set(members)) != len(members):
+            raise ValueError(f"swarm {name!r}: an agent is listed twice")
+        if any(sw["name"] == name for sw in self._swarms):
+            raise ValueError(f"swarm {name!r} is already declared")
+        declared = {a["name"]: a for a in self._agents}
+        for member in members:
+            if member not in declared:
+                close = difflib.get_close_matches(member, list(declared), n=1)
+                hint = f" Did you mean {close[0]!r}?" if close else ""
+                raise ValueError(
+                    f"swarm {name!r} lists agent {member!r}, which is not declared; "
+                    f"declare its members with app.agent(...) first.{hint}"
+                )
+        entry = entry if entry is not None else members[0]
+        if entry not in members:
+            raise ValueError(f"swarm {name!r}: entry={entry!r} is not one of its agents")
+
+        for member in members:
+            handoffs = declared[member]["handoffs"]
+            for other in members:
+                if other != member and other not in handoffs:
+                    handoffs.append(other)
+
+        entry_route = next(
+            r for r in self._routes if r["op"].get("kind") == "agent" and r["op"].get("agent") == entry
+        )
+        guard = list(expose_scopes if expose_scopes is not None else entry_route["scopes"])
+        text = description or f"Ask the {name} swarm ({', '.join(members)}); {entry} answers first."
+        self._add_route(
+            "POST", expose_at or f"/swarms/{name.replace('_', '-')}",
+            {"kind": "agent", "agent": entry},
+            summary=text.split("\n", 1)[0],
+            description=text,
+            input_schema=copy.deepcopy(entry_route["input_schema"]),
+            tool=tool, tool_name=name,
+            read_only=False, idempotent=False,
+            scopes=guard,
+        )
+        self._swarms.append({"name": name, "agents": members, "entry": entry, "scopes": guard})
 
     # ------------------------------------------------------------------
     # Behaviours
@@ -2114,6 +2292,7 @@ class WebCortex:
                 }
                 for f in self._flows
             ],
+            "swarms": [dict(sw) for sw in self._swarms],
             "memories": [m["name"] for m in self._memories],
             "actuators": [
                 {

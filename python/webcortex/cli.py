@@ -190,6 +190,9 @@ def _banner(app: Any) -> None:
     flows = security.get("flows", [])
     if flows:
         print(f"  flows: {', '.join(f'{f['name']} ({f['kind']})' for f in flows)}")
+    swarms = security.get("swarms", [])
+    if swarms:
+        print(f"  swarms: {', '.join(f'{sw['name']} ({len(sw['agents'])} agents, starts at {sw['entry']})' for sw in swarms)}")
     if security.get("memories"):
         print(f"  memory: {', '.join(security['memories'])}")
     manifest = app.manifest()
@@ -549,7 +552,8 @@ def _parser() -> argparse.ArgumentParser:
         choices=TEMPLATES,
         help=("api: JSON+MCP · fullstack: adds pages · agent: adds an approval gate · "
               "behaviour: adds programmable procedures · orchestration: handoffs, flows, "
-              "memory, context and a local model · robotics: a camera agents can see "
+              "memory, context and a local model · swarm: a planner fanning researchers "
+              "out, a vote, a refine loop and a group of peers · robotics: a camera agents can see "
               "through, gated actuators and an emergency stop · hub: cameras and sensors "
               "streaming to agents, insights to subscribers and webhooks"),
     )
