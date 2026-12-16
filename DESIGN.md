@@ -63,8 +63,8 @@ Everything else in this document is downstream of those five ideas.
 
 ## 2. What exists and has been measured
 
-Working today, with **369 Rust tests and 1,073 Python tests** passing and clippy
-clean (as of 2.9.1):
+Working today, with **377 Rust tests and 1,132 Python tests** passing and clippy
+clean (as of 2.10.0):
 
 **Runtime**
 - Manifest IR, boot-time validation, method-partitioned radix router
@@ -386,6 +386,10 @@ Ordered by what unblocks the most.
    recursive unions and path parameters decoded twice. Checking is now
    polynomial with a step budget, off the async workers; see `SECURITY.md`
    ("Review — 2.9.1").
+✅ 2.10: swarm shapes. Three more flow kinds (`map`, `vote`, `refine`) and
+   `app.swarm` for peers, all under the existing guarantees: one shared
+   budget, delegated authority, no approval gate inside a flow. Deliberately
+   not durable and not distributed (see 12 below).
 
 **Later, if warranted**
 12. Durable agent runs — only with a real design for exactly-once tool

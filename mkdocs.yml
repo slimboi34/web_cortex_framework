@@ -85,6 +85,7 @@ nav:
       - Structured output: structured-output.md
       - Behaviours: behaviours.md
       - Orchestration: orchestration.md
+      - Swarms: swarms.md
       - Context and memory: context.md
       - Models and token economy: models.md
       - Request options: request-options.md

@@ -348,6 +348,18 @@ A run replayed from a cassette asked for a model response the cassette does not 
 
 An eval could not be run: its cassette file is not valid JSON or not a cassette this version reads, or the eval names a target that is not a tool. Delete the cassette and record again with `webcortex eval --record`, or fix the target in app.eval(...).
 
+### WC321 — Nothing to fan out over {#wc321}
+
+*agent · HTTP 500*
+
+A map flow found no list where it looked, or a list longer than its max_items. over= names where the list is ("$.topics" in the plan's output, "$input.items" in the flow's input); without it the value itself must be a list or hold one under "items". Give a planner agent an output= type so its list is a real list, and raise max_items if the list is meant to be that long.
+
+### WC322 — Critic gave no verdict {#wc322}
+
+*agent · HTTP 500*
+
+A refine flow's critic must answer an object with a boolean "passed" ("pass" is read too) and, when it is false, a "feedback" string. Give a critic agent an output= type with those two fields, or return that object from the critic's handler.
+
 ## Budgets and limits (WC4xx)
 
 ### WC401 — Rate limited {#wc401}

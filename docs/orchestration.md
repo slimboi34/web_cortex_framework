@@ -11,6 +11,7 @@ WebCortex answers them with four primitives, all executed by the runtime.
 | **Agents as tools** | supervisor calls workers | `app.agent("boss", tools=["worker"])` |
 | **Handoffs** | the conversation moves to a specialist | `app.agent("desk", handoffs=["billing"])` |
 | **Flows** | pipeline · parallel · route, as data | `app.flow(...)` |
+| **Swarm shapes** (2.10) | fan-out · vote · refine, as data; peers by handoff | `app.flow(map=…)`, `app.swarm(...)` — see [Swarms](swarms.md) |
 | **Sessions** | a conversation that continues | `{"input": ..., "session_id": ...}` |
 
 And two guarantees that hold across all of them: authority only ever
@@ -135,11 +136,17 @@ Every step is a **tool** — an agent, a behaviour, another flow, or any route
 marked `tool=True` — so composition is uniform. A flow is itself a tool and a
 route (`/flows/<name-with-hyphens>`), so flows nest and agents can invoke them.
 
+Those three shapes are for an arrangement that is fixed. Three more (2.10)
+are for work that is divided, repeated or checked: `map=` runs one worker per
+item of a list, `vote=` asks several voters and lets a judge or the plurality
+decide, and `refine=` has a critic send a draft back until it passes.
+[Swarms](swarms.md) covers them.
+
 ### What a step receives
 
 | Target | Without a mapping, the step gets |
 |---|---|
-| an agent | `{"input": <previous output>}` |
+| an agent | `{"input": <previous output>}` (text as it is; anything else as its JSON) |
 | anything else | the previous output as its arguments (an object is passed as-is; a scalar is wrapped as `{"input": …}`) |
 
 Agent and flow results are envelopes; the next step gets their `output`, not
@@ -288,4 +295,5 @@ That line caps the editor *and* every researcher and writer run it starts.
 Steps remain per-run, because steps are a shape limit; tokens are shared,
 because tokens are what cost money.
 
-[Context and memory :material-arrow-right:](context.md){ .md-button .md-button--primary }
+[Swarms :material-arrow-right:](swarms.md){ .md-button .md-button--primary }
+[Context and memory :material-arrow-right:](context.md){ .md-button }

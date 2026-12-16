@@ -295,13 +295,25 @@ def triage(ctx, input): ...
 ```python
 app.flow(
     "name",
-    pipeline=None,           # exactly one of pipeline / parallel / route
+    pipeline=None,           # exactly one of pipeline / parallel / route / map / vote / refine
     parallel=None,
     merge="collect",         # or "merge"
     route=None,              # {label: step}
     default=None,
     classify_with=None,      # defaults to "fast"
     classify_prompt=None,    # may use {labels} and {input}
+    map=None,                # 2.10 — the worker step, run once per item of a list
+    over=None,               # where the list is: "$", "$.a.b", "$input", "$input.a.b"
+    plan=None,               # a step run first; over= reads its output
+    reduce=None,             # a step given the list of results
+    concurrency=4,           # workers in flight, 1–32
+    max_items=50,            # a longer list is refused (WC321), 1–1000
+    on_error="fail",         # or "skip": a failed item is null and listed under "failed"
+    vote=None,               # 2.10 — a list of voter steps (at most 16; repeat a name)
+    judge=None,              # a step that decides; without it the plurality wins
+    refine=None,             # 2.10 — the worker step that drafts and revises
+    critic=None,             # required with refine=; answers {"passed": bool, "feedback": str}
+    max_rounds=3,            # reviews at most, 1–10
     description="",
     scopes=(),
     expose_scopes=None,
@@ -315,7 +327,29 @@ app.flow(
 A step is a tool name or `{"tool": name, "input": {...}}`; template strings
 `"$"`, `"$.path"`, `"$input"`, `"$input.path"` resolve against the incoming
 value and the original input. A flow cannot wait for a human, so a flow whose steps include
-an approval-gated tool (directly or through a nested flow) is a boot error.
+an approval-gated tool (directly or through a nested flow) is a boot error. An option that
+belongs to another shape (`reduce=` on a pipeline, `judge=` on a map) is a `ValueError`.
+[Swarms](swarms.md) describes `map`, `vote` and `refine` and what each adds to the result
+(`items`, `failed`, `not_started`; `tally`, `decided_by`, `abstained`; `rounds`, `passed`,
+`feedback`, and the status `max_rounds`).
+
+### `app.swarm(name, **opts)`
+
+```python
+app.swarm(
+    "name",
+    agents=[...],            # two or more declared agents; each gains a handoff to every other
+    entry=None,              # where a run starts; defaults to the first agent
+    description="",
+    expose_at=None,          # defaults to /swarms/<name-with-hyphens>
+    expose_scopes=None,      # defaults to the guard on the entry agent's own route
+    tool=True,               # a tool named <name>
+)
+```
+
+A group of peers (2.10). It declares handoffs and one more route to the entry agent, so a
+run's `max_steps` and `token_budget` are the entry agent's. Declare the agents first.
+See [Peers](swarms.md#peers).
 
 ---
 

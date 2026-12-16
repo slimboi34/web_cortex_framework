@@ -139,9 +139,11 @@ outermost budget is shared by everything underneath it.
 app.agent("front_desk", handoffs=["billing", "technical"], token_budget=100_000)
 app.flow("briefing", pipeline=["researcher", "writer"], token_budget=150_000)
 app.flow("desk", route={"billing": "billing", "technical": "technical"}, classify_with="fast")
+app.flow("survey", plan="planner", map="researcher", over="$.topics", reduce="writer")   # a swarm
 ```
 
 [Orchestration :material-arrow-right:](orchestration.md){ .md-button }
+[Swarms :material-arrow-right:](swarms.md){ .md-button }
 
 ### 5. Tokens are a declaration
 
@@ -187,7 +189,7 @@ $ webcortex eval --replay       # …and replay them in CI: no key, no tokens, r
 ## Status
 
 !!! warning "Young"
-    v2.9.1, on PyPI as `web-cortex-framework`. Working and tested, but young.
+    v2.10.0, on PyPI as `web-cortex-framework`. Working and tested, but young.
     Read [Deployment](deployment.md#is-it-production-ready) for an honest
     assessment of what it is and is not ready for.
 

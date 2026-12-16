@@ -48,7 +48,8 @@ handler when there is real logic, not as a default.
 ```
 crates/webcortex-core/     Rust runtime: router, server, auth, db, mcp, openapi,
                            templates, typegen, agent loop (agent.rs), providers
-                           and model registry (agent/), flows (flow.rs), context
+                           and model registry (agent/), flows and the swarm
+                           shapes: map, vote, refine (flow.rs), context
                            providers (context.rs), spend ledger (ledger.rs),
                            error catalogue (errors.rs), live status view (status.rs),
                            run traces and the OTLP exporter (trace.rs), the output
@@ -66,7 +67,8 @@ python/webcortex/          The Python package users import
   evals.py                   `app.eval`, `webcortex eval`: declared checks, cassettes
   cli.py                     the `webcortex` command
   starters.py                templates used by `webcortex new`
-tests/                     pytest. test_pentest.py and test_security.py are
+tests/                     pytest. test_swarms.py drives the 2.10 shapes
+                           and app.swarm. test_pentest.py and test_security.py are
                            adversarial and should not be weakened to pass.
                            test_orchestration.py drives the whole agent stack
                            over HTTP against the offline fake provider
@@ -645,12 +647,16 @@ route's scopes runs at once.
 
 ```python
 app.flow(name, *, pipeline=None, parallel=None, merge="collect", route=None,
-         default=None, classify_with=None, classify_prompt=None, description="",
-         scopes=(), expose_scopes=None, token_budget=None, expose_at=None,
-         tool=True, input_schema=None) -> None
+         default=None, classify_with=None, classify_prompt=None,
+         map=None, over=None, plan=None, reduce=None, concurrency=4, max_items=50,
+         on_error="fail", vote=None, judge=None, refine=None, critic=None, max_rounds=3,
+         description="", scopes=(), expose_scopes=None, token_budget=None,
+         expose_at=None, tool=True, input_schema=None) -> None
 ```
 
-Exactly one of `pipeline` / `parallel` / `route`. A step is a tool name or
+Exactly one of `pipeline` / `parallel` / `route` / `map` / `vote` / `refine`
+(the last three are 2.10, §8b.1); an option of another shape is a `ValueError`.
+A step is a tool name or
 `{"tool": name, "input": template}`; every step must be an exposed tool, a
 flow may not contain itself, and (2.9) a flow whose steps name an
 approval-gated tool, transitively through nested flows and parallel/route
@@ -677,6 +683,62 @@ reports `budget_exhausted`.
 
 Result: `{flow, run_id, status: completed|budget_exhausted, output, steps:
 [{tool, duration_ms, ok, error?, label?}], usage: {tree_tokens}, duration_ms}`.
+
+### 8b.1 Swarm shapes (2.10)
+
+Three more `FlowKind`s, run by `flow::run_map`, `run_vote` and `run_refine`.
+`FlowKind::steps()` lists every step of every shape, and boot validation and
+the approval-gate walk go through it: **a new shape must add its steps there**
+or a gated tool can hide in it.
+
+- **`map=worker`** (`over=`, `plan=`, `reduce=`, `concurrency=4` (1–32),
+  `max_items=50` (1–1000), `on_error="fail"|"skip"`). `plan` runs on the
+  flow's input; the list is `over` resolved against the plan's output (the
+  input without a plan), or, with no `over`, the value itself or its `items`.
+  Not a list, or longer than `max_items`: `WC321`, no worker run. One worker
+  call per item through `stream::buffered(concurrency)`, so results and
+  `steps` are in item order. The budget is read as each item's turn comes; an
+  item past it is not started (`null`, counted in `not_started`, status
+  `budget_exhausted`, no reduce). `skip` leaves a failed item `null` and lists
+  `{index, error}` under `failed`; if every worker that ran failed the flow
+  fails anyway. An empty list returns `[]` and runs nothing. Envelope adds
+  `items`, and `failed` / `not_started` when non-empty.
+- **`vote=[voters]`** (`judge=`; 1–16 voters). Voters run concurrently on the
+  flow's input; a failed voter abstains, all failing fails the flow. No judge:
+  plurality over `vote_key` (text: case and whitespace runs ignored; else the
+  JSON), ties to the answer given first. A judge agent with no template gets
+  one prompt with the task and the numbered candidates; any other judge gets
+  `{"input": task, "candidates": [{"voter", "answer"}]}`. Envelope adds
+  `tally: [{answer, votes, voters}]`, `abstained`, `decided_by:
+  "plurality"|"judge"`. Budget spent before the judge: the plurality, status
+  `budget_exhausted`.
+- **`refine=worker, critic=`** (`max_rounds=3`, 1–10). One draft, then up to
+  `max_rounds` reviews; each failed review but the last is followed by a
+  revision. The critic answers an object with boolean `passed` (`pass` is read
+  too; text holding that JSON is recovered), else `WC322`. Agents get prompts
+  built by the flow; other tools and templates get `{"input": task, "draft",
+  "feedback", "round"}`. Envelope adds `rounds`, `passed`, and `feedback` when
+  it did not pass; status `max_rounds` (not an error) returns the last draft.
+
+`App::run_flow` answers 500 with `WC321`/`WC322` when the flow's own error
+names one, else `WC315` (`WC402` for a spent budget), as before. Since 2.10
+`flow::build_args` sends an agent step a non-text `input` as its JSON (the
+agent route refuses anything but a string), which is what lets a flow that
+answers a list feed an agent in an outer flow.
+
+```python
+app.swarm(name, *, agents, entry=None, description="", expose_at=None,
+          expose_scopes=None, tool=True) -> None
+```
+
+Pure Python (`app.py`): appends each member to every other member's
+`handoffs`, and adds a route `/swarms/<name-with-hyphens>` whose op is
+`{"kind": "agent", "agent": entry}` with tool name `<name>`, guarded by
+`expose_scopes` or else the entry agent route's scopes. Nothing in the
+manifest says "swarm"; `security_report()["swarms"]` and the context pack list
+them. Members must be declared first (`ValueError` with a suggestion). The
+run's `max_steps` and `token_budget` are the entry agent's, which bounds
+members handing off in a cycle.
 
 ---
 

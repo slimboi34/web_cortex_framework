@@ -13,6 +13,7 @@ pip install web-cortex-framework
 **📖 [Documentation](https://slimboi34.github.io/web_cortex_framework/)** ·
 [Tutorial](https://slimboi34.github.io/web_cortex_framework/tutorial/) ·
 [Orchestration](https://slimboi34.github.io/web_cortex_framework/orchestration/) ·
+[Swarms](https://slimboi34.github.io/web_cortex_framework/swarms/) ·
 [Token economy](https://slimboi34.github.io/web_cortex_framework/models/) ·
 [Security](https://slimboi34.github.io/web_cortex_framework/security/)
 
@@ -96,7 +97,7 @@ the caller; the whole run, handoff included, is bounded by one budget; and
 uv venv --python 3.13 && source .venv/bin/activate   # puts `webcortex` on PATH
 uv pip install web-cortex-framework
 
-webcortex new myapp                # --template api | fullstack | agent | behaviour | orchestration | robotics | hub
+webcortex new myapp                # --template api | fullstack | agent | behaviour | orchestration | swarm | robotics | hub
 cd myapp
 export WEBCORTEX_API_KEY=$(webcortex keygen)
 webcortex doctor                   # anything else to set first: other keys, model provider keys
@@ -222,6 +223,27 @@ app.flow("desk",     route={"billing": "billing", "technical": "technical"},
 Every step is a tool — an agent, a behaviour, another flow, a plain route — so
 composition is uniform, and a flow is itself a tool. Steps map arguments with
 `{"tool": "x", "input": {"id": "$.id", "q": "$input.query"}}`.
+
+**Swarms (2.10).** Four more arrangements, for work that is divided, repeated
+or checked:
+
+```python
+# fan-out: a planner splits the job, eight researchers at a time, one writer
+app.flow("survey", plan="planner", map="researcher", over="$.topics",
+         reduce="writer", concurrency=8, token_budget=400_000)
+# vote: three answers; the referee (or, without one, the plurality) decides
+app.flow("answer", vote=["solver", "solver", "solver"], judge="referee")
+# refine: draft, review, revise, until the editor passes it or three rounds pass
+app.flow("polish", refine="writer", critic="editor", max_rounds=3)
+# peers: every member can hand the conversation to every other
+app.swarm("support", agents=["triage", "billing", "technical"], entry="triage")
+```
+
+One budget still bounds each whole tree, a list longer than `max_items` is
+refused before any worker runs, and a gated tool cannot hide inside any of
+them. [Swarms](https://slimboi34.github.io/web_cortex_framework/swarms/) has
+the rules and the limits; `webcortex new myapp --template swarm` is a working
+example.
 
 **Sessions.** Post `{"input": "...", "session_id": "..."}` and the conversation
 continues; the key includes the principal, so callers never see each other's
@@ -523,7 +545,7 @@ reviewer that leaves suggestions for the framework's own next iteration.
 ## Commands
 
 ```
-webcortex new <name>      scaffold a project (api | fullstack | agent | behaviour | orchestration | robotics | hub)
+webcortex new <name>      scaffold a project (api | fullstack | agent | behaviour | orchestration | swarm | robotics | hub)
 webcortex dev             run with a startup report
 webcortex check           validate; the route table, tools, agents, flows and public surface
 webcortex security        what is reachable without a credential
@@ -566,12 +588,13 @@ tested, the known limits, and what v2 added to the surface.
 
 ## Status
 
-v2.9.1. Working and tested: the manifest IR, router, native ops (static /
+v2.10.0. Working and tested: the manifest IR, router, native ops (static /
 query / proxy / page / files / flow), the free-threaded Python bridge,
 authentication and scopes, rate limiting, CORS, security headers, graceful
 shutdown, Behaviours with concurrent leaves, the agent runtime with handoffs,
 sessions, resumable approval gates, composing budgets, tool-result bounding and
-compaction, context providers, memory, flows, two providers (Anthropic and
+compaction, context providers, memory, flows and the swarm shapes (fan-out, vote,
+refine, peers), two providers (Anthropic and
 OpenAI-compatible, which covers local models), prompt caching, the spend
 ledger, the audit trail, OpenAPI, the MCP server, TypeScript generation, the
 context pack and `evolve`, images in and out of agent runs and MCP, actuators

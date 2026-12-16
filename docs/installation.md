@@ -44,7 +44,7 @@ Verify:
 ```console
 $ .venv/bin/webcortex --help
 $ .venv/bin/python -c "import webcortex; print(webcortex.__version__)"
-2.9.1
+2.10.0
 ```
 
 ## Free-threaded Python
@@ -119,7 +119,7 @@ $ export WEBCORTEX_API_KEY=$(webcortex keygen)
 $ webcortex dev
 ```
 
-Seven starters are available (`webcortex new myapp --template <name>`):
+Eight starters are available (`webcortex new myapp --template <name>`):
 
 | Template | What you get |
 |---|---|
@@ -128,6 +128,7 @@ Seven starters are available (`webcortex new myapp --template <name>`):
 | `agent` | The above, plus an agent with an approval-gated tool |
 | `behaviour` | The above, plus Behaviours — programmable procedures |
 | `orchestration` | Handoffs, flows, memory, context providers and a local-model tier |
+| `swarm` | A planner fanning researchers out, a vote, a refine loop and a group of peers ([Swarms](swarms.md)) |
 | `robotics` | A camera agents can see through, gated actuators and an emergency stop, booting halted ([Vision and robotics](vision-and-robotics.md)) |
 | `hub` | Cameras and sensors streaming to agents, with insights to subscribers and webhooks ([The device hub](device-hub.md)) |
 
