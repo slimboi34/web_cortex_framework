@@ -221,6 +221,7 @@ ADMIN_KEY = "admin-key-for-swarm-tests-000000001"
 
 APP = '''
 import asyncio
+import threading
 from dataclasses import dataclass
 
 from webcortex import HTTPError, WebCortex
@@ -250,20 +251,24 @@ def shout(input: str) -> str:
 
 
 IN_FLIGHT = {{"now": 0, "peak": 0}}
+COUNTING = threading.Lock()   # handlers run on several threads
 
 
 @app.post("/slow", tool=True, tool_name="slow")
 async def slow(input: str) -> str:
-    IN_FLIGHT["now"] += 1
-    IN_FLIGHT["peak"] = max(IN_FLIGHT["peak"], IN_FLIGHT["now"])
+    with COUNTING:
+        IN_FLIGHT["now"] += 1
+        IN_FLIGHT["peak"] = max(IN_FLIGHT["peak"], IN_FLIGHT["now"])
     await asyncio.sleep(0.2)
-    IN_FLIGHT["now"] -= 1
+    with COUNTING:
+        IN_FLIGHT["now"] -= 1
     return input
 
 
 @app.post("/peak")
 def peak() -> int:
-    seen, IN_FLIGHT["peak"] = IN_FLIGHT["peak"], 0
+    with COUNTING:
+        seen, IN_FLIGHT["peak"] = IN_FLIGHT["peak"], 0
     return seen
 
 
