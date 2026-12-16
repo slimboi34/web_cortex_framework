@@ -452,6 +452,9 @@ def files_for(template: str, name: str, description: str) -> dict[str, str]:
     if template == "orchestration":
         return {**common, "api.py": ORCHESTRATION_API.format(name=name, description=description, db=db)}
 
+    if template == "swarm":
+        return {**common, "api.py": SWARM_API.format(name=name, description=description, db=db)}
+
     if template == "robotics":
         return {**common, "api.py": ROBOTICS_API.format(name=name, description=description, db=db)}
 
@@ -1071,5 +1074,176 @@ app.watch(
 )
 '''
 
-TEMPLATES = ("api", "fullstack", "agent", "behaviour", "orchestration", "robotics", "hub")
+SWARM_API = '''\
+"""{name} — a swarm of agents.
+
+The four ways several agents work on one job, each declared as data and run by
+the runtime: a planner that splits a question and a fan-out of researchers
+over the parts, a vote between independent answers, a writer revised until an
+editor passes the draft, and a group of peers that pass a conversation between
+them. One token budget bounds each whole tree, every agent acts with no more
+authority than the caller has, and every step is audited and traced.
+"""
+
+from dataclasses import dataclass
+
+from webcortex import WebCortex
+
+app = WebCortex(
+    "{name}",
+    description="{description}",
+    database="sqlite://./{db}.db",
+)
+
+app.api_key("WEBCORTEX_API_KEY", id="service", scopes=["read", "write", "webcortex:admin"])
+app.rate_limit(per_second=50, burst=100)
+
+# --- Models -----------------------------------------------------------------
+# Name tiers once. Planning and reviewing are cheap work: they use "fast".
+# Point "fast" at a local model to do them for free:
+#     app.models(fast="ollama/qwen3.5:9b")
+
+app.models(default="claude-opus-5", fast="claude-haiku-4-5-20251001")
+
+
+# --- Data the swarm reads ---------------------------------------------------
+
+app.resource(
+    "notes",
+    fields={{"id": int, "topic": str, "body": str}},
+    tools=True,
+    read_scopes=["read"],
+    write_scopes=["write"],
+)
+
+
+# --- The agents -------------------------------------------------------------
+# A typed answer (output=) is checked by the runtime, so the planner's list is
+# a real list and the editor's verdict a real boolean.
+
+@dataclass
+class Plan:
+    topics: list[str]
+
+
+@dataclass
+class Verdict:
+    passed: bool
+    feedback: str
+
+
+app.agent(
+    "planner",
+    description="Splits a question into independent topics.",
+    system="Split the question into at most five topics that can be researched independently.",
+    model="fast",
+    output=Plan,
+)
+
+app.agent(
+    "researcher",
+    description="Researches one topic in the notes.",
+    system="Research the one topic you are given. Use the notes. Answer in a short paragraph and cite note ids.",
+    tools=["list_notes", "get_notes"],
+    scopes=["read"],
+    max_steps=6,
+)
+
+app.agent(
+    "writer",
+    description="Writes a briefing from findings.",
+    system="Write a clear briefing from the material you are given. Do not add facts that are not in it.",
+)
+
+app.agent(
+    "editor",
+    description="Reviews a draft against its task.",
+    system="Review the draft against the task. Pass it only when it is accurate, complete and concise.",
+    model="fast",
+    output=Verdict,
+)
+
+
+# --- Fan-out: plan, research the parts at once, write it up ------------------
+# `over` names the list in the planner's answer. Four researchers run at a
+# time; a topic whose researcher fails is skipped and listed under "failed".
+
+app.flow(
+    "research",
+    description="Split a question, research every part concurrently, write one briefing.",
+    plan="planner",
+    map="researcher",
+    over="$.topics",
+    reduce="writer",
+    concurrency=4,
+    max_items=5,
+    on_error="skip",
+    scopes=["read"],
+    token_budget=300_000,      # the planner, every researcher and the writer together
+)
+
+
+# --- Vote: three independent answers, one referee ----------------------------
+
+app.flow(
+    "second_opinion",
+    description="Ask three researchers the same question; the writer settles it.",
+    vote=["researcher", "researcher", "researcher"],
+    judge="writer",
+    scopes=["read"],
+    token_budget=150_000,
+)
+
+
+# --- Refine: draft, review, revise ------------------------------------------
+# Ends when the editor passes the draft, or after three reviews with the last
+# draft and status "max_rounds".
+
+app.flow(
+    "polished",
+    description="Write, then revise until the editor passes the draft.",
+    refine="writer",
+    critic="editor",
+    max_rounds=3,
+    scopes=["read"],
+    token_budget=120_000,
+)
+
+
+# --- Peers: any member can take the conversation -----------------------------
+# Every member gets a handoff to every other. The run's steps and budget are
+# the entry agent's, which is what ends a conversation passed back and forth.
+
+app.agent(
+    "concierge",
+    description="First contact. Finds out what is needed.",
+    system="Find out what the person needs. Hand off to the researcher for questions about the notes, "
+           "and to the writer when they want something written.",
+    scopes=["read"],
+    max_steps=12,
+    token_budget=120_000,
+)
+
+app.swarm("desk", agents=["concierge", "researcher", "writer"], entry="concierge")
+
+
+# --- Evals: what this app must keep doing -----------------------------------
+# An eval that asks a model needs a recording before it can pass. Once, with a
+# provider key set (ANTHROPIC_API_KEY for the models above):
+#     webcortex eval --record     # asks the models, saves their answers in evals/
+# and commit evals/. From then on `webcortex eval` replays them with no key and
+# no tokens. Until it is recorded, the eval fails and says how to record it.
+
+app.eval(
+    "research_stays_in_budget",
+    target="research",
+    input="What do the notes say about onboarding, pricing and support?",
+    scopes=["read"],
+    expect={{"status": "completed", "max_tokens": 300_000}},
+    description="a three-part question is planned, researched and written inside the budget",
+)
+'''
+
+
+TEMPLATES = ("api", "fullstack", "agent", "behaviour", "orchestration", "swarm", "robotics", "hub")
 
