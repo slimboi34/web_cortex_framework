@@ -167,18 +167,34 @@ mod thread_state {
     }
 
     pub(crate) fn finalizing() -> bool {
-        // SAFETY: both functions only read interpreter-global state.
-        unsafe {
-            #[cfg(Py_3_13)]
-            return ffi::Py_IsFinalizing() != 0;
-            #[cfg(not(Py_3_13))]
-            {
-                unsafe extern "C" {
-                    fn _Py_IsFinalizing() -> std::ffi::c_int;
-                }
-                _Py_IsFinalizing() != 0
+        // SAFETY (both FFI branches): the functions only read interpreter-global state.
+        #[cfg(Py_3_13)]
+        return unsafe { ffi::Py_IsFinalizing() } != 0;
+        #[cfg(all(not(Py_3_13), not(windows)))]
+        {
+            unsafe extern "C" {
+                fn _Py_IsFinalizing() -> std::ffi::c_int;
             }
+            unsafe { _Py_IsFinalizing() != 0 }
         }
+        // python312.dll does not export `_Py_IsFinalizing` (the public
+        // `Py_IsFinalizing` arrived in 3.13), so on Windows 3.12 an `atexit`
+        // hook sets this flag: it runs just before finalization starts, which
+        // is the safe side for "do not attach again".
+        #[cfg(all(not(Py_3_13), windows))]
+        {
+            EXITING.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+
+    #[cfg(all(not(Py_3_13), windows))]
+    pub(crate) static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Registered with `atexit` on Windows 3.12 (see [`finalizing`]).
+    #[cfg(all(not(Py_3_13), windows))]
+    #[pyo3::pyfunction]
+    pub(crate) fn _mark_exiting() {
+        EXITING.store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// `on_thread_start`: create this thread's state, then detach from it.
@@ -820,6 +836,8 @@ fn diagnose_models(manifest_json: &str, models: Vec<String>) -> PyResult<String>
 // what lets CPython 3.13+/3.14 skip re-enabling the GIL when it is imported.
 #[pymodule(gil_used = false)]
 fn _core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    #[cfg(all(not(Py_3_13), windows))]
+    py.import("atexit")?.call_method1("register", (wrap_pyfunction!(thread_state::_mark_exiting, m)?,))?;
     m.add_class::<Completer>()?;
     m.add_class::<ValueCompleter>()?;
     m.add_class::<BehaviourContext>()?;
