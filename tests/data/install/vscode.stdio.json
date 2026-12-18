@@ -1,0 +1,26 @@
+{
+  "servers": {
+    "acme": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "--from",
+        "acme-tools==1.2.0",
+        "acme",
+        "mcp",
+        "serve"
+      ],
+      "env": {
+        "ACME_API_TOKEN": "${input:ACME_API_TOKEN}"
+      }
+    }
+  },
+  "inputs": [
+    {
+      "type": "promptString",
+      "id": "ACME_API_TOKEN",
+      "description": "ACME_API_TOKEN for the acme MCP server",
+      "password": true
+    }
+  ]
+}

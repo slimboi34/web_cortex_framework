@@ -259,9 +259,75 @@ impl WebCortexResponse {
     /// tool) gets structured data instead of bytes it has to re-parse.
     pub fn json_value(&self) -> serde_json::Value {
         serde_json::from_slice(&self.body).unwrap_or_else(|_| {
-            serde_json::Value::String(String::from_utf8_lossy(&self.body).into_owned())
+            let text = String::from_utf8_lossy(&self.body);
+            // Python's encoder writes a lone surrogate as "\udce9" and a float NaN as NaN, which
+            // serde refuses. Relayed as one raw string, the body's escaped characters (a
+            // non-ASCII secret, tag characters) escaped the result's hygiene (review round 1).
+            // Read leniently instead: lone surrogates as U+FFFD, NaN and Infinity as null.
+            lenient_json(&text).unwrap_or_else(|| serde_json::Value::String(text.into_owned()))
         })
     }
+}
+
+/// JSON as Python's encoder can write it: lone surrogate escapes become `\ufffd`, and `NaN`,
+/// `Infinity` and `-Infinity` outside strings become `null`. `None` when it still won't parse.
+pub fn lenient_json(text: &str) -> Option<serde_json::Value> {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let (mut i, mut copied, mut in_string) = (0, 0, false);
+    let hex4 = |at: usize| text.get(at..at + 4).filter(|s| s.bytes().all(|c| c.is_ascii_hexdigit()))
+        .and_then(|s| u32::from_str_radix(s, 16).ok());
+    while i < b.len() {
+        let c = b[i];
+        if in_string {
+            if c == b'\\' && b.get(i + 1) == Some(&b'u') && let Some(u) = hex4(i + 2) {
+                let paired = (0xD800..0xDC00).contains(&u)
+                    && b.get(i + 6) == Some(&b'\\') && b.get(i + 7) == Some(&b'u')
+                    && hex4(i + 8).is_some_and(|lo| (0xDC00..0xE000).contains(&lo));
+                if paired {
+                    i += 12;
+                } else if (0xD800..0xE000).contains(&u) {
+                    out.push_str(&text[copied..i]);
+                    out.push_str("\\ufffd");
+                    i += 6;
+                    copied = i;
+                } else {
+                    i += 6;
+                }
+                continue;
+            }
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        // Compared as bytes: `i` walks bytes, and a non-ASCII character outside a string (plain
+        // text such as "café") would put a str slice inside it (review round 4, W-A: a panic).
+        let token = ["-Infinity", "Infinity", "NaN"].into_iter().find(|t| b[i..].starts_with(t.as_bytes()));
+        if let Some(t) = token {
+            out.push_str(&text[copied..i]);
+            out.push_str("null");
+            i += t.len();
+            copied = i;
+            continue;
+        }
+        i += 1;
+    }
+    if copied == 0 {
+        return None; // nothing to repair: it did not parse for another reason
+    }
+    out.push_str(&text[copied..]);
+    serde_json::from_str(&out).ok()
 }
 
 /// The query string as a map: a repeated key keeps its last value.
@@ -342,6 +408,27 @@ pub(crate) fn percent_decode(s: &str, plus_as_space: bool) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn non_json_text_with_non_ascii_characters_does_not_panic() {
+        // Review round 4 (W-A): "café" outside a string put a str slice inside a character.
+        let res = |body: &str| WebCortexResponse { status: 200, headers: vec![], body: Bytes::from(body.to_string()) };
+        assert_eq!(res("café, not JSON").json_value(), json!("café, not JSON"));
+        assert_eq!(res("NaN é [").json_value(), json!("NaN é ["));
+        assert_eq!(res("{\"a\": NaN, \"é\": 1}").json_value(), json!({"a": null, "é": 1}));
+        assert!(lenient_json("é NaN").is_none());
+    }
+
+    #[test]
+    fn python_json_with_nan_or_a_lone_surrogate_is_read() {
+        // Review round 1 (wc-exec 14): relayed raw, its escapes passed the hygiene.
+        let res = |body: &str| WebCortexResponse { status: 200, headers: vec![], body: Bytes::from(body.to_string()) };
+        assert_eq!(res(r#"{"s": NaN, "t": "x"}"#).json_value(), json!({"s": null, "t": "x"}));
+        assert_eq!(res(r#"[Infinity, -Infinity]"#).json_value(), json!([null, null]));
+        assert_eq!(res(r#"{"n": "a\udce9b"}"#).json_value(), json!({"n": "a\u{FFFD}b"}));
+        assert_eq!(res(r#"{"e": "\ud83d\ude00", "s": "NaN"}"#).json_value(), json!({"e": "\u{1F600}", "s": "NaN"}));
+        assert_eq!(res("not json").json_value(), json!("not json"));
+    }
 
     #[test]
     fn only_plainly_spelled_numbers_are_coerced() {

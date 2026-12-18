@@ -572,6 +572,7 @@ async fn agent_session(app: Arc<App>, agent: String, principal: Principal, ws: S
             session_id: turn.session_id,
             reset_session: turn.reset,
             events: Some(tx),
+            progress: None,
             ..Default::default()
         };
         let limit = Duration::from_secs(app.manifest.server.agent_timeout_secs);

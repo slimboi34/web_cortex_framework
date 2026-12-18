@@ -591,7 +591,7 @@ def test_finished_spans_are_exported_as_otlp_json(server):
     attrs = {a["key"]: a["value"] for a in model["attributes"]}
     assert attrs["gen_ai.operation.name"] == {"stringValue": "chat"}
     assert attrs["gen_ai.request.model"] == {"stringValue": "default"}
-    assert attrs["gen_ai.response.model"] == {"stringValue": "claude-opus-5"}
+    assert attrs["gen_ai.response.model"] == {"stringValue": "claude-opus-5-5"}
     assert int(attrs["gen_ai.usage.input_tokens"]["intValue"]) > 0
     assert int(model["endTimeUnixNano"]) >= int(model["startTimeUnixNano"])
     export = server.raw("/_webcortex/traces")[1]["export"]

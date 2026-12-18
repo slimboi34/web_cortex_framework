@@ -41,7 +41,12 @@ pub struct App {
     /// sends a Referer, so an upstream's 3xx reaches the caller instead of
     /// being fetched — with the upstream's credentials — from wherever it points.
     proxy_client: reqwest::Client,
+    /// On a tool server, one proxy client per upstream whose resolver refuses
+    /// addresses the upstream may not reach (WC702; see [`crate::netguard`]).
+    proxy_clients: HashMap<String, reqwest::Client>,
     upstream_tokens: HashMap<String, String>,
+    /// Upstream header values resolved from declared secrets (`secret_headers`).
+    upstream_secret_headers: HashMap<String, Vec<(String, String)>>,
 
     pub authenticator: Authenticator,
     pub cors: Cors,
@@ -72,10 +77,34 @@ pub struct App {
     tracer: Arc<crate::trace::Tracer>,
     /// One permit per open connection or WebSocket; `None` when uncapped.
     connections: Option<Arc<tokio::sync::Semaphore>>,
+    peers: Option<Arc<PeerCount>>,
     /// Flipped once at shutdown. Every WebSocket holds a receiver, so "no
     /// receivers left" is "every socket has said goodbye".
     shutdown: tokio::sync::watch::Sender<bool>,
+    /// Built for an in-process surface (stdio MCP, the agent CLI, the test
+    /// client): no control plane, so nobody could halt it. Permanently
+    /// halted, and actuators are left out of its tool lists.
+    in_process: bool,
+    mcp_in_flight: McpInFlight,
+    /// The declared secret values and credential patterns every agent-surface
+    /// result, error and message is cleaned of (2.11). See [`crate::hygiene`].
+    hygiene: crate::hygiene::Hygiene,
+    /// One permit per tool call in flight on the agent surfaces
+    /// (`server.max_concurrent`, WC717); `None` when uncapped.
+    tool_slots: Option<Arc<tokio::sync::Semaphore>>,
+    /// The `Host` check is on: a loopback bind of a tool server, or of an app
+    /// with `allowed_hosts` (see [`crate::middleware::host_allowed`]).
+    host_check: bool,
+    /// The JSONL audit log of agent-surface calls (`audit=`, `--audit-log`,
+    /// `WEBCORTEX_AUDIT_LOG`); records the shared contract's 10.6 shape.
+    call_log: Arc<crate::audit::CallLog>,
+    /// Tool bodies past their timeout that still hold a slot (decision D3).
+    stuck: Arc<crate::surface::Stuck>,
 }
+
+/// Why an in-process app refuses actuators: the emergency stop that governs
+/// them lives in the served app, in another process.
+pub const IN_PROCESS_HALT: &str = "actuators run only in the served app";
 
 /// Load the app's templates and check every page's template parses — what a
 /// boot does, and what `webcortex check` does too, so a typo or a missing
@@ -102,7 +131,14 @@ pub fn load_templates(manifest: &Manifest) -> Result<Option<Templates>, String> 
 pub enum Reply {
     Full(WebCortexResponse),
     File { head: WebCortexResponse, file: std::fs::File, len: u64 },
+    /// A body produced as it goes (MCP's SSE response): frames arrive on
+    /// `rx`, and `task`, which produces them, is aborted if the client leaves.
+    Stream { head: WebCortexResponse, rx: tokio::sync::mpsc::Receiver<bytes::Bytes>, task: tokio::task::AbortHandle },
 }
+
+/// MCP calls a legacy client may cancel with `notifications/cancelled`, by
+/// (principal id, JSON-RPC id), so one caller cannot cancel another's.
+pub type McpInFlight = Mutex<HashMap<(String, String), tokio::task::AbortHandle>>;
 
 /// Most runs waiting on a human at once, across every caller.
 const MAX_APPROVALS: usize = 1000;
@@ -114,6 +150,61 @@ pub(crate) const MAX_APPROVALS_PER_PRINCIPAL: usize = 100;
 
 /// A connection's place under `max_connections`, released on drop.
 pub struct ConnectionSlot(#[allow(dead_code)] Option<tokio::sync::OwnedSemaphorePermit>);
+
+/// Connections open per peer address, against `server.max_connections_per_peer`
+/// (review round 2, J1: one client's idle connections held every slot).
+#[derive(Debug)]
+pub struct PeerCount {
+    cap: usize,
+    /// A loopback peer's cap: every local client shares the one address (review round 4).
+    loopback_cap: usize,
+    open: Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
+}
+
+impl PeerCount {
+    /// A place for one more connection from `ip`, or `None` when that peer holds `cap`.
+    pub fn admit(self: &Arc<Self>, ip: std::net::IpAddr) -> Option<PeerSlot> {
+        let ip = peer_key(ip);
+        let cap = if ip.is_loopback() { self.loopback_cap } else { self.cap };
+        let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
+        let n = open.entry(ip).or_insert(0);
+        if *n >= cap {
+            return None;
+        }
+        *n += 1;
+        Some(PeerSlot(Some((self.clone(), ip))))
+    }
+}
+
+/// One connection's place in its peer's count; given back when dropped.
+pub struct PeerSlot(Option<(Arc<PeerCount>, std::net::IpAddr)>);
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        if let Some((count, ip)) = self.0.take() {
+            let mut open = count.open.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(n) = open.get_mut(&ip) {
+                *n -= 1;
+                if *n == 0 {
+                    open.remove(&ip);
+                }
+            }
+        }
+    }
+}
+
+/// The peer an address belongs to: an IPv4 address itself (also when it arrives as
+/// `::ffff:a.b.c.d` on a dual-stack bind), an IPv6 address's /64, which one host usually holds
+/// whole (review round 3, K1: one host rotating addresses within its /64 was many peers).
+pub fn peer_key(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & !((1u128 << 64) - 1))),
+        },
+        v4 => v4,
+    }
+}
 
 /// Where the trace id of the run an HTTP request started is written, so the
 /// server can still name it when the request times out and the run's own
@@ -184,6 +275,21 @@ impl App {
             }
         }
 
+        let mut upstream_secret_headers = HashMap::new();
+        for (name, up) in &manifest.upstreams {
+            let mut pairs = Vec::new();
+            for (header, secret) in &up.secret_headers {
+                match crate::hygiene::resolve_secret(secret, &|k: &str| std::env::var(k).ok()) {
+                    Some(value) => pairs.push((header.clone(), value)),
+                    None => tracing::warn!(upstream = %name, header = %header, env = %secret,
+                                           "secret for an upstream header is not set; the header is not sent"),
+                }
+            }
+            if !pairs.is_empty() {
+                upstream_secret_headers.insert(name.clone(), pairs);
+            }
+        }
+
         let templates = load_templates(&manifest)?;
 
         let mut file_servers = HashMap::new();
@@ -242,11 +348,68 @@ impl App {
             .referer(false)
             .build()
             .map_err(|e| format!("http client build failed: {e}"))?;
+        // A tool server's upstreams: an address literal outside the class it may
+        // reach is a boot error, and a name is vetted by the resolver at each call.
+        let mut proxy_clients = HashMap::new();
+        if manifest.server.tools_only {
+            for (name, up) in &manifest.upstreams {
+                if let Ok(url) = reqwest::Url::parse(&up.base_url) {
+                    let literal = url
+                        .host_str()
+                        .and_then(|h| h.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().ok());
+                    if let Some(ip) = literal.filter(|ip| !crate::netguard::allowed(*ip, up.allow_private)) {
+                        return Err(format!(
+                            "WC702: upstream {name:?} points at {ip}, a {} address; declare it with allow_private=True \
+                             for a local service (metadata addresses are never allowed)",
+                            crate::netguard::ip_class(ip).replace('_', "-")
+                        ));
+                    }
+                }
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(60))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .referer(false)
+                    .no_proxy()
+                    .dns_resolver(Arc::new(crate::netguard::VettedResolver { allow_private: up.allow_private }))
+                    .build()
+                    .map_err(|e| format!("http client build failed: {e}"))?;
+                proxy_clients.insert(name.clone(), client);
+            }
+        }
+        let call_log = Arc::new(crate::audit::CallLog::open(
+            manifest.audit.path.clone().or_else(|| std::env::var("WEBCORTEX_AUDIT_LOG").ok().filter(|p| !p.is_empty())),
+        ));
+        let stuck = Arc::new(crate::surface::Stuck::new(
+            manifest.server.max_concurrent.unwrap_or(0),
+            manifest.server.stuck_grace_secs.map(std::time::Duration::from_secs),
+        ));
         let manifest_start_halted = manifest.server.start_halted;
         let manifest_max_connections = manifest.server.max_connections;
+        let manifest_per_peer = manifest.server.max_connections_per_peer;
+        let manifest_loopback_peer = manifest.server.max_connections_per_loopback_peer;
         let devices = crate::devices::DeviceHub::new(&manifest.devices, client.clone());
         let recorder = crate::status::Recorder::new(&manifest);
         let tracer = Arc::new(crate::trace::Tracer::new(&manifest.tracing));
+        // Declared secrets, read the way the Python guard reads them, so a
+        // value a tool returns (or an upstream echoes) never reaches a model.
+        let mut hygiene = crate::hygiene::Hygiene::from_env(&manifest.secrets, |k| std::env::var(k).ok());
+        // The model keys this app holds are secrets too (2.11): a tool that
+        // echoes its environment, or an upstream that quotes a key back, must
+        // not hand one to a model, a trace or a caller.
+        for env in model_key_envs(&manifest.models) {
+            if let Ok(value) = std::env::var(&env) {
+                hygiene.add(&env, &value);
+            }
+        }
+        let tool_slots = manifest
+            .server
+            .max_concurrent
+            .filter(|n| *n > 0)
+            .map(|n| Arc::new(tokio::sync::Semaphore::new(n)));
+        // "[::1]" counts: parsed bracketed, as the Python side does (review round 1:
+        // it did not, so `--host [::1]` turned the Host check off).
+        let loopback = crate::middleware::is_loopback_host(&manifest.server.host);
+        let host_check = loopback && (manifest.server.tools_only || !manifest.server.allowed_hosts.is_empty());
 
         Ok(Self {
             manifest,
@@ -259,7 +422,9 @@ impl App {
             bridge,
             client,
             proxy_client,
+            proxy_clients,
             upstream_tokens,
+            upstream_secret_headers,
             authenticator,
             cors,
             rate_limiter,
@@ -286,15 +451,89 @@ impl App {
             }))),
             connections: (manifest_max_connections > 0)
                 .then(|| Arc::new(tokio::sync::Semaphore::new(manifest_max_connections))),
+            peers: manifest_per_peer.filter(|n| *n > 0).map(|cap| {
+                let loopback_cap = manifest_loopback_peer.filter(|n| *n > 0).unwrap_or(cap);
+                Arc::new(PeerCount { cap, loopback_cap, open: Default::default() })
+            }),
             shutdown: tokio::sync::watch::Sender::new(false),
             devices,
             recorder,
             tracer,
+            in_process: false,
+            mcp_in_flight: Mutex::new(HashMap::new()),
+            hygiene,
+            tool_slots,
+            host_check,
+            call_log,
+            stuck,
         })
+    }
+
+    /// The JSONL audit log of agent-surface calls (disabled when no path is set).
+    pub fn call_log_arc(&self) -> Arc<crate::audit::CallLog> {
+        self.call_log.clone()
+    }
+
+    /// Tool bodies past their timeout still holding a slot (decision D3).
+    pub fn stuck(&self) -> &Arc<crate::surface::Stuck> {
+        &self.stuck
+    }
+
+    pub fn call_log(&self) -> &crate::audit::CallLog {
+        &self.call_log
+    }
+
+    /// Whether the server checks `Host` (a loopback bind of a tool server, or
+    /// of an app with `allowed_hosts`).
+    pub fn host_check(&self) -> bool {
+        self.host_check
+    }
+
+    /// What agent-surface output is cleaned of: declared secrets and credential shapes.
+    pub fn hygiene(&self) -> &crate::hygiene::Hygiene {
+        &self.hygiene
+    }
+
+    /// A slot for one tool call on the agent surfaces, or `None` when all
+    /// `server.max_concurrent` are taken (WC717). Always granted when uncapped.
+    pub fn tool_slot(&self) -> Option<Option<tokio::sync::OwnedSemaphorePermit>> {
+        match &self.tool_slots {
+            None => Some(None),
+            Some(sem) => sem.clone().try_acquire_owned().ok().map(Some),
+        }
+    }
+
+    /// MCP calls over HTTP that their (authenticated) caller may cancel.
+    pub fn mcp_in_flight(&self) -> &McpInFlight {
+        &self.mcp_in_flight
+    }
+
+    /// This app, for an in-process surface: halted for good (a release does
+    /// nothing), so actuators refuse everywhere in it, nested calls included.
+    pub fn into_in_process(mut self) -> Self {
+        self.in_process = true;
+        *self.halt.lock().unwrap_or_else(|p| p.into_inner()) = Some(serde_json::json!({
+            "reason": IN_PROCESS_HALT, "by": "in-process", "since_unix": 0, "permanent": true,
+        }));
+        self
+    }
+
+    /// Whether this app was built for an in-process surface.
+    pub fn is_in_process(&self) -> bool {
+        self.in_process
     }
 
     /// Claim a place for a new connection, or `None` when `max_connections`
     /// are already open.
+    /// A place for one more connection from `ip`, or `None` when that peer
+    /// already holds `max_connections_per_peer`. Always granted when uncapped.
+    pub fn admit_peer(&self, ip: std::net::IpAddr) -> Option<PeerSlot> {
+        match &self.peers {
+            None => Some(PeerSlot(None)),
+            Some(count) => count.admit(ip),
+        }
+    }
+
     pub fn admit_connection(&self) -> Option<ConnectionSlot> {
         match &self.connections {
             None => Some(ConnectionSlot(None)),
@@ -503,6 +742,11 @@ impl App {
 
     /// Release the emergency stop. Returns whether it was engaged.
     pub fn release(&self, by: &Principal) -> bool {
+        if self.in_process {
+            // Nobody in this process could halt it again.
+            tracing::warn!(by = %by.id, "refused to release an in-process app: {IN_PROCESS_HALT}");
+            return false;
+        }
         let was = self.halt.lock().unwrap_or_else(|p| p.into_inner()).take();
         if was.is_some() {
             tracing::warn!(by = %by.id, "actuators released");
@@ -953,20 +1197,23 @@ impl App {
                 WebCortexResponse::json(200, &value)
             }
             Err(e) => {
-                let code = if e.contains("token budget") {
-                    "WC402"
-                } else {
-                    // A flow says which of its own failures this is; any
-                    // other code in the text belongs to a step, and the
-                    // flow's failure is that a step failed.
-                    crate::errors::code_in(&e).filter(|c| matches!(*c, "WC321" | "WC322")).unwrap_or("WC315")
+                // A flow says which of its own failures this is: no list to
+                // fan out over or a critic with no verdict (500), or a
+                // classifier that refused or would not call `choose` (502).
+                // Any other code in the text belongs to a step, and the
+                // flow's failure is that a step failed.
+                let (status, code) = match crate::errors::code_in(&e) {
+                    _ if e.contains("token budget") => (500, "WC402"),
+                    Some(c @ ("WC321" | "WC322")) => (500, c),
+                    Some(c @ ("WC328" | "WC329")) => (502, c),
+                    _ => (500, "WC315"),
                 };
                 if let Some(span) = &span {
                     self.tracer.end(span, crate::trace::SpanStatus::Error, Some(code), vec![
                         ("webcortex.flow.name", serde_json::json!(def.name)),
                     ]);
                 }
-                WebCortexResponse::coded(500, code, e)
+                WebCortexResponse::coded(status, code, e)
             }
         };
         trace_header(&mut res, span.as_ref(), req.depth);
@@ -1029,7 +1276,9 @@ impl App {
         let budget = req
             .budget
             .clone()
-            .unwrap_or_else(|| SharedBudget::new(format!("behaviour:{}", def.name), def.token_budget));
+            .unwrap_or_else(|| {
+                SharedBudget::with_limits(format!("behaviour:{}", def.name), def.token_budget, def.max_tool_calls, def.max_seconds)
+            });
         let span = self.span_for(&req, "behaviour", &format!("behaviour {}", def.name));
         // Ended here whichever way the behaviour ends, including a request
         // timeout that drops this future mid-run.
@@ -1186,6 +1435,9 @@ impl App {
             Err(e) => return Ok(WebCortexResponse::coded(400, "WC313", e)),
         };
 
+        // A surface caller that asked for progress (MCP progressToken) hears
+        // about each step of a run it started at the edge, never a nested one.
+        let progress = if req.depth == 0 { crate::surface::current_progress() } else { None };
         let opts = RunOptions {
             depth: req.depth,
             budget: req.budget.clone(),
@@ -1193,6 +1445,7 @@ impl App {
             reset_session,
             images,
             events: None,
+            progress,
             traceparent: if req.trace.is_none() { req.headers.get("traceparent").cloned() } else { None },
             trace: req.trace.clone(),
         };
@@ -1264,12 +1517,13 @@ impl App {
 
         let method = reqwest::Method::from_bytes(req.method.as_bytes())
             .map_err(|e| format!("bad method: {e}"))?;
-        let mut builder = self
-            .proxy_client
-            .request(method, &url)
-            .timeout(Duration::from_millis(up.timeout_ms));
+        let client = self.proxy_clients.get(upstream_name).unwrap_or(&self.proxy_client);
+        let mut builder = client.request(method, &url).timeout(Duration::from_millis(up.timeout_ms));
 
         for (k, v) in &up.headers {
+            builder = builder.header(k, v);
+        }
+        for (k, v) in self.upstream_secret_headers.get(upstream_name).into_iter().flatten() {
             builder = builder.header(k, v);
         }
         if let Some(tok) = self.upstream_tokens.get(upstream_name) {
@@ -1291,14 +1545,24 @@ impl App {
             builder = builder.body(req.body.clone());
         }
 
-        let res = builder
-            .send()
-            .await
-            .map_err(|e| {
+        let res = match builder.send().await {
+            Ok(res) => res,
+            Err(e) => {
                 // The error names the upstream URL; that stays in the log.
                 tracing::warn!(upstream = %upstream_name, error = %e, "upstream request failed");
-                format!("upstream {upstream_name} failed: {}", e.without_url())
-            })?;
+                // A tool server's resolver refused the address (WC702): a
+                // refusal, answered as one, not an upstream failure.
+                let mut source = std::error::Error::source(&e);
+                while let Some(s) = source {
+                    let text = s.to_string();
+                    if let Some(at) = text.find("WC702: ") {
+                        return Ok(WebCortexResponse::coded(403, "WC702", text[at + 7..].to_string()));
+                    }
+                    source = s.source();
+                }
+                return Err(format!("upstream {upstream_name} failed: {}", e.without_url()));
+            }
+        };
 
         let status = res.status().as_u16();
         let content_type = res
@@ -1465,12 +1729,33 @@ impl App {
             .tools_by_name
             .get(tool_name)
             .ok_or_else(|| format!("unknown tool {tool_name:?}"))?;
+        // Every call inside a request tree (a flow step, an agent's tool call,
+        // a behaviour's ctx.call) is taken from the tree's allowance here, in
+        // one place, before it runs: a fan-out of fan-outs stops at the
+        // limit, and no worker starts after the tree's time is up.
+        if let Some(budget) = &budget {
+            budget.charge_call()?;
+        }
         let route = self
             .routes_by_id
             .get(&route_id)
             .ok_or("tool points at an unknown route")?;
 
         let obj = args.as_object().cloned().unwrap_or_default();
+
+        // A proxy tool takes the arguments it declares and nothing else: an
+        // undeclared one used to become an upstream query parameter, sent with
+        // the server's own credential (review round 1: `user_id=someone-else`).
+        if let Op::Proxy { .. } = &route.op
+            && let Some(unknown) = undeclared_argument(route, &obj)
+        {
+            let res = WebCortexResponse::coded(
+                422,
+                "WC206",
+                format!("unknown argument {unknown:?}: {tool_name} takes only the arguments its schema declares"),
+            );
+            return Err(format!("tool {tool_name} failed with {}: {}", res.status, String::from_utf8_lossy(&res.body)));
+        }
 
         let mut path_params = std::collections::BTreeMap::new();
         for seg in route.path.split('/') {
@@ -1865,8 +2150,29 @@ fn anonymous_principal_refused() -> WebCortexResponse {
 /// decoding, and again on the raw text, so a doubly-encoded payload cannot slip
 /// through whichever layer decoded only once.
 fn is_traversal(value: &str) -> bool {
-    let decoded = percent_decode_twice(value);
-    for candidate in [value, decoded.as_str()] {
+    // The shared core's `_segment` rule (review rounds 1 and 2, D5/G4): decoded up to four times
+    // (percent and IIS-style %uXXXX), NFKC-normalised, invisible characters removed, then no part
+    // between slashes may be a dot segment: nothing but dots and blanks once a server trims them
+    // (".", "..", "...", ".. ", ". ."). A control character, a "/" or a "\\" anywhere is refused
+    // outright (Python encodes the slash; Rust keeps a value one segment by refusing it).
+    use unicode_normalization::UnicodeNormalization as _;
+    if value.chars().any(|c| c.is_control()) {
+        return true;
+    }
+    let mut decoded = value.to_string();
+    for _ in 0..4 {
+        decoded = percent_u_decode(&crate::http::percent_decode(&decoded, false));
+    }
+    if decoded.chars().any(|c| c.is_control()) {
+        return true;
+    }
+    let normal: String = decoded.nfkc().collect();
+    let visible = crate::hygiene::strip_invisible(&normal).into_owned();
+    let dot_segment = |part: &str| {
+        let part = part.split(';').next().unwrap_or("");
+        part.contains('.') && part.chars().all(|c| c == '.' || c == ' ' || c == '\t')
+    };
+    for candidate in [value, decoded.as_str(), visible.as_str()] {
         if candidate.contains("..")
             || candidate.contains('/')
             || candidate.contains('\\')
@@ -1875,12 +2181,49 @@ fn is_traversal(value: &str) -> bool {
             return true;
         }
     }
-    false
+    visible.split(['/', '\\']).any(dot_segment)
 }
 
-fn percent_decode_twice(s: &str) -> String {
-    use crate::http::percent_decode;
-    percent_decode(&percent_decode(s, false), false)
+/// IIS-style `%uXXXX` escapes decoded (a server that understands them would see the character).
+fn percent_u_decode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find("%u").or_else(|| rest.find("%U")) {
+        out.push_str(&rest[..at]);
+        let hex = rest.get(at + 2..at + 6).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
+        match hex.and_then(|h| u32::from_str_radix(h, 16).ok()).and_then(char::from_u32) {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[at + 6..];
+            }
+            None => {
+                out.push_str(&rest[at..at + 2]);
+                rest = &rest[at + 2..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn undeclared_argument(route: &crate::manifest::Route, args: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    let schema = route.input_schema.as_ref();
+    if schema.and_then(|s| s.get("additionalProperties")).and_then(|a| a.as_bool()) == Some(true) {
+        return None;
+    }
+    let body_less = route.method == "GET" || route.method == "DELETE" || route.method == "HEAD";
+    if schema.is_none() && !body_less {
+        return None;
+    }
+    let declared = |k: &str| {
+        route.path.split('/').any(|seg| {
+            seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')).map(|n| n.trim_start_matches('*')) == Some(k)
+        }) || schema
+            .and_then(|s| s.get("properties"))
+            .and_then(|p| p.as_object())
+            .is_some_and(|p| p.contains_key(k))
+    };
+    args.keys().find(|k| !declared(k)).cloned()
 }
 
 fn json_to_path_string(v: &serde_json::Value) -> String {
@@ -1894,7 +2237,21 @@ fn json_to_path_string(v: &serde_json::Value) -> String {
 /// everything outside RFC 3986 `pchar`, plus `;` (a path-parameter delimiter
 /// to some servers). `?`, `#` and `/` above all — a decoded `%3F` substituted
 /// raw would start a query on the upstream, and a `/` would add a segment.
+/// `@`, `:` and `=` too, as Python's `quote(value, safe="")` does (the shared
+/// vectors' `path_vars`), so both frameworks send the same bytes.
 const PATH_SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+    .add(b'@')
+    .add(b':')
+    .add(b'=')
+    .add(b'&')
+    .add(b'+')
+    .add(b',')
+    .add(b'$')
+    .add(b'!')
+    .add(b'\'')
+    .add(b'(')
+    .add(b')')
+    .add(b'*')
     .add(b' ')
     .add(b'"')
     .add(b'#')
@@ -1914,8 +2271,8 @@ const PATH_SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
     .add(b'}');
 
 /// Fill a route template's `{name}` segments with values, each encoded so it
-/// stays exactly one path segment.
-fn substitute_path(
+/// stays exactly one path segment (a value of "." or ".." too).
+pub fn substitute_path(
     template: &str,
     params: &std::collections::BTreeMap<String, String>,
 ) -> String {
@@ -1932,7 +2289,13 @@ fn substitute_path(
         {
             Some(name) => {
                 let value = params.get(name).map(|s| s.as_str()).unwrap_or("");
-                out.extend(percent_encoding::utf8_percent_encode(value, PATH_SEGMENT));
+                // "." and ".." are dot segments a URL resolver would collapse
+                // (2.11: found by the proxy-segment property): encode them.
+                match value {
+                    "." => out.push_str("%2E"),
+                    ".." => out.push_str("%2E%2E"),
+                    _ => out.extend(percent_encoding::utf8_percent_encode(value, PATH_SEGMENT)),
+                }
             }
             None => out.push_str(seg),
         }
@@ -1943,20 +2306,115 @@ fn substitute_path(
     out
 }
 
+/// The environment variables holding model provider keys this app reads: the
+/// built-in Anthropic and OpenAI ones, and every declared provider's.
+pub fn model_key_envs(models: &crate::manifest::ModelsConfig) -> Vec<String> {
+    let mut out = vec!["ANTHROPIC_API_KEY".to_string(), "OPENAI_API_KEY".to_string()];
+    for def in models.providers.values() {
+        if let Some(env) = &def.api_key_env
+            && !out.contains(env)
+        {
+            out.push(env.clone());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
     #[test]
+    fn a_peer_holds_at_most_its_cap_and_gets_places_back() {
+        // Review round 2 (J1): one peer's connections can't take another's.
+        let count = Arc::new(PeerCount { cap: 2, loopback_cap: 2, open: Default::default() });
+        let admit = |ip: &str| count.admit(ip.parse().unwrap());
+        let a = admit("127.0.0.1").unwrap();
+        let _b = admit("::ffff:127.0.0.1").expect("the same peer, written as IPv6");
+        assert!(admit("127.0.0.1").is_none(), "the third from one peer is refused");
+        assert!(admit("::1").is_some(), "another peer is not");
+        drop(a);
+        assert!(admit("127.0.0.1").is_some(), "a place comes back when a connection ends");
+    }
+
+    #[test]
+    fn ipv6_peers_are_counted_by_their_64() {
+        // Review round 3 (K1): an IPv6 host holds a whole /64, so one peer is one /64.
+        let count = Arc::new(PeerCount { cap: 2, loopback_cap: 2, open: Default::default() });
+        let admit = |ip: &str| count.admit(ip.parse().unwrap());
+        let _a = admit("2001:db8:1:2::1").unwrap();
+        let _b = admit("2001:db8:1:2:ffff::9").expect("same /64, second place");
+        assert!(admit("2001:db8:1:2:abcd::1").is_none(), "a third address in the same /64 is the same peer");
+        assert!(admit("2001:db8:1:3::1").is_some(), "the next /64 is another peer");
+    }
+
+    #[test]
+    fn the_shared_path_vars_vectors_hold() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/agent_security_vectors.json");
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for value in v["path_vars"]["refused"].as_array().unwrap() {
+            let value = value.as_str().unwrap();
+            assert!(value.is_empty() || is_traversal(value), "{value:?} is not refused");
+        }
+        // Encoded the same way, or refused (Rust refuses a "/" in a value outright).
+        for pair in v["path_vars"]["encoded"].as_array().unwrap() {
+            let value = json_to_path_string(&pair[0]);
+            let (value, want) = (value.as_str(), pair[1].as_str().unwrap());
+            if !is_traversal(value) {
+                let params = std::collections::BTreeMap::from([("p".to_string(), value.to_string())]);
+                assert_eq!(substitute_path("/{p}", &params), format!("/{want}"), "{value:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn dot_values_are_traversal() {
+        // Review round 1: "." (raw or %2E) reached the upstream as a dot segment.
+        for v in [".", "%2e", "%2E", "%252e", "..", "%2e%2e", "a/b"] {
+            assert!(is_traversal(v), "{v}");
+        }
+        // Review round 2 (G4): dots and spaces only, once invisible characters are gone.
+        for v in [". ", ". .", ".%20", "%2e%20", ".\u{ad}", "\u{200b}.", ".\u{fe0f}", ".. ", "...", "..%20"] {
+            assert!(is_traversal(v), "{v:?}");
+        }
+        for v in ["7", ".x", "x.", "a.b", "..."] {
+            assert_eq!(is_traversal(v), v.contains(".."), "{v}");
+        }
+    }
+
+    #[test]
+    fn a_proxy_route_takes_only_declared_arguments() {
+        let route = |method: &str, schema: Option<serde_json::Value>| crate::manifest::Route {
+            method: method.into(),
+            path: "/items/{id}".into(),
+            input_schema: schema,
+            ..serde_json::from_value(json!({"id": 0, "method": "GET", "path": "/x", "op": {"kind": "proxy", "upstream": "u"}}))
+                .unwrap()
+        };
+        let args = |v: serde_json::Value| v.as_object().cloned().unwrap();
+        let get = route("GET", None);
+        assert_eq!(undeclared_argument(&get, &args(json!({"id": "7"}))), None);
+        assert_eq!(undeclared_argument(&get, &args(json!({"id": "7", "user_id": "x"}))), Some("user_id".into()));
+        let declared = route("GET", Some(json!({"properties": {"id": {}, "limit": {}}})));
+        assert_eq!(undeclared_argument(&declared, &args(json!({"id": "7", "limit": 5}))), None);
+        assert_eq!(undeclared_argument(&declared, &args(json!({"id": "7", "x": 1}))), Some("x".into()));
+        let open = route("GET", Some(json!({"properties": {}, "additionalProperties": true})));
+        assert_eq!(undeclared_argument(&open, &args(json!({"anything": 1}))), None);
+        // A body-carrying proxy with no schema forwards its arguments as the body, as declared.
+        assert_eq!(undeclared_argument(&route("POST", None), &args(json!({"title": "x"}))), None);
+    }
+
+    #[test]
     fn a_substituted_value_stays_one_path_segment() {
         let mut params = std::collections::BTreeMap::new();
         params.insert("slug".to_string(), "x?admin=1#frag".to_string());
-        assert_eq!(substitute_path("/echo/{slug}", &params), "/echo/x%3Fadmin=1%23frag");
+        assert_eq!(substitute_path("/echo/{slug}", &params), "/echo/x%3Fadmin%3D1%23frag");
         params.insert("slug".to_string(), "a/b c;d%".to_string());
         assert_eq!(substitute_path("/echo/{slug}", &params), "/echo/a%2Fb%20c%3Bd%25");
         params.insert("slug".to_string(), "Frank-Herbert_1.0~:@".to_string());
-        assert_eq!(substitute_path("/echo/{slug}", &params), "/echo/Frank-Herbert_1.0~:@");
+        // RFC 3986 unreserved characters stay; the rest is encoded as Python's quote(safe="").
+        assert_eq!(substitute_path("/echo/{slug}", &params), "/echo/Frank-Herbert_1.0~%3A%40");
     }
 
     #[test]

@@ -22,6 +22,7 @@
 //! | `WC4xx` | budgets and limits |
 //! | `WC5xx` | devices, actuators and the emergency stop |
 //! | `WC6xx` | authentication and security |
+//! | `WC7xx` | tool servers: the guard, serving, installing and the `check` lints |
 
 use serde_json::{Value, json};
 
@@ -31,7 +32,7 @@ pub struct ErrorInfo {
     pub code: &'static str,
     /// A short name, stable enough to show as a heading.
     pub title: &'static str,
-    /// `internal | config | http | agent | limits | devices | auth`
+    /// `internal | config | http | agent | limits | devices | auth | guard`
     pub category: &'static str,
     /// The HTTP status this failure is answered with, when it is an HTTP failure.
     pub status: Option<u16>,
@@ -74,8 +75,14 @@ pub static CATALOGUE: &[ErrorInfo] = &[
        "A configured directory or database path does not exist. Create it or correct the path."),
     e!("WC108", "config", None, "Running app not reachable",
        "Nothing answered at the app's address. Start it with `webcortex dev`, or point the command at it with --url or WEBCORTEX_HOST/WEBCORTEX_PORT."),
+    e!("WC109", "config", None, "Client config not written",
+       "`webcortex mcp install` could not write the MCP client's config file. The message names the file; check it is writable and valid JSON or TOML, or run `webcortex mcp config` and add the entry by hand."),
+    e!("WC110", "config", None, "Command-line usage",
+       "The command, a flag or an argument was not understood. `<prog> --help` lists the commands and `<prog> <tool> --help` a tool's flags; the message suggests the closest match."),
 
     // ---- WC2xx routing and HTTP -----------------------------------------
+    e!("WC111", "config", None, "Model endpoint refused",
+       "A model provider's base URL is not https:// and is not this machine, and an API key would be sent to it in plaintext (or the URL is not http(s) at all). Use https://; http:// is accepted for localhost, 127.0.0.1 and ::1. For a declared provider on a network you trust, pass allow_insecure=True to app.provider(...)."),
     e!("WC200", "http", None, "Request failed",
        "The handler answered with an error status and no more specific code. Read the message; a handler can raise HTTPError(status, message, code=..., hint=...) to say more."),
     e!("WC201", "http", Some(404), "No such route",
@@ -116,6 +123,10 @@ pub static CATALOGUE: &[ErrorInfo] = &[
        "The server already holds max_connections open connections (10,000 by default), WebSockets included. Retry shortly, close idle connections, or raise max_connections on WebCortex(...)."),
     e!("WC219", "http", Some(404), "Trace not found",
        "No trace with that id is held. Traces are kept in memory, newest first, up to app.tracing(keep=...) and not across a restart; GET /_webcortex/traces (or `webcortex trace`) lists the ones there are, and \"latest\" names the newest."),
+    e!("WC220", "http", Some(400), "Unsupported MCP protocol version",
+       "The client asked for an MCP revision this server does not speak. The error's data lists the supported revisions: 2026-07-28 per request, or the initialize handshake for 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05."),
+    e!("WC221", "http", Some(400), "MCP header mismatch",
+       "An MCP 2026-07-28 request over HTTP must send MCP-Protocol-Version, Mcp-Method and (for tools/call, resources/read and prompts/get) Mcp-Name headers equal to the body's values. Use an MCP client library, or send the headers it would."),
 
     // ---- WC3xx agents and providers -------------------------------------
     e!("WC300", "agent", Some(502), "Agent run failed",
@@ -164,6 +175,16 @@ pub static CATALOGUE: &[ErrorInfo] = &[
        "A map flow found no list where it looked, or a list longer than its max_items. over= names where the list is (\"$.topics\" in the plan's output, \"$input.items\" in the flow's input); without it the value itself must be a list or hold one under \"items\". Give a planner agent an output= type so its list is a real list, and raise max_items if the list is meant to be that long."),
     e!("WC322", "agent", Some(500), "Critic gave no verdict",
        "A refine flow's critic must answer an object with a boolean \"passed\" (\"pass\" is read too) and, when it is false, a \"feedback\" string. Give a critic agent an output= type with those two fields, or return that object from the critic's handler."),
+    e!("WC326", "agent", Some(500), "Tool result does not match its output schema",
+       "The tool returned a value its declared output schema does not allow, so the value was not sent (MCP requires structured results to conform). Fix the handler or its return annotation, or turn checking off with app.mcp(output_schemas=False)."),
+    e!("WC327", "agent", None, "Confirmation required",
+       "The tool may destroy something and this run cannot ask (no terminal). Pass --yes to run it, or --dry-run to see what it would do. Declare destructive=False on a tool that only adds or reads."),
+    e!("WC328", "agent", Some(502), "Model refused",
+       "The model declined the request (Anthropic stop_reason \"refusal\"); the step's error names the policy category, and nothing it produced was used. Reword the request, or retry on another model: on the Claude API, betas=[\"server-side-fallback-2026-07-01\"] with options={\"fallbacks\": \"default\"} lets the API retry on a recommended model. A reasoning_extraction refusal means a prompt or schema asks the model to write out its reasoning; ask for a short explanation instead."),
+    e!("WC329", "agent", Some(502), "Model did not call the required tool",
+       "Structured output needs the answer as a tool call. This model does not accept a forced tool_choice, so it was asked with tool_choice auto and an instruction, answered in text, was asked once more, and answered in text again. Say in the system prompt that the answer goes through the tool, simplify the schema, or use a model that accepts forced tool use."),
+    e!("WC330", "agent", None, "Response filled the context window",
+       "The model stopped because the conversation filled its context window (model_context_window_exceeded), before max_tokens; no tool call in that response was run. Send less: set context_window= so older turns are compacted, lower tool_result_limit, or start a new session."),
 
     // ---- WC4xx budgets and limits ---------------------------------------
     e!("WC401", "limits", Some(429), "Rate limited",
@@ -180,6 +201,10 @@ pub static CATALOGUE: &[ErrorInfo] = &[
        "A handler, behaviour or tool returned a generator (or other lazy iterable) that went past WEBCORTEX_MAX_RESULT_ITEMS (default 100000) or WEBCORTEX_MAX_RESULT_BYTES (default 64 MiB). A response is sent whole, so return a bounded result: page it, or raise the limits."),
 
     // ---- WC5xx devices and actuators ------------------------------------
+    e!("WC407", "limits", None, "Tool-call limit reached",
+       "The request tree used its max_tool_calls: every flow step, agent tool call, handoff and behaviour ctx.call in one tree counts, together (default 2000, set by the tree's root as token_budget is). Raise max_tool_calls on the flow, agent or behaviour that starts the tree, lower a map's max_items, or check for agents passing a conversation back and forth."),
+    e!("WC408", "limits", None, "Time limit reached",
+       "The request tree ran past its max_seconds, so no further model call or tool call was started; what finished is returned. Raise max_seconds on the flow, agent or behaviour that starts the tree, or lower a map's max_items or concurrency."),
     e!("WC501", "devices", Some(404), "Unknown device",
        "No device has that name. Declare it with app.camera(name) or app.sensor(name); GET /_webcortex/devices lists them."),
     e!("WC502", "devices", Some(423), "Actuators halted",
@@ -192,6 +217,8 @@ pub static CATALOGUE: &[ErrorInfo] = &[
        "The frame is not a PNG/JPEG/GIF/WebP, is over max_frame_bytes, or the telemetry is not a JSON body (a body that is not JSON at all is answered 400; the rest 422)."),
     e!("WC506", "devices", Some(502), "Camera unreachable",
        "A pulled IP camera did not answer with a snapshot. Check its URL, its bearer_env, and that it is reachable from the server."),
+    e!("WC507", "devices", Some(423), "Actuators run only in the served app",
+       "This process (stdio MCP, the in-process CLI or a test client) has no emergency stop anyone could reach, so actuator tools are refused here. Call the served app instead: --url, or MCP over HTTP."),
 
     // ---- WC6xx authentication and security ------------------------------
     e!("WC601", "auth", Some(401), "Authentication required",
@@ -214,6 +241,88 @@ pub static CATALOGUE: &[ErrorInfo] = &[
        "The app's own code answered 401 (for example a wrong password at login); its message says why. WebCortex's own credential checks answer WC601, WC603 or WC604 instead."),
     e!("WC610", "auth", Some(403), "Forbidden (raised by the app)",
        "The app's own code refused this caller with 403; its message says why. A missing WebCortex scope answers WC602 and a cross-origin refusal WC605 instead."),
+
+    // ---- WC7xx tool servers: the guard, serving, installing, lints ------
+    e!("WC700", "guard", Some(403), "Capability not declared",
+       "A tool used something its server does not declare. Declare it (app.upstream, app.files, app.program or app.secret) and use that handle; `<prog> manifest` lists what is declared."),
+    e!("WC701", "guard", Some(403), "Origin not allowed",
+       "The URL's scheme, host or port is not a declared upstream, or the URL is malformed (user info, a backslash, an IPv4 shorthand such as 0x7f.1). Declare the API with app.upstream(name, \"https://host\") and call it through that handle."),
+    e!("WC702", "guard", Some(403), "Address refused",
+       "The host is, or resolves to, a loopback, private, link-local or cloud-metadata address. For a local service pass allow_private=True to app.upstream(...); metadata addresses are never reachable."),
+    e!("WC703", "guard", Some(403), "Redirect refused",
+       "The upstream answered with a redirect, which is not followed (or it left the declared origins, or went from https to http). Point the upstream at the final URL, or pass redirects=N to app.upstream(...)."),
+    e!("WC706", "guard", Some(502), "Upstream answered an error",
+       "The upstream API answered with an error status; the message names it. 401/403: check the secret it is called with; 404: the record does not exist; 429: retry after retry_after seconds; 5xx: the upstream failed."),
+    e!("WC707", "guard", Some(403), "Path refused",
+       "Give a file name relative to the root: no '..', no absolute path, no drive letter, stream, '~' or reserved device name (CON, NUL)."),
+    e!("WC708", "guard", Some(403), "Link or special file refused",
+       "Symbolic links, FIFOs, devices and other mounts are refused under a root. Declare the root with symlinks=True to follow links that stay inside it."),
+    e!("WC709", "guard", Some(413), "File too large",
+       "The file is over the root's max_bytes (1 MiB by default). Read a smaller file, or raise max_bytes on app.files(...)."),
+    e!("WC710", "guard", Some(403), "Root is read-only",
+       "The root was declared without write=True, so nothing under it can be written. Declare it with app.files(name, path, write=True) if the tool should write."),
+    e!("WC711", "guard", Some(403), "Program not declared",
+       "Run programs through a declared handle, app.program(\"name\"), with a list of arguments. A command string (a shell) is never run; a value that starts with '-' goes after '--'."),
+    e!("WC712", "guard", Some(504), "Program timed out or wrote too much",
+       "The program ran past its timeout or wrote more than max_output bytes, and its process group was killed. Raise timeout= or max_output= on .run(...), or narrow what it does."),
+    e!("WC714", "guard", None, "Secret file permissions",
+       "The --env-file (or a secret file) is readable by group or others. Make it private: chmod 600 <file>."),
+    e!("WC716", "guard", Some(502), "Tool output too large",
+       "The tool's result is larger than its max_output (1 MiB by default). Page it or narrow the query; raise max_output on the tool, or set on_overflow=\"truncate\", if a large answer is intended."),
+    e!("WC717", "guard", Some(429), "Too many concurrent tool calls",
+       "The server is already running tool_max_concurrent calls (8 by default). Retry shortly; the error's retry_after says when."),
+    e!("WC719", "guard", Some(403), "Strict mode refused an action",
+       "A tool opened a connection, ran a program or wrote a file its server does not declare, and strict mode stopped it. Use the guard helper (app.upstream, app.files, app.program) or declare the capability. The tripwire is not a sandbox."),
+    e!("WC720", "guard", Some(404), "File not found",
+       "No file or directory by that name exists under the root. List the directory to see what is there."),
+    e!("WC721", "guard", Some(503), "Declared program not found",
+       "The declared program is not installed or not executable on this machine. Install it, or give its absolute path: app.program(name, path=...)."),
+    e!("WC722", "guard", Some(400), "Invalid value for a guard helper",
+       "A path variable, header or argument handed to a guard helper was empty, held a control character or NUL, or was not a str. Check the value the tool passes."),
+    e!("WC730", "guard", None, "HTTP on a non-loopback address needs a token",
+       "`mcp serve --http` was asked to listen beyond this machine without a bearer token. Pass --token-env VAR (a variable holding the token clients must send), or bind 127.0.0.1."),
+    e!("WC731", "guard", Some(403), "Host not allowed",
+       "The Host header does not name this machine (localhost, 127.0.0.1, [::1]) or a name in allowed_hosts=. A page that rebinds its own name to 127.0.0.1 sends its own Host, and is refused."),
+    e!("WC732", "guard", None, "Tool definitions changed",
+       "The server's tool definitions no longer match the pinned digest. Review what changed (`<prog> mcp verify`), then re-pin with `<prog> mcp pin --write` and install again."),
+    e!("WC733", "guard", None, "Install entry cannot be pinned",
+       "The command comes from a local or editable install, so the entry runs it by absolute path. Publish the package (or install a released version) for a pinned uvx or pipx entry."),
+    e!("WC734", "guard", None, "Install target refused",
+       "Refusing to write an MCP client config inside site-packages (or another installed location). Run the command from your project directory."),
+    e!("WC740", "guard", None, "Lint: a shell in a tool module",
+       "subprocess with shell=True, os.system or os.popen runs a command string through a shell. Declare the program (app.program) and pass a list of arguments."),
+    e!("WC741", "guard", None, "Lint: network call outside the guard",
+       "urllib, http.client, socket, requests, httpx, aiohttp or urllib3 used directly in a tool reaches any host. Declare the API with app.upstream(...) and call it through the handle, or mark the line `# guard: allow WC741 <reason>`."),
+    e!("WC742", "guard", None, "Lint: a parameter reaches a file path",
+       "A tool parameter flows into open(), Path(), os.path.join or shutil without a root, so '..' or an absolute path reads anywhere. Use app.files(...) and its read/write methods."),
+    e!("WC743", "guard", None, "Lint: SQL built from strings",
+       "An f-string, %-format, .format() or concatenation builds the SQL a tool runs. Pass values as parameters (`execute(sql, params)`)."),
+    e!("WC744", "guard", None, "Lint: code or object loading",
+       "eval, exec, compile, pickle.loads, marshal.loads or yaml.load without SafeLoader run or rebuild whatever the input says. Parse data with json, or yaml.safe_load."),
+    e!("WC745", "guard", None, "Lint: secret from os.environ, or a literal secret",
+       "Read secrets with app.secret(\"NAME\"), which registers the value for redaction and lists the name in the manifest; never write a credential in the source."),
+    e!("WC746", "guard", None, "Lint: stdout in a tool module",
+       "print() without file=, sys.stdout.write or os.write(1, ...) in a tool module. Over stdio, stdout is the protocol; log to stderr (logging) or return the data."),
+    e!("WC747", "guard", None, "Lint: instruction-like or invisible text",
+       "A description, title, schema text or instructions holds text a model may read as an instruction (\"ignore previous\", <system>) or characters a reader cannot see. Rewrite it as a plain description."),
+    e!("WC748", "guard", None, "Lint: a read-only tool that writes",
+       "A tool declared read_only=True calls a non-GET upstream method, a write root or a program. Drop read_only, or move the write into another tool."),
+    e!("WC749", "guard", None, "Lint: open_world does not match",
+       "A tool that calls an upstream should say open_world=True (its results come from outside), and one that says open_world=True should reach something outside."),
+    e!("WC750", "guard", None, "Lint: definitions lock missing or stale",
+       "tools.lock does not match the server's definitions. Review the change and run `<prog> mcp pin --write`."),
+    e!("WC751", "guard", None, "Lint: framework dependency not pinned",
+       "pyproject.toml depends on web-cortex-framework without an upper bound. Pin it, e.g. \"web-cortex-framework>=2.11,<2.12\", so a new release cannot change the server under its users."),
+    e!("WC752", "guard", None, "Lint: the caller's Authorization read in a tool",
+       "A tool reads the request's Authorization header, which is the MCP client's token for this server, not a credential for anything else (token passthrough). Call upstreams with their own secret: app.upstream(..., bearer=app.secret(\"NAME\"))."),
+    e!("WC753", "guard", None, "Lint: tool server with nothing declared",
+       "A ToolServer with strict mode off and no capabilities declared: nothing limits what its tools reach. Declare what it uses (app.upstream, app.files, app.program) and keep strict mode on."),
+    e!("WC754", "guard", None, "Tool server exposure or file permissions",
+       "doctor found the audit log or env file readable by others, or an HTTP endpoint with tools and no token. Make the files 0600, and serve HTTP with --token-env (or bind 127.0.0.1)."),
+    e!("WC755", "guard", None, "Lint: a tool argument reaches a program before \"--\"",
+       "A value a model chooses is passed to a declared program's run() with no \"--\" before it, so a value starting with \"-\" is read as an option (sort -o<file> writes a file). Put \"--\" before the model's arguments: sort.run(\"-f\", \"--\", name), or refuse values that start with \"-\". A declared shell or interpreter run with -c is flagged too."),
+    e!("WC756", "guard", None, "Lint: a tool file could not be checked",
+       "webcortex check could not parse this file (an expression nested too deeply for the parser), so none of its lints ran; Python cannot import such a file either. Split the deeply nested expression into steps."),
 ];
 
 /// The entry for a code.
@@ -369,7 +478,7 @@ mod tests {
                     files += 1;
                     let text = std::fs::read_to_string(&path).expect("source");
                     for (i, _) in text.match_indices("\"WC") {
-                        let code = &text[i + 1..(i + 6).min(text.len())];
+                        let Some(code) = text.get(i + 1..(i + 6).min(text.len())) else { continue };
                         if code.len() == 5 && code[2..].chars().all(|c| c.is_ascii_digit()) {
                             assert!(lookup(code).is_some(), "{code} used in {} is not catalogued", path.display());
                         }
@@ -396,6 +505,9 @@ mod tests {
         assert_eq!(classify_run_error("anthropic returned an unreadable body: eof"), "WC305");
         assert_eq!(classify_run_error("anthropic 529 Overloaded: overloaded"), "WC304");
         assert_eq!(classify_run_error("something odd"), "WC300");
+        let refused = crate::agent::provider::Refusal { category: Some("cyber".into()), explanation: None };
+        assert_eq!(classify_run_error(&refused.message("claude-x")), "WC328");
+        assert_eq!(classify_run_error(&crate::agent::provider::not_called_message("respond", "x")), "WC329");
     }
 
     #[test]

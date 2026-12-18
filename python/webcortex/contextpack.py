@@ -50,19 +50,19 @@ def camera() -> dict: return {"frame": Image.from_array(cam.read(), bgr=True)}  
 def move(joint: int, degrees: float) -> dict: ...   # refuses while halted (POST /_webcortex/halt)
 WebCortex(..., start_halted=True)   # boot with the e-stop engaged; `webcortex release` to arm
 
-# device hub (Rust; no Python per frame). Tools: <name>_snapshot (agent SEES the frame), <name>_telemetry, <name>_insights
+# device hub (Rust). Tools: <name>_snapshot, <name>_telemetry, <name>_insights
 app.camera("dock", description="...", source=None|"http://cam/snapshot.jpg", max_fps=30, ingest_scopes=[...], read_scopes=[...])
 app.sensor("line_temp", ingest_scopes=[...], read_scopes=[...])
 app.watch("dock_watch", device="dock", agent="inspector", input="Anything unsafe?", every=10, scopes=[...],
           max_runs_per_hour=60, webhook="https://other.system/hook")   # insight -> subscribers + webhook
-# routes: POST /devices/<n>/frames|telemetry, WS /devices/<n>/ws (in) and /stream (out), GET /devices/<n>/connect|view (browser pages)
-# agents over WebSocket: connect to the agent route, send {"input", "images"?}, receive {"type":"step"}… then {"type":"result"}
-# python client (stdlib): from webcortex.client import DeviceConnection, subscribe, AgentSocket
+# POST /devices/<n>/frames|telemetry, WS /devices/<n>/ws|stream; client: webcortex.client DeviceConnection, subscribe, AgentSocket
 
 # models: tiers and providers (prefix picks the wire format: ollama/, openai/, anthropic/, <provider>/)
-app.models(default="claude-opus-5", fast="claude-haiku-4-5-20251001", local="ollama/qwen3.5:9b")
+app.models_from_env()   # 2.11: default/fast from ANTHROPIC_API_KEY | OPENAI_API_KEY(+OPENAI_BASE_URL) | OPENROUTER_API_KEY | OLLAMA_HOST
+# keys go only to https:// or http://localhost (WC111); app.provider(..., allow_insecure=True) for a trusted network
+app.models(default="claude-opus-5-5", fast="claude-haiku-5-5", local="ollama/qwen3.5:9b")
 app.provider("groq", base_url="https://api.groq.com/openai/v1", api_key_env="GROQ_API_KEY")
-app.pricing("claude-opus-5", input_per_mtok=..., output_per_mtok=...)
+app.pricing("claude-opus-5-5", input_per_mtok=..., output_per_mtok=...)
 
 # context providers (resolved at run start; SQL may bind @principal)
 app.context("catalogue", sql="SELECT ...", max_chars=4000);  app.context("policy", data={...})
@@ -104,29 +104,25 @@ app.flow("answer", vote=["a", "a", "b"], judge="referee")   # no judge: pluralit
 app.flow("polish", refine="writer", critic="editor", max_rounds=3)
 app.swarm("support", agents=["triage", "billing"])   # peers
 
+# whole-tree limits set by the root (agent/flow/behaviour): token_budget, max_tool_calls=2000 (WC407), max_seconds (WC408)
+# your own SDK loop (2.11): same scopes/approval/audit/hygiene; gated tools never offered; destructive needs confirm=
+with app.agent_tools(scopes=["read"], read_only=True, allow=None, confirm=None, max_tool_calls=200) as tools:
+    tools.tool_schemas("anthropic" | "openai" | "mcp");  tools.execute_tool_calls(reply.content)   # -> tool_result blocks
+
 Rules the runtime enforces: agent/behaviour/flow scopes are intersected with the caller's;
 approval="required" tools suspend a run (resume via POST /_webcortex/approvals/{id});
 max_steps and token_budget are hard limits; nesting is capped at 8; every step is audited;
 actuator=True routes refuse with 423 while the emergency stop is engaged.
 CLI: webcortex check | security | tools | context | evolve "…" | typegen | openapi | sql | dev | halt | release | eval | trace
 
-# diagnosing (2.5): every error carries a stable code + hint
-# HTTP error body: {"error": {"status", "message", "code": "WC201", "hint"}}  (+ header x-webcortex-error)
-# agent run that did not complete: {"status": "failed|budget_exhausted|…", "code", "hint"}; failed steps carry "code"
-# raise HTTPError(409, "msg", code="WC214", hint="what to do") from a handler
-webcortex doctor [--online] [--json]     # keys present?, models resolve?, security, e-stop, budgets, port; exit 1 on fail
-webcortex status [--url U] [--json]      # live: requests/route, recent errors (code, route, request id), runs, spend, devices
-webcortex explain WC402 | --list         # what a code means and what to do; GET /_webcortex/errors
-# MCP (webcortex mcp-config): tools webcortex_status(section?) and webcortex_explain(code);
-# resources webcortex://status and webcortex://errors. Codes: WC1xx config, WC2xx HTTP,
-# WC3xx agents/providers, WC4xx budgets/limits, WC5xx devices/actuators, WC6xx auth.
-# Offline failure test: WEBCORTEX_FAKE_PROVIDER=1 and agent input "fail:anthropic 529: overloaded"
+# errors carry a code + hint: {"error": {"status", "message", "code": "WC201", "hint"}} (+ x-webcortex-error);
+# runs that did not complete: {"status", "code", "hint"}; raise HTTPError(409, "msg", code="WC214", hint="...")
+webcortex doctor [--online] | status [--url U] | explain WC402   # WC1 config 2 HTTP 3 agents 4 limits 5 devices 6 auth
+# MCP tools webcortex_status / webcortex_explain / webcortex_trace
+# offline: WEBCORTEX_FAKE_PROVIDER=1, agent input "fail:anthropic 529: overloaded"
 
-# traces (2.8): every agent/flow/behaviour run is a span tree (run > model calls with tokens > tool calls > nested runs)
-# run result "trace_id" + response header x-webcortex-trace; an incoming W3C traceparent header is joined
-webcortex trace [ID|latest] [--json]     # GET /_webcortex/traces, /traces/{id}; MCP tool webcortex_trace(trace_id?)
-app.tracing(otlp_endpoint="http://collector:4318", otlp_headers_env="OTLP_HEADERS", keep=200)   # OTLP/HTTP JSON export
-# spans hold names, timings, token counts and codes; never prompts, arguments or results
+# traces: run "trace_id" + header x-webcortex-trace; webcortex trace [ID|latest]; spans never hold prompts or results
+app.tracing(otlp_endpoint="http://collector:4318", otlp_headers_env="OTLP_HEADERS", keep=200)
 
 # evals (2.8): regression tests for agent behaviour, run in-process (no port)
 app.eval("refund_goes_to_billing", target="front_desk", input="I was charged twice", scopes=[...],
@@ -134,8 +130,7 @@ app.eval("refund_goes_to_billing", target="front_desk", input="I was charged twi
 # expect keys: status http_status code output_contains output_not_contains output_matches data tools_called
 #   tools_not_called path max_steps max_tokens max_model_calls;  check=lambda result: ...
 webcortex eval [--record | --replay | --live] [--only NAME] [--json]   # exit 1 when any fails
-# --record writes evals/<name>.json (the model's responses); after that the eval replays them: no key, no tokens,
-# tools still run for real. Changing an agent's system prompt, model, tools or options makes its cassette stale (WC319).
+# --record writes evals/<name>.json; replays need no key or tokens; a changed agent makes it stale (WC319)
 """
 
 
@@ -207,6 +202,20 @@ def build(app: Any) -> str:
         args = _args(r.get("input_schema"))
         gate = " [approval required]" if r.get("approval") == "required" else ""
         add(f"- `{name}({args})` — {desc}{gate}")
+    add("")
+
+    # --- Agent surfaces ---------------------------------------------------
+    add("## Agent surfaces")
+    add(f"- `webcortex mcp serve api.py --stdio`, or HTTP `{app.control_prefix}/mcp` (key needs `webcortex:mcp`); "
+        "`webcortex cli api.py <tool> --flag value` (JSON off a terminal; exit 5 needs --yes, 9 approval).")
+    needs_yes = [t["tool"]["name"] or _derive_tool_name(t["method"], t["path"]) for t in tools
+                 if not t["tool"].get("read_only") and t["tool"].get("destructive") is not False]
+    if needs_yes:
+        shown = ", ".join(needs_yes[:8]) + (f" +{len(needs_yes) - 8}" if len(needs_yes) > 8 else "")
+        add(f"- Need --yes: {shown}")
+    extras = [r["uri"] for r in m.get("mcp_resources") or []] + [p["name"] + "()" for p in m.get("mcp_prompts") or []]
+    if extras:
+        add("- Resources/prompts: " + ", ".join(extras))
     add("")
 
     # --- Agents ---------------------------------------------------------

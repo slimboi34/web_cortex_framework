@@ -1,105 +1,281 @@
-//! Model Context Protocol server, served over Streamable HTTP JSON-RPC.
+//! Model Context Protocol server.
 //!
 //! This is the feature that earns the "for AI agents" framing. Any route marked
 //! `tool=True` is callable by any MCP client the moment the server boots — no
-//! separate tool server, no hand-maintained schema, no drift. Tool calls land on
-//! `App::dispatch` in-process, so an agent pays a function call rather than a
-//! loopback HTTP round trip.
+//! separate tool server, no hand-maintained schema, no drift. Tool calls go
+//! through [`crate::surface`] to `App::dispatch` in-process, so an agent pays a
+//! function call rather than a loopback HTTP round trip, and meets the same
+//! scopes, approval gates and emergency stop as any other caller.
+//!
+//! Two eras are served on one endpoint, decided per message (see [`era`]):
+//! the stateless 2026-07-28 form and the `initialize` handshake of 2025-11-25,
+//! 2025-06-18, 2025-03-26 and 2024-11-05. Transports: Streamable HTTP
+//! (`server.rs`) and stdio (`webcortex-py`), both through [`process`].
+//!
+//! Not implemented, on purpose: sampling, roots, elicitation, the tasks
+//! extension, completion, subscriptions, the old HTTP+SSE transport and MCP
+//! logging (deprecated in 2026-07-28; logs go to stderr or OTLP).
+
+pub mod era;
+mod page;
+pub mod prompts;
+pub mod resources;
+pub mod stdio;
+pub mod tools;
 
 use crate::app::App;
 use crate::auth::Principal;
 use crate::http::WebCortexResponse;
+use crate::surface::{ProgressSink, Surface};
+use era::Era;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
-/// The MCP revision this server implements.
-pub const PROTOCOL_VERSION: &str = "2025-06-18";
+pub use era::{MODERN as PROTOCOL_VERSION, negotiate_version};
+pub use resources::{ERRORS_URI, STATUS_URI};
+pub use tools::{EXPLAIN_TOOL, STATUS_TOOL, TRACE_TOOL};
 
-/// Revisions a client may ask for and get back unchanged. Everything this
-/// server does — tools, resources, `structuredContent` aside, which older
-/// clients ignore — reads the same in each. Answering every client with the
-/// newest revision told a 2024-11-05 client the server spoke something it did
-/// not, and the spec has a client disconnect when that happens.
-pub const SUPPORTED_VERSIONS: [&str; 3] = [PROTOCOL_VERSION, "2025-03-26", "2024-11-05"];
-
-/// The revision to answer `initialize` with: the client's, when this server
-/// supports it, otherwise the newest this server has.
-pub fn negotiate_version(requested: Option<&str>) -> &'static str {
-    requested
-        .and_then(|r| SUPPORTED_VERSIONS.iter().find(|v| **v == r))
-        .copied()
-        .unwrap_or(PROTOCOL_VERSION)
-}
-
-/// Most messages one JSON-RPC batch may carry. Each one can be a tool call, and
-/// the rate limiter sees a batch as a single request, so an unbounded batch
-/// turned one admitted request into any number of tool runs. (MCP 2025-06-18
-/// dropped batching; it is still accepted for older clients, within this cap.)
+/// Most messages one JSON-RPC batch may carry. Each one can be a tool call;
+/// a batch is accepted only from handshake-era clients (2025-06-18 dropped
+/// batching, 2026-07-28 refuses it), within this cap.
 pub const MAX_BATCH: usize = 32;
 
-/// Built-in tools every app's MCP endpoint offers to callers who may read the
-/// control plane, so a coding agent connected with `webcortex mcp-config` can
-/// ask what the running app is doing. An app tool of the same name wins.
-pub const STATUS_TOOL: &str = "webcortex_status";
-pub const EXPLAIN_TOOL: &str = "webcortex_explain";
-pub const TRACE_TOOL: &str = "webcortex_trace";
-pub const STATUS_URI: &str = "webcortex://status";
-pub const ERRORS_URI: &str = "webcortex://errors";
+/// The methods this server answers, for the hint on an unknown one.
+const METHODS: &str = "server/discover, initialize, ping, tools/list, tools/call, resources/list, \
+                       resources/templates/list, resources/read, prompts/list, prompts/get";
 
+/// A JSON-RPC error: code, message, and `data` carrying the WC code and hint.
+#[derive(Debug, Clone)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+    pub data: Value,
+}
+
+impl RpcError {
+    pub fn new(code: i64, message: impl Into<String>, wc: &str) -> Self {
+        Self { code, message: message.into(), data: json!({"code": wc, "hint": crate::errors::hint(wc)}) }
+    }
+}
+
+/// Makes a progress sink for one request's `progressToken`; the transport
+/// decides where the notifications go.
+pub type ProgressFactory<'a> = &'a (dyn Fn(&Value) -> Option<ProgressSink> + Sync);
+
+/// Who is asking, and through which transport.
+pub struct Conn<'a> {
+    pub caller: &'a Principal,
+    pub surface: Surface,
+    /// The HTTP request id, so a failing call can be found in the status view.
+    pub request_id: &'a str,
+    /// The HTTP request's headers: present only on HTTP, where 2026-07-28
+    /// requests must mirror their method and name in headers.
+    pub headers: Option<&'a BTreeMap<String, String>>,
+    /// Charged once per `tools/call`, except one an HTTP POST already paid for.
+    pub rate_key: Option<String>,
+    pub prepaid: bool,
+    pub progress: Option<ProgressFactory<'a>>,
+}
+
+impl<'a> Conn<'a> {
+    /// A connection with no transport extras: in-process, legacy defaults.
+    pub fn local(caller: &'a Principal, surface: Surface) -> Self {
+        Self { caller, surface, request_id: "", headers: None, rate_key: None, prepaid: true, progress: None }
+    }
+
+    /// The progress sink for a request that asked for progress.
+    pub(crate) fn progress_for(&self, params: &Value) -> Option<ProgressSink> {
+        let token = params.get("_meta").and_then(|m| m.get("progressToken"))?;
+        if !(token.is_string() || token.is_i64() || token.is_u64()) {
+            return None;
+        }
+        self.progress.and_then(|make| make(token))
+    }
+}
+
+/// An answer to one POST body or stdio line: `None` for "nothing to send"
+/// (notifications only), with the HTTP status a modern error calls for.
+#[derive(Debug, Clone)]
+pub struct Answer {
+    pub status: u16,
+    pub body: Option<Value>,
+}
+
+/// The live view is control-plane data: visible to whoever may read the
+/// control plane — anyone when no auth is configured, otherwise
+/// `webcortex:admin`. Reaching `/mcp` with `webcortex:mcp` does not show it.
+pub(crate) fn may_observe(app: &App, caller: &Principal) -> bool {
+    let auth = &app.manifest.auth;
+    (auth.api_keys.is_empty() && auth.jwt.is_none()) || caller.has_scope("webcortex:admin")
+}
+
+fn auth_configured(app: &App) -> bool {
+    !app.manifest.auth.api_keys.is_empty() || app.manifest.auth.jwt.is_some()
+}
+
+/// A handshake-era POST with no headers: what every caller of MCP got
+/// through 2.10, and what tests and older embedders still call.
 pub async fn handle(app: &App, body: &[u8], caller: &Principal) -> WebCortexResponse {
     handle_request(app, body, caller, "").await
 }
 
-/// As [`handle`], with the HTTP request id so a failing tool call can be found
-/// in the status view's recent errors.
+/// As [`handle`], with the HTTP request id.
 pub async fn handle_request(app: &App, body: &[u8], caller: &Principal, request_id: &str) -> WebCortexResponse {
-    let parsed: Value = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(e) => {
-            return jsonrpc_response(error_obj(Value::Null, -32700, format!("parse error: {e}"), "WC205"));
-        }
-    };
+    let mut conn = Conn::local(caller, Surface::McpHttp);
+    conn.request_id = request_id;
+    respond(process(app, body, &conn).await)
+}
 
-    match parsed {
-        // JSON-RPC batch.
-        Value::Array(items) => {
-            // An empty batch is itself an invalid request (JSON-RPC 2.0 §6).
-            if items.is_empty() {
-                return jsonrpc_response(error_obj(Value::Null, -32600, "an empty batch is not a request".into(), "WC205"));
-            }
-            if items.len() > MAX_BATCH {
-                return jsonrpc_response(error_obj(
-                    Value::Null,
-                    -32600,
-                    format!("a batch may hold at most {MAX_BATCH} messages ({} sent)", items.len()),
-                    "WC405",
-                ));
-            }
-            let mut out = Vec::new();
-            for item in items {
-                if let Some(res) = handle_one(app, item, caller, request_id).await {
-                    out.push(res);
-                }
-            }
-            if out.is_empty() {
-                return accepted();
-            }
-            jsonrpc_response(Value::Array(out))
-        }
-        single => match handle_one(app, single, caller, request_id).await {
-            Some(res) => jsonrpc_response(res),
-            // Notifications get 202 with no body, per the spec.
-            None => accepted(),
-        },
+/// A Streamable HTTP POST: headers checked for 2026-07-28 requests, errors
+/// answered with the status that era calls for.
+pub async fn handle_http(app: &App, body: &[u8], conn: &Conn<'_>) -> WebCortexResponse {
+    respond(process(app, body, conn).await)
+}
+
+fn respond(answer: Answer) -> WebCortexResponse {
+    match answer.body {
+        Some(v) => WebCortexResponse::json(answer.status, &v),
+        // Notifications get 202 with no body, per the spec.
+        None => WebCortexResponse { status: 202, headers: vec![], body: bytes::Bytes::new() },
     }
 }
 
-/// Returns `None` for notifications, which must not receive a response.
-async fn handle_one(app: &App, req: Value, caller: &Principal, request_id: &str) -> Option<Value> {
-    // Something that is not a request object at all — `[1, 2]`, `"x"` — was
-    // read as a notification and dropped without a word. JSON-RPC answers it
-    // with an Invalid Request error, id null.
+/// `GET` or `DELETE` on the endpoint: 2026-07-28 opens no server stream and
+/// keeps no session, so both are 405 with `Allow: POST`.
+pub fn method_not_allowed(method: &str) -> WebCortexResponse {
+    let mut res = WebCortexResponse::coded(
+        405,
+        "WC202",
+        format!("{method} is not allowed on the MCP endpoint; POST a JSON-RPC message"),
+    );
+    res.headers.push(("allow".into(), "POST".into()));
+    res
+}
+
+/// Answer one POST body or stdio line.
+pub async fn process(app: &App, body: &[u8], conn: &Conn<'_>) -> Answer {
+    let modern_header = conn
+        .headers
+        .and_then(|h| h.get("mcp-protocol-version"))
+        .is_some_and(|v| v.trim() == era::MODERN);
+    let parsed: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            let status = if modern_header { 400 } else { 200 };
+            return Answer {
+                status,
+                body: Some(error_obj(Value::Null, &RpcError::new(-32700, format!("parse error: {e}"), "WC205"))),
+            };
+        }
+    };
+    match parsed {
+        Value::Array(items) => {
+            let modern = modern_header || items.iter().any(|i| i.get("params").and_then(era::requested_version).is_some());
+            if modern {
+                return Answer {
+                    status: 400,
+                    body: Some(error_obj(
+                        Value::Null,
+                        &RpcError::new(-32600, "a 2026-07-28 request is one JSON-RPC object, not a batch", "WC205"),
+                    )),
+                };
+            }
+            // An empty batch is itself an invalid request (JSON-RPC 2.0 §6).
+            if items.is_empty() {
+                return Answer {
+                    status: 200,
+                    body: Some(error_obj(Value::Null, &RpcError::new(-32600, "an empty batch is not a request", "WC205"))),
+                };
+            }
+            if items.len() > MAX_BATCH {
+                return Answer {
+                    status: 200,
+                    body: Some(error_obj(
+                        Value::Null,
+                        &RpcError::new(
+                            -32600,
+                            format!("a batch may hold at most {MAX_BATCH} messages ({} sent)", items.len()),
+                            "WC405",
+                        ),
+                    )),
+                };
+            }
+            let mut calls = 0usize;
+            let mut out = Vec::new();
+            for item in items {
+                if let Some((res, _)) = one(app, item, conn, &mut calls).await {
+                    out.push(res);
+                }
+            }
+            Answer { status: 200, body: (!out.is_empty()).then_some(Value::Array(out)) }
+        }
+        single => {
+            let mut calls = 0usize;
+            match one(app, single, conn, &mut calls).await {
+                Some((res, status)) => Answer { status, body: Some(res) },
+                None => Answer { status: 202, body: None },
+            }
+        }
+    }
+}
+
+/// One JSON-RPC message, as a stdio transport hands it over. `None` for a
+/// notification or a response, which are never answered.
+pub async fn handle_message(app: &App, msg: Value, conn: &Conn<'_>) -> Option<Value> {
+    let mut calls = 0usize;
+    one(app, msg, conn, &mut calls).await.map(|(v, _)| v)
+}
+
+/// Whether an HTTP POST should be answered as SSE: one `tools/call` with a
+/// `progressToken`, from a client whose `Accept` lists `text/event-stream`,
+/// of a tool that runs a model loop (agent, behaviour, flow), and otherwise
+/// a request this server will answer normally (era and headers in order).
+pub fn wants_stream(app: &App, body: &[u8], headers: &BTreeMap<String, String>) -> bool {
+    let accepts = headers.get("accept").is_some_and(|a| a.to_ascii_lowercase().contains("text/event-stream"));
+    if !accepts {
+        return false;
+    }
+    let Ok(msg) = serde_json::from_slice::<Value>(body) else { return false };
+    if msg.get("method").and_then(|m| m.as_str()) != Some("tools/call") || request_id_of(&msg).is_none() {
+        return false;
+    }
+    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+    let token = params.get("_meta").and_then(|m| m.get("progressToken"));
+    if !token.is_some_and(|t| t.is_string() || t.is_i64() || t.is_u64()) {
+        return false;
+    }
+    let Some(route) = params.get("name").and_then(|n| n.as_str()).and_then(|n| app.route_for_tool(n)) else {
+        return false;
+    };
+    if !crate::surface::runs_a_model_loop(route) {
+        return false;
+    }
+    match era::detect("tools/call", &params) {
+        Ok(Era::Modern) => era::check_headers(headers, "tools/call", &params).is_ok(),
+        Ok(Era::Legacy) => true,
+        Err(_) => false,
+    }
+}
+
+/// The JSON-RPC id of a single `tools/call` body, as a key.
+pub fn call_id(body: &[u8]) -> Option<String> {
+    let msg: Value = serde_json::from_slice(body).ok()?;
+    (msg.get("method")?.as_str()? == "tools/call").then_some(())?;
+    request_id_of(&msg).map(|id| id.to_string())
+}
+
+/// The id of a request message, when it is one this server would answer.
+pub fn request_id_of(msg: &Value) -> Option<Value> {
+    let obj = msg.as_object()?;
+    obj.get("method")?.as_str()?;
+    obj.get("id").filter(|id| id.is_string() || id.is_number()).cloned()
+}
+
+async fn one(app: &App, req: Value, conn: &Conn<'_>, calls: &mut usize) -> Option<(Value, u16)> {
+    // Something that is not a request object at all — `[1, 2]`, `"x"` — is an
+    // Invalid Request, id null; never dropped as if it were a notification.
     let Some(obj) = req.as_object() else {
-        return Some(error_obj(Value::Null, -32600, "a JSON-RPC message must be an object".into(), "WC205"));
+        return Some((error_obj(Value::Null, &RpcError::new(-32600, "a JSON-RPC message must be an object", "WC205")), 200));
     };
     let method = obj.get("method").and_then(|m| m.as_str());
     let id = obj.get("id").cloned();
@@ -112,409 +288,167 @@ async fn handle_one(app: &App, req: Value, caller: &Principal, request_id: &str)
             return None;
         }
         let message = if obj.contains_key("method") { "'method' must be a string" } else { "a request needs a 'method'" };
-        return Some(error_obj(valid_id(id.as_ref()), -32600, message.into(), "WC205"));
+        return Some((error_obj(valid_id(id.as_ref()), &RpcError::new(-32600, message, "WC205")), 200));
     };
 
     let Some(id) = id else {
-        // A notification. Nothing we currently track needs to react.
+        // A notification. Over HTTP, `notifications/cancelled` stops a call
+        // the same authenticated caller started (stdio handles its own);
+        // nothing else needs a reaction.
+        if method == "notifications/cancelled"
+            && conn.surface == Surface::McpHttp
+            && !conn.caller.is_anonymous()
+            && let Some(rid) = obj.get("params").and_then(|p| p.get("requestId"))
+        {
+            let key = (conn.caller.id.clone(), rid.to_string());
+            if let Some(task) = app.mcp_in_flight().lock().unwrap_or_else(|p| p.into_inner()).remove(&key) {
+                task.abort();
+            }
+        }
         tracing::debug!(method, "mcp notification");
         return None;
     };
     // MCP ids are strings or integers, never null; JSON-RPC allows numbers.
-    // An object, array, bool or null id was echoed back as if it were fine.
     if !(id.is_string() || id.is_number()) {
-        return Some(error_obj(Value::Null, -32600, "'id' must be a string or a number".into(), "WC205"));
+        return Some((error_obj(Value::Null, &RpcError::new(-32600, "'id' must be a string or a number", "WC205")), 200));
     }
-    // MCP params are always an object. An empty list is read as "no params",
-    // which is what a client that sends `[]` means; anything else is refused
-    // rather than silently replaced with nothing.
+    // MCP params are always an object. An empty list is read as "no params";
+    // anything else is refused rather than silently replaced with nothing.
     let params = match obj.get("params") {
         None | Some(Value::Null) => json!({}),
         Some(Value::Array(a)) if a.is_empty() => json!({}),
         Some(p @ Value::Object(_)) => p.clone(),
-        Some(_) => {
-            return Some(error_obj(id, -32602, "'params' must be an object".into(), "WC206"));
-        }
+        Some(_) => return Some((error_obj(id, &RpcError::new(-32602, "'params' must be an object", "WC206")), 200)),
     };
 
-    let result = match method {
-        "initialize" => Ok(json!({
-            "protocolVersion": negotiate_version(params.get("protocolVersion").and_then(|v| v.as_str())),
-            "capabilities": {
-                "tools": { "listChanged": false },
-                "resources": { "listChanged": false, "subscribe": false },
-            },
-            "serverInfo": {
-                "name": app.manifest.name,
-                "version": app.manifest.version,
-            },
-            "instructions": if app.manifest.description.is_empty() {
-                format!("Tools exposed by the {} WebCortex application.", app.manifest.name)
-            } else {
-                app.manifest.description.clone()
-            },
-        })),
+    let era = match era::detect(method, &params) {
+        Ok(e) => e,
+        Err((code, message, data)) => {
+            return Some((error_obj(id, &RpcError { code, message, data }), era::http_status(code)));
+        }
+    };
+    let status_for = |code: i64| if era == Era::Modern { era::http_status(code) } else { 200 };
+    if era == Era::Modern
+        && era::requested_version(&params).is_some()
+        && let Some(headers) = conn.headers
+        && let Err(problem) = era::check_headers(headers, method, &params)
+    {
+        return Some((error_obj(id, &RpcError::new(-32020, problem, "WC221")), 400));
+    }
 
-        "ping" => Ok(json!({})),
-
-        // Only tools this caller could actually invoke are advertised. Listing
-        // a tool the caller cannot use invites the model to plan around it and
-        // then fail, and it discloses the shape of the privileged surface.
-        "tools/list" => Ok(json!({ "tools": tool_descriptors(app, caller) })),
-
-        "tools/call" => call_tool(app, &params, caller, request_id).await,
-
-        "resources/list" => Ok(json!({
-            "resources": if may_observe(app, caller) { builtin_resources() } else { vec![] }
-        })),
-
-        "resources/read" => read_resource(app, &params, caller),
-
-        other => Err((-32601, format!("method not found: {other}"))),
+    let server_info = json!({"name": app.manifest.name, "version": app.manifest.version});
+    let scope = if auth_configured(app) { "private" } else { "public" };
+    let list_cache = Some((era::LIST_TTL_MS, scope));
+    let page_size = app.manifest.mcp.page_size;
+    let paged = |(items, names): (Vec<Value>, Vec<String>), key: &str| -> Result<Value, RpcError> {
+        let (items, next) =
+            page::page(items, &names, &params, page_size).map_err(|m| RpcError::new(-32602, m, "WC206"))?;
+        let mut v = json!({key: items});
+        if let Some(c) = next {
+            v["nextCursor"] = json!(c);
+        }
+        Ok(v)
     };
 
-    Some(match result {
-        Ok(value) => json!({"jsonrpc": "2.0", "id": id, "result": value}),
-        Err((code, message)) => {
-            let wc = match code {
-                -32601 => "WC212",
-                -32602 if message.starts_with("unknown tool") => "WC314",
-                -32602 => "WC206",
-                _ => "WC205",
-            };
-            let mut obj = error_obj(id, code, message, wc);
-            if code == -32601 {
-                // WC212's own hint lists control-plane GET paths, which is no
-                // help to an MCP client that sent an unknown method.
-                obj["error"]["data"]["hint"] = json!(
-                    "This MCP server implements initialize, ping, tools/list, tools/call, \
-                     resources/list and resources/read."
-                );
-            }
-            obj
+    let result: Result<(Value, Cache), RpcError> = match method {
+        "initialize" => {
+            let requested = params.get("protocolVersion").and_then(|v| v.as_str());
+            let result = json!({
+                "protocolVersion": negotiate_version(requested),
+                "capabilities": capabilities(app, conn.caller),
+                "serverInfo": server_info,
+                "instructions": instructions(app),
+            });
+            // The handshake is the legacy era's own: never stamped as modern.
+            return Some((json!({"jsonrpc": "2.0", "id": id, "result": result}), 200));
         }
-    })
-}
-
-/// The live view is control-plane data: visible to whoever may read the control
-/// plane — anyone when no auth is configured, otherwise `webcortex:admin`.
-/// (Reaching `/mcp` at all already needs that; this keeps the rule true for
-/// any other caller of [`handle`].)
-fn may_observe(app: &App, caller: &Principal) -> bool {
-    let auth = &app.manifest.auth;
-    (auth.api_keys.is_empty() && auth.jwt.is_none()) || caller.has_scope("webcortex:admin")
-}
-
-fn builtin_resources() -> Vec<Value> {
-    vec![
-        json!({
-            "uri": STATUS_URI,
-            "name": "status",
-            "title": "Live status",
-            "description": "What the running app is doing: requests per route, recent errors with codes, \
-                            agent runs in flight and recent, spend, budgets, e-stop, devices.",
-            "mimeType": "application/json",
-        }),
-        json!({
-            "uri": ERRORS_URI,
-            "name": "errors",
-            "title": "Error catalogue",
-            "description": "Every WCnnn error code with its meaning and what to do about it.",
-            "mimeType": "application/json",
-        }),
-    ]
-}
-
-fn read_resource(app: &App, params: &Value, caller: &Principal) -> Result<Value, (i64, String)> {
-    let uri = params.get("uri").and_then(|u| u.as_str()).unwrap_or("");
-    if !may_observe(app, caller) {
-        return Err((-32002, format!("resource not found: {uri}")));
-    }
-    let value = match uri {
-        STATUS_URI => app.status(),
-        ERRORS_URI => json!({"errors": crate::errors::catalogue_json()}),
-        _ => return Err((-32002, format!("resource not found: {uri}"))),
-    };
-    Ok(json!({"contents": [{
-        "uri": uri,
-        "mimeType": "application/json",
-        "text": serde_json::to_string_pretty(&value).unwrap_or_default(),
-    }]}))
-}
-
-fn builtin_tools(app: &App) -> Vec<Value> {
-    let mut out = Vec::new();
-    if app.route_for_tool(STATUS_TOOL).is_none() {
-        out.push(json!({
-            "name": STATUS_TOOL,
-            "description": "What is this WebCortex app doing right now? Uptime, versions, requests per route \
-                            and status class, latency, recent errors (code, route, request id), agent runs \
-                            in flight and recent (steps, tokens, cost, outcome), budgets, e-stop, devices \
-                            and watchers. Pass section to get one part only.",
-            "inputSchema": {"type": "object", "properties": {
-                "section": {"type": "string", "enum": STATUS_SECTIONS}
-            }},
-            "annotations": {"readOnlyHint": true, "idempotentHint": true, "destructiveHint": false,
-                            "openWorldHint": false, "requiresApproval": false, "actuator": false},
-        }));
-    }
-    if app.route_for_tool(EXPLAIN_TOOL).is_none() {
-        out.push(json!({
-            "name": EXPLAIN_TOOL,
-            "description": "Explain a WebCortex error code (WCnnn) from an error body, a run result or the \
-                            status view: what it means and what to do about it.",
-            "inputSchema": {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"]},
-            "annotations": {"readOnlyHint": true, "idempotentHint": true, "destructiveHint": false,
-                            "openWorldHint": false, "requiresApproval": false, "actuator": false},
-        }));
-    }
-    if app.route_for_tool(TRACE_TOOL).is_none() && app.tracer().enabled() {
-        out.push(json!({
-            "name": TRACE_TOOL,
-            "description": "What did a recent agent, flow or behaviour run do? Without arguments, lists the                             recent traces (root run, duration, model and tool calls, tokens, error codes).                             With trace_id (from a run result, the x-webcortex-trace header, or \"latest\"),                             returns every span: each agent, model call, tool call and handoff with its                             parent, duration, tokens and error code.",
-            "inputSchema": {"type": "object", "properties": {"trace_id": {"type": "string"}}},
-            "annotations": {"readOnlyHint": true, "idempotentHint": true, "destructiveHint": false,
-                            "openWorldHint": false, "requiresApproval": false, "actuator": false},
-        }));
-    }
-    out
-}
-
-/// The sections `webcortex_status` can return on their own.
-const STATUS_SECTIONS: [&str; 7] = ["requests", "errors", "agents", "usage", "budgets", "estop", "devices"];
-
-/// A built-in tool's error result with a hint of its own, shaped like [`tool_error`].
-fn builtin_error(code: &str, message: String, hint: &str) -> Value {
-    json!({
-        "content": [{"type": "text", "text": format!("{message}\n\n[{code}] {hint}")}],
-        "structuredContent": {"error": {"code": code, "message": message, "hint": hint}},
-        "isError": true,
-    })
-}
-
-/// A built-in tool call, or `None` when `name` is not one (or an app tool shadows it).
-fn call_builtin(app: &App, name: &str, args: &Value) -> Option<Value> {
-    if app.route_for_tool(name).is_some() {
-        return None;
-    }
-    let value = match name {
-        STATUS_TOOL => {
-            let all = app.status();
-            match args.get("section").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
-                None => all,
-                Some(section) if STATUS_SECTIONS.contains(&section) && all.get(section).is_some() => {
-                    json!({ section: all[section] })
-                }
-                // A typo used to return the whole document silently, so the
-                // caller could not tell its filter had been ignored.
-                Some(section) => {
-                    return Some(builtin_error(
-                        "WC206",
-                        format!("unknown status section {section:?}"),
-                        &format!("Pass one of {}, or omit section for everything.", STATUS_SECTIONS.join(", ")),
-                    ));
-                }
-            }
-        }
-        EXPLAIN_TOOL => {
-            let code = args.get("code").and_then(|c| c.as_str()).unwrap_or("").trim().to_ascii_uppercase();
-            if code.is_empty() {
-                return Some(builtin_error(
-                    "WC206",
-                    "missing required argument \"code\"".into(),
-                    "Pass the code to explain, e.g. {\"code\": \"WC402\"}; read webcortex://errors for the list.",
-                ));
-            }
-            match crate::errors::lookup(&code) {
-                Some(e) => json!({"code": e.code, "title": e.title, "category": e.category,
-                                  "status": e.status, "hint": e.hint}),
-                None => {
-                    return Some(json!({
-                        "content": [{"type": "text", "text": format!("{code:?} is not a WebCortex error code")}],
-                        "structuredContent": {"error": {"code": "WC205", "message": "unknown error code",
-                                                        "hint": "Codes look like WC201; read webcortex://errors for the list."}},
-                        "isError": true,
-                    }));
-                }
-            }
-        }
-        TRACE_TOOL if app.tracer().enabled() => {
-            match args.get("trace_id").and_then(|t| t.as_str()).map(str::trim).filter(|t| !t.is_empty()) {
-                None => app.tracer().list(),
-                Some(id) => {
-                    let id = if id == "latest" { app.tracer().latest().unwrap_or_default() } else { id.to_string() };
-                    match app.tracer().get(&id) {
-                        Some(trace) => trace,
-                        None => {
-                            return Some(builtin_error(
-                                "WC219",
-                                format!("no trace {id:?} is held"),
-                                crate::errors::hint("WC219"),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        _ => return None,
-    };
-    Some(json!({
-        "content": [{"type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default()}],
-        "structuredContent": value,
-        "isError": false,
-    }))
-}
-
-fn tool_descriptors(app: &App, caller: &Principal) -> Vec<Value> {
-    let mut tools = app_tool_descriptors(app, caller);
-    if may_observe(app, caller) {
-        tools.extend(builtin_tools(app));
-    }
-    tools
-}
-
-fn app_tool_descriptors(app: &App, caller: &Principal) -> Vec<Value> {
-    app.exposed_tools()
-        .into_iter()
-        .filter(|r| {
-            let mut required = r.scopes.clone();
-            required.extend(r.tool.scopes.iter().cloned());
-            caller.missing_scopes(&required).is_empty()
-        })
-        .map(|r| {
-            let description = if r.description.is_empty() {
-                if r.summary.is_empty() {
-                    format!("{} {}", r.method, r.path)
-                } else {
-                    r.summary.clone()
-                }
-            } else {
-                r.description.clone()
-            };
+        "server/discover" => Ok((
             json!({
-                "name": r.tool_name(),
-                "description": description,
-                "inputSchema": r.input_schema.clone().unwrap_or_else(|| json!({
-                    "type": "object", "properties": {}
-                })),
-                "annotations": {
-                    "readOnlyHint": r.tool.read_only,
-                    "idempotentHint": r.tool.idempotent,
-                    // Surfaced so a client can warn a user before a call that
-                    // will block on human approval.
-                    "requiresApproval": r.approval == crate::manifest::Approval::Required,
-                    // A tool that moves hardware acts on the world outside the
-                    // app; clients use these hints to decide when to confirm.
-                    "destructiveHint": r.actuator,
-                    "openWorldHint": r.actuator,
-                    "actuator": r.actuator,
-                },
-            })
-        })
-        .collect()
-}
-
-async fn call_tool(app: &App, params: &Value, caller: &Principal, request_id: &str) -> Result<Value, (i64, String)> {
-    let name = params
-        .get("name")
-        .and_then(|n| n.as_str())
-        .ok_or((-32602, "tools/call requires a 'name'".to_string()))?;
-    // An argument list or a bare value was coerced to `{}`, and the tool ran
-    // with none of what the client meant to pass.
-    let args = match params.get("arguments") {
-        None | Some(Value::Null) => json!({}),
-        Some(a @ Value::Object(_)) => a.clone(),
-        Some(_) => return Err((-32602, "tools/call 'arguments' must be an object".to_string())),
+                "supportedVersions": [era::MODERN],
+                "capabilities": capabilities(app, conn.caller),
+                "instructions": instructions(app),
+            }),
+            list_cache,
+        )),
+        // Gone from 2026-07-28, still answered: a liveness probe costs nothing.
+        "ping" => Ok((json!({}), None)),
+        "tools/list" => paged(tools::list(app, conn.caller, era), "tools").map(|v| (v, list_cache)),
+        "tools/call" => {
+            let charge = !conn.prepaid || *calls > 0;
+            *calls += 1;
+            tools::call(app, &params, conn, era, charge).await.map(|v| (v, None))
+        }
+        "resources/list" => paged(resources::list(app, conn.caller), "resources").map(|v| (v, list_cache)),
+        "resources/templates/list" => {
+            paged(resources::templates(app, conn.caller), "resourceTemplates").map(|v| (v, list_cache))
+        }
+        // Resource contents are live data: immediately stale.
+        "resources/read" => {
+            let started = std::time::Instant::now();
+            let answer = resources::read(app, &params, conn.caller, era).await;
+            audit_read(app, conn, "resource", params.get("uri"), None, &answer, started);
+            answer.map(|v| (v, Some((0, scope))))
+        }
+        "prompts/list" => paged(prompts::list(app, conn.caller), "prompts").map(|v| (v, list_cache)),
+        "prompts/get" => {
+            let started = std::time::Instant::now();
+            let answer = prompts::get(app, &params, conn.caller).await;
+            audit_read(app, conn, "prompt", params.get("name"), params.get("arguments"), &answer, started);
+            answer.map(|v| (v, None))
+        }
+        // The agent CLI's --dry-run: what a call would do, never running it.
+        "webcortex/preflight" => {
+            let name = params.get("name").and_then(|n| n.as_str()).unwrap_or_default();
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            Ok((crate::surface::preflight(app, name, &args, conn.caller).to_json(), None))
+        }
+        other => {
+            let mut e = RpcError::new(-32601, format!("method not found: {other}"), "WC212");
+            // WC212's own hint lists control-plane GET paths, no help here.
+            e.data["hint"] = json!(format!("This MCP server implements {METHODS}."));
+            Err(e)
+        }
     };
-
-    if may_observe(app, caller)
-        && let Some(result) = call_builtin(app, name, &args) {
-            return Ok(result);
-        }
-
-    // MCP (2025-06-18, "Error Handling") makes an unknown tool a protocol
-    // error, -32602, not a tool result. Builtins the caller may not observe are
-    // absent from `tools/list`, so they are unknown here too.
-    if app.route_for_tool(name).is_none() {
-        app.recorder().record_failure("mcp", &format!("tools/call {name}"), "WC314", request_id);
-        return Err((-32602, format!("unknown tool {name:?}")));
-    }
-
-    // A gated tool is not callable straight off the MCP surface: approval gates
-    // exist so a human sees the call first, and honouring them only inside the
-    // agent loop would leave an obvious way around them. Nor is a flow that
-    // would run one as a step.
-    if let Some(gated) = app.gated_tool_behind(name) {
-        let message = if gated == name {
-            format!("tool {name:?} requires human approval and cannot be invoked directly over MCP")
-        } else {
-            format!("tool {name:?} runs the approval-gated tool {gated:?} and cannot be invoked directly over MCP")
-        };
-        app.recorder().record_failure("mcp", &format!("tools/call {name}"), "WC309", request_id);
-        return Ok(tool_error(&message, "WC309"));
-    }
-
-    // The MCP caller's own principal is used — no scope substitution. This is
-    // the same authority the caller would have over plain HTTP.
-    match app.call_tool_as(name, &args, caller).await {
-        Ok(value) => {
-            // An image a tool returned becomes an MCP image item beside the text, so
-            // the client's model sees the frame; the text and the structured copy
-            // keep a placeholder and the size, not megabytes of base64.
-            let (shown, images) = crate::agent::vision::extract(&value, crate::agent::vision::MAX_IMAGES);
-            let text = serde_json::to_string_pretty(&shown).unwrap_or_else(|_| shown.to_string());
-            let value = crate::agent::vision::redact(&value);
-            // MCP requires `structuredContent` to be a JSON object. A tool whose result is a
-            // list or a scalar — every `list_*` resource route, for one — is wrapped as
-            // `{"result": …}`; an object passes through unchanged. Strict clients (Claude
-            // Code among them) reject the bare value as malformed, which turned a working
-            // list route into a tool the model could not use.
-            let structured = if value.is_object() { value.clone() } else { json!({"result": value}) };
-            let mut content = vec![json!({"type": "text", "text": text})];
-            content.extend(images.iter().filter_map(mcp_image));
-            Ok(json!({
-                "content": content,
-                "structuredContent": structured,
-                "isError": false,
-            }))
-        }
-        // A failing tool is a successful protocol exchange reporting an error,
-        // so the model can read it and adapt rather than seeing a transport fault.
+    Some(match result {
+        Ok((value, cache)) => (json!({"jsonrpc": "2.0", "id": id, "result": era::finish(value, era, &server_info, cache)}), 200),
         Err(e) => {
-            let code = crate::errors::code_in(&e).unwrap_or(if e.starts_with("unknown tool") { "WC314" } else { "WC308" });
-            app.recorder().record_failure("mcp", &format!("tools/call {name}"), code, request_id);
-            Ok(tool_error(&e, code))
+            let status = status_for(e.code);
+            (error_obj(id, &e), status)
         }
-    }
-}
-
-/// An MCP tool error: the message as text for the model, and the code and hint
-/// as structured content for a client that branches on them.
-fn tool_error(message: &str, code: &str) -> Value {
-    let hint = crate::errors::hint(code);
-    json!({
-        "content": [{"type": "text", "text": format!("{message}\n\n[{code}] {hint}")}],
-        "structuredContent": {"error": {"code": code, "message": message, "hint": hint}},
-        "isError": true,
     })
 }
 
-/// A canonical base64 image block as an MCP image content item. URL images
-/// have no MCP form; their placeholder text already carries the URL.
-fn mcp_image(block: &Value) -> Option<Value> {
-    let source = block.get("source")?;
-    if source.get("type")?.as_str()? != "base64" {
-        return None;
+/// How long a client may cache a result, and for whom; `None`: not cacheable.
+type Cache = Option<(u64, &'static str)>;
+
+/// What this server offers: tools always; resources and prompts when there
+/// are any.
+fn capabilities(app: &App, caller: &Principal) -> Value {
+    let mut caps = json!({"tools": {"listChanged": false}});
+    if resources::any(app, caller) {
+        caps["resources"] = json!({"listChanged": false, "subscribe": false});
     }
-    Some(json!({
-        "type": "image",
-        "data": source.get("data")?,
-        "mimeType": source.get("media_type")?,
-    }))
+    if prompts::any(app) {
+        caps["prompts"] = json!({"listChanged": false});
+    }
+    caps
 }
 
-/// The id to answer an invalid request with: its own when that is usable,
-/// otherwise null.
+/// `app.mcp(instructions=...)`, else the app's description. Fixed at boot
+/// from source code; no runtime data reaches it.
+fn instructions(app: &App) -> String {
+    let m = &app.manifest;
+    let text = if !m.mcp.instructions.is_empty() {
+        m.mcp.instructions.clone()
+    } else if !m.description.is_empty() {
+        m.description.clone()
+    } else {
+        format!("Tools exposed by the {} WebCortex application.", m.name)
+    };
+    crate::surface::clean(&text)
+}
+
+/// The id to answer an invalid request with: its own when usable, else null.
 fn valid_id(id: Option<&Value>) -> Value {
     match id {
         Some(v) if v.is_string() || v.is_number() => v.clone(),
@@ -522,24 +456,38 @@ fn valid_id(id: Option<&Value>) -> Value {
     }
 }
 
-fn error_obj(id: Value, code: i64, message: String, wc: &str) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "error": {
-        "code": code,
-        "message": message,
-        "data": {"code": wc, "hint": crate::errors::hint(wc)},
-    }})
+fn error_obj(id: Value, e: &RpcError) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": e.code, "message": e.message, "data": e.data}})
 }
 
-fn jsonrpc_response(value: Value) -> WebCortexResponse {
-    WebCortexResponse::json(200, &value)
-}
-
-fn accepted() -> WebCortexResponse {
-    WebCortexResponse {
-        status: 202,
-        headers: vec![],
-        body: bytes::Bytes::new(),
+/// The audit record of a resource read or a prompt get (tool calls are recorded in
+/// `surface::call`).
+fn audit_read(app: &App, conn: &Conn<'_>, kind: &'static str, target: Option<&Value>, arguments: Option<&Value>,
+              answer: &Result<Value, RpcError>, started: std::time::Instant) {
+    if !app.call_log().enabled() {
+        return;
     }
+    let target = target.and_then(|t| t.as_str()).unwrap_or_default();
+    let error = answer.as_ref().err().map(|e| {
+        let code = e.data.get("code").and_then(|c| c.as_str()).unwrap_or("WC200");
+        let mut se = crate::surface::SurfaceError::new(code, e.message.clone());
+        if e.code == -32002 || code == "WC207" || code == "WC314" {
+            se.status = Some(404);
+        }
+        se
+    });
+    let output_bytes = answer.as_ref().map(|v| serde_json::to_vec(v).map(|b| b.len()).unwrap_or(0)).unwrap_or(0);
+    crate::surface::audit(app, conn.surface, conn.caller, crate::surface::AuditFacts {
+        kind,
+        target,
+        arguments,
+        destructive: false,
+        record_values: false,
+        error: error.as_ref(),
+        output_bytes,
+        started,
+        outcome: None,
+    });
 }
 
 #[cfg(test)]
@@ -578,9 +526,11 @@ mod tests {
             (json!("2024-11-05"), "2024-11-05"),
             (json!("2025-03-26"), "2025-03-26"),
             (json!("2025-06-18"), "2025-06-18"),
-            (json!("2099-01-01"), PROTOCOL_VERSION),
-            (json!(7), PROTOCOL_VERSION),
-            (Value::Null, PROTOCOL_VERSION),
+            (json!("2025-11-25"), "2025-11-25"),
+            // 2.11: an unknown revision gets the newest handshake one (was 2025-06-18).
+            (json!("2099-01-01"), "2025-11-25"),
+            (json!(7), "2025-11-25"),
+            (Value::Null, "2025-11-25"),
         ] {
             let (_, out) = send(&app, json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                                             "params": {"protocolVersion": asked}})).await;
@@ -671,3 +621,4 @@ mod tests {
         assert_eq!(out[1]["result"]["structuredContent"], json!({"result": [1, 2, 3]}));
     }
 }
+

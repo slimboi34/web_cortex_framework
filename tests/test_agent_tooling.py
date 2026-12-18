@@ -48,11 +48,19 @@ def test_mcp_config_command_prints_json_and_the_claude_line(tmp_path, monkeypatc
     _write_starter(tmp_path)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("WEBCORTEX_API_KEY", "test-key-abcdefghijklmnop")
+    # 2.11: the key itself is never printed by default, only a reference to it.
     assert main(["mcp-config", "api.py"]) == 0
     out = capsys.readouterr().out
+    assert "test-key-abcdefghijklmnop" not in out
     body, _, tail = out.partition("\n# Claude Code")
     cfg = json.loads(body)
-    assert cfg["mcpServers"]["demo"]["headers"]["x-api-key"] == "test-key-abcdefghijklmnop"
-    assert "claude mcp add --transport http demo http://" in tail
+    assert cfg["mcpServers"]["demo"]["headers"]["x-api-key"] == "${WEBCORTEX_API_KEY}"
+    assert 'claude mcp add --transport http demo http://' in tail
+    assert tail.rstrip().endswith('--header "x-api-key: $WEBCORTEX_API_KEY"')
+    # --show-secrets gives the 2.10 output.
+    assert main(["mcp-config", "api.py", "--show-secrets"]) == 0
+    out = capsys.readouterr().out
+    body, _, tail = out.partition("\n# Claude Code")
+    assert json.loads(body)["mcpServers"]["demo"]["headers"]["x-api-key"] == "test-key-abcdefghijklmnop"
     # Quoted for the shell (2.9): a key holding `$` or a backtick is passed as written.
     assert "--header 'x-api-key: test-key-abcdefghijklmnop'" in tail

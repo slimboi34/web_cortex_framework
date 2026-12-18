@@ -58,9 +58,11 @@ breaks a tool's schema, drops a scope, or reorders a pipeline, the replay fails.
 Each recorded response carries a **fingerprint** of the request's stable parts: the agent's
 name, system prompt and model name, the concrete model that name resolved to, its context
 providers (their names and declarations, not what they returned), its tools (names,
-descriptions and input schemas), a forced tool, `max_tokens`, `temperature`, `reasoning`, and
-its [request options](request-options.md), including those set for the whole provider with
-`app.request_options(...)`. On replay the fingerprint of the call being made is compared with
+descriptions and input schemas), a forced tool, `max_tokens`, `temperature`, `reasoning`, its
+Anthropic `betas` when it sets any, and its [request options](request-options.md), including
+those set for the whole provider with `app.request_options(...)`. How a provider sends a forced
+tool (forced, or asked for on a model that refuses forcing) happens below the cassette and is
+not part of it. On replay the fingerprint of the call being made is compared with
 the recorded one. If they differ, the recorded answer is an answer to a
 different question, and the run fails with `WC319` instead of pretending:
 
@@ -240,7 +242,7 @@ def test_evals():
   "calls": [
     {"agent": "front_desk", "model": "default", "fingerprint": "3fa1c0de5b7a9e21",
      "response": {"text": "", "stop_reason": "tool_use", "tool_calls": [ … ],
-                  "input_tokens": 412, "output_tokens": 38, "model": "claude-opus-5", "raw_content": [ … ]}}
+                  "input_tokens": 412, "output_tokens": 38, "model": "claude-opus-5-5", "raw_content": [ … ]}}
   ]
 }
 ```

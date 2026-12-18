@@ -467,6 +467,9 @@ def test_env_example_ships_no_usable_secret():
         env = starters.files_for(template, "demo", "a demo")[".env.example"]
         assert "replace-me" not in env
         values = dict(line.split("=", 1) for line in env.splitlines() if line and not line.startswith("#"))
+        if template == "tool-server":  # its own secret, by name, with no value
+            assert values == {"DEMO_API_TOKEN": ""} and "chmod 600" in env
+            continue
         assert values == {"WEBCORTEX_API_KEY": "", "WEBCORTEX_JWT_SECRET": ""}
         assert "webcortex keygen" in env
 
@@ -564,7 +567,7 @@ def test_mcp_config_prints_a_command_a_shell_reads_as_written(tmp_path, monkeypa
     monkeypatch.chdir(tmp_path)
     key = "k$(id)`whoami`'\"x"
     monkeypatch.setenv("WEBCORTEX_API_KEY", key)
-    assert cli.main(["mcp-config"]) == 0
+    assert cli.main(["mcp-config", "--show-secrets"]) == 0
     out = capsys.readouterr().out
     config = json.loads(out.partition("\n# Claude Code")[0])
     assert list(config["mcpServers"]) == ["My-Shop-touch-PWNED"]

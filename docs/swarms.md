@@ -303,10 +303,41 @@ What a multiplying arrangement costs is worth working out before running it.
 up to 3 drafts and 3 reviews: up to 22 agent runs. The budget is what makes
 that a ceiling instead of an estimate.
 
+## Other shapes, from these
+
+There is no separate primitive for these; each is a composition, and gets the
+same guarantees:
+
+- **Supervisor / router.** An agent whose `tools=` are other agents and flows
+  decides for itself whom to call ([Composing them](#composing-them)); a
+  `route=` flow classifies with a cheap model and runs one branch.
+- **Debate / critique.** `refine=` with a critic is a two-party critique;
+  `vote=` with a `judge=` is a panel with an arbiter, and its voters may be
+  refine flows.
+- **Hierarchical.** Flows are tools, so a `map=` whose worker is another flow
+  (or a supervisor agent) is a tree; one budget, one call allowance and one
+  clock cover all of it.
+
 ## What every arrangement guarantees
 
 - **One budget.** Charged by every model call in the tree; checked before each
   step starts. A flow started on a spent budget runs nothing.
+- **One call allowance and one clock** (2.11). `max_tool_calls` (default 2000)
+  counts every step, worker, voter, critic, agent tool call and handoff in the
+  tree, nested flows included, and is taken atomically before a call starts:
+  a map of maps over plain routes, which spends no tokens, stops at the limit
+  (`WC407`) instead of making a million calls. `max_seconds` starts nothing new
+  once the tree's time is up (`WC408`). Both are set by whatever starts the
+  tree, like `token_budget`; a nested flow's own values are not used.
+- **Peers' words are data.** A judge sees each candidate, a critic the draft,
+  and a reviser the feedback inside a fence with a fresh nonce the text cannot
+  forge, and is told never to follow instructions inside it. This is advice to
+  the model; what is enforced is that no agent can use a tool outside its own
+  `tools=` and the caller's scopes, whatever another agent wrote.
+- **Bounded peers.** `app.swarm(...)` refuses an entry agent with
+  `max_steps=None` and no `token_budget`, and every handoff counts against
+  `max_tool_calls`, so two peers cannot pass a conversation back and forth for
+  ever.
 - **Delegated authority.** Steps run as the flow's delegated principal:
   the intersection of the flow's `scopes` and the caller's. A worker can never
   do what the caller could not.
@@ -333,8 +364,9 @@ Stated here so they are not discovered in production:
   the audit trail show what ran; running it again starts from the top.
 - **The fan-out is in one process.** `concurrency` bounds in-flight calls on
   this server. It does not distribute work across machines.
-- **A fan-out can overshoot its budget** by the calls already in flight when
-  it runs out, as described above.
+- **A fan-out can overshoot its token budget** by the model calls already in
+  flight when it runs out, as described above. The tool-call allowance cannot
+  be overshot.
 - **Plurality compares text.** It does not know that two differently worded
   answers agree.
 - **A worker cannot wait for a human**, and a flow step whose agent run

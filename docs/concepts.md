@@ -121,6 +121,12 @@ CPU count.
 On a free-threaded interpreter those loops execute in genuine parallel. On a GIL
 build the same code is still correct — it overlaps on I/O and serialises on CPU.
 
+The hand-off itself is native (since 2.10): the runtime queues the request
+without touching the interpreter, and the pool thread binds the parameters,
+calls your function and encodes the result in Rust. So Python load does not
+slow the runtime's own threads (native routes, health checks, MCP), and a
+small Python route costs little more than a native one.
+
 ```python
 @app.get("/slow")
 async def slow() -> dict:

@@ -44,7 +44,7 @@ def pending() -> list:
 
 app.agent(
     "deploybot",
-    model="claude-opus-5",
+    model="claude-opus-5-5",
     system="You help ops staff understand pending deploys. Never approve anything.",
     tools=["list_deploys", "get_deploys", "get_deploys_pending",
            "create_deploys_by_id_approve"],

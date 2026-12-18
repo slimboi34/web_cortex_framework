@@ -1,6 +1,6 @@
 """Project starters for `webcortex new`.
 
-Seven shapes, because they are genuinely different applications rather than the
+Nine shapes, because they are genuinely different applications rather than the
 same one with features toggled:
 
 * **api**       — a JSON API plus an MCP tool surface
@@ -13,6 +13,10 @@ same one with features toggled:
   gated actuators, and an emergency stop
 * **hub** — the device hub: cameras and sensors stream in, an agent watches,
   insights stream out to subscribers and webhooks
+* **mcp** — an MCP server for AI agents: tools, a resource, a template, a
+  prompt, a gated tool, `.mcp.json` and in-process MCP tests
+* **cli** — a command-line tool for AI agents: `app.cli()` as a console
+  script, JSON output, exit codes, `--yes` / `--dry-run`, and its tests
 
 Every starter boots with authentication, rate limiting, and security headers
 already on. A starter that generates an insecure app teaches an insecure habit.
@@ -63,7 +67,9 @@ worker pool.
 | `webcortex security` | what is reachable without a credential |
 | `webcortex tools` | the agent tool manifest |
 | `webcortex dev` | run it (`export WEBCORTEX_API_KEY=$(webcortex keygen)` first) |
-| `webcortex mcp-config` | the MCP client configuration for this app, and the `claude mcp add` line |
+| `webcortex mcp serve api.py --stdio` | the app as an MCP server over stdio; `webcortex mcp install api.py --client claude-code` (or `claude-desktop`, `cursor`, `codex`) writes a client's config, with no key in it |
+| `webcortex cli api.py <tool> --flag value` | call a tool from the shell: one JSON line off a terminal, stable exit codes, `--dry-run`, `--yes` for destructive tools |
+| `webcortex mcp-config` | the HTTP MCP client configuration for this app, and the `claude mcp add` line |
 | `webcortex doctor` | is it ready to run: core version, manifest, provider keys (never their values), security, e-stop, budgets, port. `--online` probes the model providers. Exit 1 on a failure. |
 | `webcortex status` | what the **running** app is doing: requests per route, recent errors with codes and request ids, agent runs in flight and recent, spend, devices. Needs an admin key. |
 | `webcortex explain WCnnn` | what an error code means and what to do about it |
@@ -88,6 +94,9 @@ handler, raise `HTTPError(status, message, hint="…")` so callers get the same.
   tool schema, so annotate every parameter.
 - **`tool=True` makes a route an agent tool** with a schema derived from the route itself, so
   the two cannot drift. Give every route `scopes=[...]`; everything is deny-by-default.
+- **Say whether a tool destroys anything.** `read_only=True` on reads, `destructive=False` on a
+  tool that only adds; anything else is treated as destructive by MCP clients and the agent CLI
+  (which then asks for `--yes`). `webcortex check` lists the undeclared ones.
 - **Dangerous tools wait for a human.** `approval="required"` suspends an agent's run and is
   refused outright over MCP. Use it on anything destructive.
 - **Hardware is `actuator=True`.** Anything that moves, switches or doses something is an
@@ -302,7 +311,7 @@ def purge(confirm: bool = False) -> dict:
 # enforced by the runtime rather than trusted to the model.
 app.agent(
     "assistant",
-    model="claude-opus-5",
+    model="claude-opus-5-5",
     description="Answers questions about the catalogue.",
     system=(
         "You help users manage their items. Prefer read-only tools. "
@@ -420,6 +429,33 @@ def _db_name(name: str) -> str:
     return slug or "app"
 
 
+def _script_name(name: str) -> str:
+    """A console-script name for the project: lower case, letters, digits and '-'."""
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    return slug or "app"
+
+
+MCP_PYPROJECT = '''\
+[project]
+name = "{script}"
+version = "0.1.0"
+description = "{description}"
+requires-python = ">=3.12"
+dependencies = ["web-cortex-framework>={major_minor},<{next_minor}"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+'''
+
+
+def _pin() -> dict:
+    """``major_minor`` and ``next_minor`` of this WebCortex, for a dependency's bounds."""
+    from . import __version__
+
+    major, minor = (int(x) for x in __version__.split(".")[:2])
+    return {"major_minor": f"{major}.{minor}", "next_minor": f"{major}.{minor + 1}"}
+
+
 def files_for(template: str, name: str, description: str) -> dict[str, str]:
     """Return `{relative_path: contents}` for a starter."""
     if template not in TEMPLATES:
@@ -460,6 +496,55 @@ def files_for(template: str, name: str, description: str) -> dict[str, str]:
 
     if template == "hub":
         return {**common, "api.py": HUB_API.format(name=name, description=description, db=db)}
+
+    if template == "mcp":
+        from .cli import mcp_server_name
+
+        return {**common,
+                "README.md": MCP_README.format(name=md_name),
+                "api.py": MCP_API.format(name=name, description=description),
+                ".mcp.json": MCP_JSON.format(server=mcp_server_name(md_name)),
+                "tests/test_mcp.py": MCP_TEST,
+                "pyproject.toml": MCP_PYPROJECT.format(script=_script_name(md_name),
+                                                       description=description.replace('"', "'"), **_pin()),
+                "conftest.py": CONFTEST}
+
+    if template == "tool-server":
+        # A package that is its own command (src layout), no web app, no model key.
+        script = _script_name(md_name)
+        package = script.replace("-", "_") + "_tools"
+        env = re.sub(r"[^A-Z0-9]+", "_", script.upper()).strip("_") or "APP"
+        from . import __version__
+
+        major, minor = (int(x) for x in __version__.split(".")[:2])
+        fields = {"name": md_name, "py_name": name, "script": script, "package": package, "env": env,
+                  # Already JSON-escaped (_py_literal): JSON's escapes are also a TOML basic string's.
+                  "description": description,
+                  "major_minor": f"{major}.{minor}", "next_minor": f"{major}.{minor + 1}"}
+        return {
+            ".gitignore": TOOL_SERVER_GITIGNORE,
+            ".env.example": f"# The secrets this server reads (values never go in a client config).\n"
+                            f"# Copy to a file only you can read (chmod 600) and pass --env-file.\n{env}_API_TOKEN=\n",
+            "README.md": TOOL_SERVER_README.format(**fields),
+            "AGENTS.md": AGENTS_MD.format(name=md_name) + "\n" + TOOL_SERVER_AGENTS.format(**fields),
+            "CLAUDE.md": CLAUDE_MD,
+            "pyproject.toml": TOOL_SERVER_PYPROJECT.format(**fields),
+            f"src/{package}/__init__.py": TOOL_SERVER_INIT.format(**fields),
+            f"src/{package}/server.py": TOOL_SERVER_PY.format(**fields),
+            "tests/test_tools.py": TOOL_SERVER_TEST.format(**fields),
+            ".github/workflows/publish.yml": TOOL_SERVER_WORKFLOW.format(**fields),
+        }
+
+    if template == "cli":
+        script = _script_name(md_name)
+        return {**common,
+                "README.md": CLI_README.format(name=md_name, script=script),
+                "AGENTS.md": common["AGENTS.md"] + "\n" + CLI_AGENTS_BLOCK.format(name=md_name, script=script),
+                "api.py": CLI_API.format(name=name, description=description, script=script),
+                "pyproject.toml": CLI_PYPROJECT.format(script=script, description=description.replace('"', "'"),
+                                                       **_pin()),
+                "tests/test_cli.py": CLI_TEST.format(script=script),
+                "conftest.py": CONFTEST}
 
     return {
         **common,
@@ -584,7 +669,7 @@ def daily_report(ctx, input):
 # conversational agent a procedure it is not free to improvise around.
 app.agent(
     "supervisor",
-    model="claude-opus-5",
+    model="claude-opus-5-5",
     description="Runs the queue.",
     system="You supervise a support queue. Use the triage behaviour rather than "
            "grading tickets yourself.",
@@ -625,7 +710,7 @@ app.anonymous_scopes("read")
 # Point "fast" at a local model to do the cheap work for free:
 #     app.models(fast="ollama/qwen3.5:9b")
 
-app.models(default="claude-opus-5", fast="claude-haiku-4-5-20251001")
+app.models(default="claude-opus-5-5", fast="claude-haiku-5-5")
 
 
 # --- Data -------------------------------------------------------------------
@@ -1103,7 +1188,7 @@ app.rate_limit(per_second=50, burst=100)
 # Point "fast" at a local model to do them for free:
 #     app.models(fast="ollama/qwen3.5:9b")
 
-app.models(default="claude-opus-5", fast="claude-haiku-4-5-20251001")
+app.models(default="claude-opus-5-5", fast="claude-haiku-5-5")
 
 
 # --- Data the swarm reads ---------------------------------------------------
@@ -1245,5 +1330,683 @@ app.eval(
 '''
 
 
-TEMPLATES = ("api", "fullstack", "agent", "behaviour", "orchestration", "swarm", "robotics", "hub")
+
+
+CONFTEST = '''"""Puts the project root on sys.path, so the tests import api.py."""
+'''
+
+MCP_API = '''\
+"""{name} — an MCP server for AI agents: tools, a resource, a template and a prompt.
+
+Every tool is also an HTTP endpoint and an agent CLI command. Run it over stdio
+(`webcortex mcp serve api.py --stdio`) for Claude Desktop, Claude Code, Cursor or
+Codex, or over HTTP (`webcortex dev`, MCP at /_webcortex/mcp).
+"""
+
+from typing import TypedDict
+
+from webcortex import HTTPError, WebCortex
+
+app = WebCortex("{name}", description="{description}")
+
+# A client's key reaches the MCP endpoint (webcortex:mcp) and the tools its
+# other scopes allow, and nothing else. Purging needs a scope it does not have.
+app.api_key("WEBCORTEX_API_KEY", id="agent", scopes=["webcortex:mcp", "notes:read", "notes:write"])
+app.rate_limit(per_second=20, burst=40)
+app.mcp(instructions="A small notes service. Search before you add.")
+
+NOTES: dict[int, dict] = {{
+    1: {{"id": 1, "title": "Invoice", "body": "Pay the March invoice."}},
+    2: {{"id": 2, "title": "Lunch", "body": "Noon on Friday."}},
+}}
+
+
+class Note(TypedDict):
+    id: int
+    title: str
+    body: str
+
+
+@app.tool(read_only=True, scopes=["notes:read"], examples=[{{"query": "invoice", "limit": 5}}])
+def search_notes(query: str, limit: int = 10) -> list[Note]:
+    """Search note titles and bodies. Returns at most `limit` notes."""
+    q = query.lower()
+    return [n for n in NOTES.values() if q in n["title"].lower() or q in n["body"].lower()][:limit]
+
+
+@app.get("/notes/{{id}}", tool=True, tool_name="get_note", scopes=["notes:read"],
+         resource="notes://{{id}}", title="Get a note")
+def get_note(id: int) -> Note:
+    """Return one note by id."""
+    if id not in NOTES:
+        raise HTTPError(404, f"no note {{id}}")
+    return NOTES[id]
+
+
+@app.tool(destructive=False, scopes=["notes:write"], examples=[{{"title": "Call Sam", "body": "About the lease."}}])
+def add_note(title: str, body: str) -> Note:
+    """Create a note. Only adds; never changes or removes one."""
+    nid = max(NOTES, default=0) + 1
+    NOTES[nid] = {{"id": nid, "title": title, "body": body}}
+    return NOTES[nid]
+
+
+@app.delete("/notes/{{id}}", tool=True, tool_name="delete_note", scopes=["notes:write"])
+def delete_note(id: int) -> dict:
+    """Delete one note. Cannot be undone."""
+    return {{"deleted": NOTES.pop(id, None) is not None}}
+
+
+@app.tool(destructive=True, approval="required", scopes=["notes:purge"])
+def purge_notes(confirm: bool = False) -> dict:
+    """Delete every note. Gated: runs only when an agent asks and a human approves."""
+    count = len(NOTES)
+    NOTES.clear()
+    return {{"purged": count}}
+
+
+@app.mcp_resource("notes://recent", title="Recent notes", scopes=["notes:read"])
+def recent() -> list[Note]:
+    """The ten most recent notes."""
+    return list(NOTES.values())[-10:]
+
+
+@app.mcp_prompt(title="Summarise a note")
+def summarise_note(id: str, style: str = "short") -> str:
+    """Ask for a summary of one note."""
+    return f"Read notes://{{id}} and summarise it in a {{style}} paragraph."
+
+
+# Next step: an agent that uses these tools (it needs a model key; see the `agent` starter):
+# app.agent("librarian", system="You keep the notes tidy.", tools=["search_notes", "add_note"],
+#           scopes=["notes:read", "notes:write"], max_steps=8, token_budget=20_000)
+'''
+
+MCP_TEST = '''\
+"""The MCP surface, tested in-process: no port, the real MCP handler."""
+
+from webcortex.testing import MCPTestClient
+
+from api import app
+
+
+def test_tools_are_listed_by_scope():
+    with MCPTestClient(app, scopes=["notes:read"]) as mcp:
+        names = [t["name"] for t in mcp.list_tools()]
+        assert "search_notes" in names and "add_note" not in names
+    with MCPTestClient(app) as anonymous:
+        assert anonymous.list_tools() == []
+
+
+def test_a_tool_call_returns_structured_content():
+    with MCPTestClient(app, scopes=["notes:read"]) as mcp:
+        res = mcp.call("search_notes", query="invoice")
+        assert not res.is_error and res.data[0]["title"] == "Invoice"
+
+
+def test_the_approval_gate_holds():
+    with MCPTestClient(app, scopes=["notes:read", "notes:write", "notes:purge"]) as mcp:
+        assert mcp.call("purge_notes", confirm=True).error_code == "WC309"
+
+
+def test_the_resource_and_the_template():
+    with MCPTestClient(app, scopes=["notes:read"]) as mcp:
+        assert "Invoice" in mcp.read("notes://recent").text
+        assert '"id": 2' in mcp.read("notes://2").text
+
+
+def test_the_prompt():
+    with MCPTestClient(app) as mcp:
+        prompt = mcp.get_prompt("summarise_note", id="1", style="long")
+        assert "notes://1" in prompt.text and "long" in prompt.text
+'''
+
+MCP_JSON = '''\
+{{
+  "mcpServers": {{
+    "{server}": {{
+      "type": "stdio",
+      "command": "webcortex",
+      "args": ["mcp", "serve", "api.py", "--stdio"],
+      "env": {{"WEBCORTEX_API_KEY": "${{WEBCORTEX_API_KEY:-}}"}}
+    }}
+  }}
+}}
+'''
+
+MCP_README = """\
+# {name}
+
+An MCP server built with [WebCortex](https://github.com/slimboi34/web_cortex_framework): every
+tool is also an HTTP endpoint and an agent CLI command.
+
+## Use it from an MCP client
+
+```bash
+export WEBCORTEX_API_KEY=$(webcortex keygen)
+webcortex mcp serve api.py --stdio           # what a client launches
+webcortex mcp install api.py --client claude-code --stdio --yes   # .mcp.json, absolute paths
+webcortex mcp install api.py --client claude-desktop --yes        # or cursor, codex
+```
+
+`.mcp.json` is already here for Claude Code, launching `webcortex` from your PATH. The key is
+referenced, never written: `WEBCORTEX_API_KEY` from your environment.
+
+Over HTTP: `webcortex dev`, then point a client at http://127.0.0.1:8000/_webcortex/mcp with the
+key in `x-api-key`.
+
+## Try it
+
+```bash
+webcortex mcp list api.py --scopes notes:read
+webcortex mcp call search_notes api.py --scopes notes:read --args '{{"query": "invoice"}}'
+webcortex cli api.py search_notes --query invoice --scopes notes:read
+pytest
+```
+"""
+
+CLI_API = '''\
+"""{name} — a command-line tool for AI agents (and people), built on WebCortex.
+
+`{script} <tool> --flag value` runs a tool in this process; `--url` runs it on
+the served app. Off a terminal every command prints one JSON line and exits with
+a stable code. The same tools are an MCP server: `{script} mcp serve --stdio`.
+"""
+
+from typing import TypedDict
+
+from webcortex import HTTPError, WebCortex
+
+app = WebCortex("{name}", description="{description}")
+app.api_key("WEBCORTEX_API_KEY", id="agent", scopes=["webcortex:mcp", "tasks:read", "tasks:write"])
+app.rate_limit(per_second=20, burst=40)
+
+TASKS: dict[int, dict] = {{1: {{"id": 1, "title": "Write the report", "done": False}}}}
+
+
+class Task(TypedDict):
+    id: int
+    title: str
+    done: bool
+
+
+@app.tool(read_only=True, scopes=["tasks:read"], examples=[{{"done": False}}])
+def list_tasks(done: bool | None = None) -> list[Task]:
+    """List tasks, optionally only the done (or not done) ones."""
+    return [t for t in TASKS.values() if done is None or t["done"] == done]
+
+
+@app.tool(destructive=False, scopes=["tasks:write"], examples=[{{"title": "Book the venue"}}])
+def add_task(title: str) -> Task:
+    """Add a task."""
+    tid = max(TASKS, default=0) + 1
+    TASKS[tid] = {{"id": tid, "title": title, "done": False}}
+    return TASKS[tid]
+
+
+@app.tool(destructive=False, idempotent=True, scopes=["tasks:write"], examples=[{{"id": 1}}])
+def complete_task(id: int) -> Task:
+    """Mark a task done."""
+    if id not in TASKS:
+        raise HTTPError(404, f"no task {{id}}")
+    TASKS[id]["done"] = True
+    return TASKS[id]
+
+
+@app.tool(destructive=True, scopes=["tasks:write"], examples=[{{"id": 1}}])
+def delete_task(id: int) -> dict:
+    """Delete a task. Cannot be undone, so the CLI asks for --yes."""
+    return {{"deleted": TASKS.pop(id, None) is not None}}
+
+
+def main() -> None:
+    from webcortex.agentcli import seal_stdout
+
+    code = app.cli(prog="{script}")
+    seal_stdout()  # stdout carried the envelope: nothing else may follow it
+    raise SystemExit(code)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+CLI_TEST = '''\
+"""The agent CLI, driven the way an agent would: JSON out, exit codes, --yes, --dry-run, stdin."""
+
+import io
+import json
+import sys
+
+from api import app
+
+GRANT = ["--scopes", "tasks:read,tasks:write"]
+
+
+def run(capsys, *argv):
+    code = app.cli([*argv, *GRANT], prog="{script}")
+    out = capsys.readouterr().out
+    assert len(out.splitlines()) == 1, "one JSON line"
+    return code, json.loads(out)
+
+
+def test_a_tool_runs_and_prints_one_json_line(capsys):
+    code, doc = run(capsys, "list_tasks")
+    assert code == 0 and doc["ok"] is True and doc["result"][0]["title"] == "Write the report"
+
+
+def test_usage_errors_are_exit_2_with_a_hint(capsys):
+    code, doc = run(capsys, "add_task", "--titel", "x")
+    assert code == 2 and doc["error"]["code"] == "WC110" and "--title" in doc["error"]["hint"]
+
+
+def test_not_found_is_exit_3(capsys):
+    code, doc = run(capsys, "complete_task", "--id", "999")
+    assert code == 3 and doc["error"]["code"] == "WC207"
+
+
+def test_a_destructive_tool_needs_yes(capsys):
+    code, doc = run(capsys, "delete_task", "--id", "1")
+    assert code == 5 and doc["error"]["code"] == "WC327"
+    code, doc = run(capsys, "delete_task", "--id", "1", "--dry-run")
+    assert code == 0 and doc["dry_run"] is True and doc["would_run"] is True
+    code, doc = run(capsys, "delete_task", "--id", "1", "--yes")
+    assert code == 0 and doc["result"] == {{"deleted": True}}
+
+
+def test_arguments_from_stdin(capsys, monkeypatch):
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({{"title": "From stdin"}})))
+    code, doc = run(capsys, "add_task", "--input", "-")
+    assert code == 0 and doc["result"]["title"] == "From stdin"
+
+
+def test_the_manifest_lists_every_command(capsys):
+    code, doc = run(capsys, "manifest")
+    manifest = doc["result"]
+    assert {{c["name"] for c in manifest["commands"]}} >= {{"list_tasks", "add_task", "complete_task", "delete_task"}}
+    assert manifest["exit_codes"]["5"].startswith("confirmation")
+'''
+
+CLI_PYPROJECT = '''\
+[project]
+name = "{script}"
+version = "0.1.0"
+description = "{description}"
+requires-python = ">=3.12"
+dependencies = ["web-cortex-framework>={major_minor},<{next_minor}"]
+
+[project.scripts]
+{script} = "api:main"
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["api"]
+'''
+
+CLI_README = """\
+# {name}
+
+A command-line tool for AI agents, built with [WebCortex](https://github.com/slimboi34/web_cortex_framework).
+
+```bash
+pip install -e .
+export WEBCORTEX_API_KEY=$(webcortex keygen)
+{script} list
+{script} add_task --title "Book the venue"
+echo '{{"title": "From a pipe"}}' | {script} add_task --input -
+{script} delete_task --id 1 --dry-run
+{script} delete_task --id 1 --yes
+{script} mcp serve --stdio            # the same tools as an MCP server
+{script} agents-md --write            # refresh the block in AGENTS.md
+```
+
+Off a terminal every command prints one JSON line (`{{"ok": true, "result": ...}}` or
+`{{"ok": false, "error": {{"code", "message", "hint"}}}}`) and exits with a stable code: 0 ok,
+2 usage, 3 not found, 4 not permitted, 5 needs `--yes`, 9 needs approval. See
+`{script} --help` and docs/agent-cli.md in WebCortex.
+"""
+
+CLI_AGENTS_BLOCK = """\
+<!-- webcortex:agent-surfaces:start -->
+## Agent surfaces: {name}
+
+This app is an MCP server and a command-line tool for agents. Refresh this block with
+`{script} agents-md --write`.
+
+### MCP
+
+- stdio: `{script} mcp serve --stdio` (identity: `WEBCORTEX_API_KEY`, else `--scopes a,b`, else anonymous)
+- HTTP: `webcortex dev`, then `http://127.0.0.1:8000/_webcortex/mcp` (send the API key; it needs `webcortex:mcp`)
+
+### CLI
+
+- `{script} list` · `{script} describe <tool>` · `{script} schema <tool>` · `{script} manifest`
+- `{script} <tool> --flag value`; `--input '{{...}}'`, `--input @file.json` or `--input -` for the whole argument object.
+- Output: one JSON line off a terminal: `{{"ok": true, "result": ...}}` or `{{"ok": false, "error": {{"code", "message", "hint"}}}}`.
+- `--dry-run` checks scopes, gates and arguments without running anything.
+- Exit codes: 0 success; 1 the tool ran and failed; 2 usage or invalid arguments; 3 not found; 4 not authenticated or not permitted; 5 confirmation required; 6 rate limited; 7 unavailable; 8 the app could not be loaded; 9 human approval required; 10 halted; 130 interrupted.
+
+### Commands
+
+- `list_tasks`: List tasks, optionally only the done (or not done) ones.
+  `{script} list_tasks --no-done`
+- `add_task`: Add a task.
+  `{script} add_task --title 'Book the venue'`
+- `complete_task`: Mark a task done.
+  `{script} complete_task --id 1`
+- `delete_task`: Delete a task. (needs `--yes`)
+  `{script} delete_task --id 1 --yes`
+
+### What in-process mode cannot do
+
+Without `--url` the app runs in this process: actuators are refused (exit 10), approvals cannot be granted, and rate limits and sessions last one invocation. Use `--url` for the served app.
+<!-- webcortex:agent-surfaces:end -->
+"""
+
+
+TOOL_SERVER_PY = '''\
+"""{py_name}: tools for the {py_name} API, as an MCP server and a command line for agents.
+
+    {script} mcp serve                                 # stdio: what an MCP client launches
+    {script} list_issues --state open                  # the same tools from a shell
+    {script} mcp install --client claude-code --write  # a pinned, secret-free client entry
+    {script} doctor
+
+Everything dangerous goes through a declared helper: the upstream (one origin, no redirects, the
+token sent there only), the notes folder (relative names, no links), the secret (never printed).
+Strict mode (the default) refuses what this file does not declare. Run `{script} check` style
+lints with `webcortex check src/{package}/server.py`.
+"""
+
+from typing import TypedDict
+
+from webcortex import ToolServer
+
+app = ToolServer("{script}", instructions="Tools for the {py_name} issue tracker.")
+token = app.secret("{env}_API_TOKEN")
+api = app.upstream("{script}", "https://api.example.com/v1", bearer=token)
+notes = app.files("notes", "~/{script}-notes")
+
+
+class Issue(TypedDict):
+    id: int
+    title: str
+    state: str
+
+
+@app.tool(read_only=True, open_world=True, examples=[{{"state": "open"}}])
+def list_issues(state: str = "open") -> list[Issue]:
+    """Issues in the tracker with this state, newest first."""
+    return api.get("/issues", params={{"state": state}}).json()
+
+
+@app.tool(read_only=True, open_world=True)
+def get_issue(issue_id: int) -> Issue:
+    """One issue by id."""
+    return api.get("/issues/{{id}}", id=issue_id).json()
+
+
+@app.tool(destructive=True, open_world=True)
+def delete_issue(issue_id: int) -> dict:
+    """Delete an issue for good. The command line asks for --yes."""
+    api.delete("/issues/{{id}}", id=issue_id)
+    return {{"deleted": issue_id}}
+
+
+@app.tool(read_only=True)
+def read_note(name: str) -> str:
+    """Read a note (a relative name) from the notes folder."""
+    return notes.read_text(name)
+
+
+main = app.main
+'''
+
+TOOL_SERVER_INIT = '''\
+"""{py_name} tools: an MCP server and an agent CLI built with WebCortex."""
+'''
+
+TOOL_SERVER_TEST = '''\
+"""The tools against a fake upstream: no network, no real token."""
+
+import json
+
+import pytest
+
+from webcortex.testing import FakeUpstream, MCPTestClient
+
+from {package} import server
+
+TOKEN = "test-token-0123456789abcdef"
+ISSUE = {{"id": 7, "title": "Printer on fire", "state": "open"}}
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    monkeypatch.setenv("{env}_API_TOKEN", TOKEN)
+    server.token.reload()
+    routes = {{"GET /v1/issues": [ISSUE], "GET /v1/issues/7": ISSUE, "DELETE /v1/issues/7": (204, None)}}
+    with FakeUpstream(routes) as up:
+        monkeypatch.setattr(server, "api", server.api.replace(up.url + "/v1", allow_private=True, allow_http=True))
+        yield up
+
+
+def test_list_and_get_send_the_token_only_to_the_api(fake):
+    with MCPTestClient(server.app) as mcp:
+        assert mcp.call("list_issues", state="open").data == [ISSUE]
+        assert mcp.call("get_issue", issue_id=7).data == ISSUE
+    assert fake.requests[-1]["headers"]["authorization"] == f"Bearer {{TOKEN}}"
+    assert fake.requests[0]["query"] == {{"state": ["open"]}}
+
+
+def test_results_from_the_api_are_marked_untrusted(fake):
+    with MCPTestClient(server.app) as mcp:
+        assert mcp.call("get_issue", issue_id=7).raw["_meta"]["webcortex/untrusted"] is True
+
+
+def test_the_command_line(fake, capsys):
+    assert server.app.cli(["get_issue", "--issue-id", "7"], prog="{script}") == 0
+    assert json.loads(capsys.readouterr().out)["result"] == ISSUE
+    assert server.app.cli(["delete-issue", "--issue-id", "7"], prog="{script}") == 5, "destructive: needs --yes"
+    capsys.readouterr()
+    assert server.app.cli(["delete-issue", "--issue-id", "7", "--yes"], prog="{script}") == 0
+
+
+def test_a_note_outside_the_folder_is_refused():
+    with MCPTestClient(server.app) as mcp:
+        assert mcp.call("read_note", name="../../etc/passwd").error_code == "WC707"
+
+
+def test_the_token_never_leaves_in_a_result(fake):
+    fake.routes["GET /v1/issues/8"] = {{"id": 8, "title": TOKEN, "state": "open"}}
+    with MCPTestClient(server.app) as mcp:
+        assert TOKEN not in json.dumps(mcp.call("get_issue", issue_id=8).raw)
+
+
+def test_the_security_lints_pass():
+    from webcortex.lint import lint_app
+
+    assert lint_app(server.app)["problems"] == []
+'''
+
+TOOL_SERVER_PYPROJECT = '''\
+[project]
+name = "{script}-tools"
+version = "0.1.0"
+description = "{description}"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["web-cortex-framework>={major_minor},<{next_minor}"]
+
+[project.scripts]
+{script} = "{package}.server:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+'''
+
+TOOL_SERVER_README = """\
+# {name} tools
+
+An MCP server and an agent command line for the {name} API, built with
+[WebCortex](https://github.com/slimboi34/web_cortex_framework)'s `ToolServer`. One package, its own
+command: `{script}`.
+
+## Run it
+
+```bash
+pip install -e ".[dev]"            # or: uv pip install -e ".[dev]"
+export {env}_API_TOKEN=...          # the API token; never written into a config
+{script} doctor                     # secrets, the notes folder, strict mode, the lock
+{script} list_issues --state open   # a tool from the shell
+{script} mcp serve                  # stdio, what an MCP client launches
+pytest
+```
+
+## Install it in an MCP client
+
+```bash
+{script} mcp install --client claude-code --write      # .mcp.json in this project
+{script} mcp install --client claude-desktop --write   # names an --env-file to create (chmod 600)
+{script} mcp config --client cursor,vscode,codex,gemini,windsurf,goose,agent-sdk,json
+```
+
+Once published, entries are pinned: `uvx --from {script}-tools==0.1.0 {script} mcp serve`. Until
+then they run your local command by path (a WC733 warning says so). The token is referenced by
+name (`${{{env}_API_TOKEN}}`), never written.
+
+Over HTTP, with a token the client sends as `Authorization: Bearer ...`:
+
+```bash
+export {env}_MCP_TOKEN=$(webcortex keygen)
+{script} mcp serve --http --port 8765 --token-env {env}_MCP_TOKEN
+```
+
+## What it may reach
+
+| Capability | Declared in `server.py` |
+|---|---|
+| network | `https://api.example.com` only (`app.upstream`); no redirects; private addresses refused |
+| files | `~/{script}-notes`, read-only (`app.files`) |
+| programs | none |
+| secrets | `{env}_API_TOKEN` (by name) |
+
+`{script} manifest` prints the same declaration. Strict mode refuses anything else during a tool
+call; it is a tripwire, not a sandbox: for isolation run the server in a container or under the
+OS sandbox your platform offers.
+
+## Before you publish
+
+```bash
+webcortex check src/{package}/server.py   # security lints (exit 1 on a problem)
+{script} mcp pin --write                  # tools.lock: review changed tool definitions in PRs
+{script} mcp verify
+```
+
+`.github/workflows/publish.yml` runs the tests, `webcortex check` and `mcp verify`, builds with a
+pinned `uv build` in a job without the PyPI token, and publishes from a job that runs no build
+tooling (PyPI trusted publishing: no token in the repository).
+"""
+
+TOOL_SERVER_AGENTS = """\
+## Tool server rules
+
+This package is a WebCortex `ToolServer`: an MCP server and an agent CLI (`{script}`) for one
+API. Rules for extending it:
+
+- Reach the API through the declared upstream (`api.get("/path/{{id}}", id=...)`), never with
+  urllib, requests or httpx; files through `notes` (or another `app.files(...)`), never `open()`;
+  programs through `app.program("name").run(...)`, never `subprocess` with a shell.
+- Secrets: `app.secret("NAME")` and `.reveal()` where needed. Never `os.environ` for a credential,
+  never a literal.
+- Declare `read_only=True` or `destructive=True` on every tool, and `open_world=True` on a tool
+  whose results come from the API.
+- Descriptions are plain words for a person and a model: no orders to the model, no hidden text.
+- Never print to stdout: over stdio it is the protocol. Log to stderr.
+- After a change: `pytest`, `webcortex check src/{package}/server.py` (must exit 0), then
+  `{script} mcp pin --write` and commit `tools.lock`.
+"""
+
+TOOL_SERVER_WORKFLOW = """\
+name: publish
+
+on:
+  release:
+    types: [published]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.13"
+      - run: python -m pip install -e ".[dev]"
+      - run: pytest
+      - run: webcortex check src/{package}/server.py
+      - run: {script} mcp verify
+  # The build runs in a job of its own, without id-token: a build backend or one of its
+  # dependencies cannot mint a PyPI token. Only the publish job, which runs no build tooling,
+  # may ask for one. uv is pinned to one version.
+  build:
+    if: github.event_name == 'release'
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          version: "0.13.9"
+      - run: uv build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+  publish:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write   # PyPI trusted publishing: no token stored in the repository
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33  # v1.14.2
+"""
+
+TOOL_SERVER_GITIGNORE = """\
+__pycache__/
+*.egg-info/
+dist/
+build/
+.venv/
+.env
+*.env
+"""
+
+
+TEMPLATES = ("api", "fullstack", "agent", "behaviour", "orchestration", "swarm", "robotics", "hub", "mcp", "cli",
+             "tool-server")
 

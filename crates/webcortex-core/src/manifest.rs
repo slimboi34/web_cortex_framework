@@ -56,6 +56,240 @@ pub struct Manifest {
     /// Span traces of agent, flow and behaviour runs. See [`crate::trace`].
     #[serde(default)]
     pub tracing: TracingConfig,
+    /// Server-level MCP settings (`app.mcp(...)`). See [`crate::surface`].
+    #[serde(default)]
+    pub mcp: McpConfig,
+    /// Routes also offered as MCP resources (`@app.mcp_resource`, `resource=`).
+    #[serde(default)]
+    pub mcp_resources: Vec<ResourceDef>,
+    /// Routes offered as MCP prompts (`@app.mcp_prompt`).
+    #[serde(default)]
+    pub mcp_prompts: Vec<PromptDef>,
+    /// What tool code may reach (`app.upstream`, `app.files`, `app.program`,
+    /// `app.secret`), declared in Python and enforced by its guard helpers.
+    /// Kept as declared (names, never a secret value) for the CLI manifest.
+    #[serde(default)]
+    pub capabilities: Option<serde_json::Value>,
+    /// Secrets the app declared, by name. Each is read (the environment
+    /// variable, else the file `NAME_FILE` names) and scrubbed from every
+    /// result, error and log line a surface sends. See [`crate::hygiene`].
+    #[serde(default)]
+    pub secrets: Vec<SecretDef>,
+    /// The JSONL audit log (`audit=` / `--audit-log` / `WEBCORTEX_AUDIT_LOG`).
+    #[serde(default)]
+    pub audit: AuditConfig,
+    /// The distribution that owns a tool server's command (`ToolServer`).
+    #[serde(default)]
+    pub package: Option<serde_json::Value>,
+}
+
+/// A secret declared with `app.secret("NAME", ...)`: its name, never its value.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecretDef {
+    pub name: String,
+    #[serde(default = "yes")]
+    pub required: bool,
+    #[serde(default = "default_secret_min")]
+    pub min_length: usize,
+}
+
+fn default_secret_min() -> usize {
+    8
+}
+
+/// Where audit records go: a file path, `"-"` for stderr, or nowhere.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AuditConfig {
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Agent surfaces: MCP resources, prompts and server settings
+// ---------------------------------------------------------------------------
+
+/// Server-level settings for the MCP endpoint and the agent CLI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpConfig {
+    /// What the server tells a client about itself. Empty: the app's description.
+    #[serde(default)]
+    pub instructions: String,
+    /// Items per page of `tools/list`, `resources/list`, `resources/templates/list`
+    /// and `prompts/list`.
+    #[serde(default = "default_page_size")]
+    pub page_size: usize,
+    /// Offer the `webcortex_*` tools and `webcortex://` resources to callers
+    /// who may read the control plane.
+    #[serde(default = "yes")]
+    pub builtins: bool,
+    /// Advertise each tool's `outputSchema` and hold its results to it (WC326).
+    #[serde(default = "yes")]
+    pub output_schemas: bool,
+    /// A second path that serves the same MCP endpoint, under the same rule.
+    #[serde(default)]
+    pub mount: Option<String>,
+}
+
+fn default_page_size() -> usize {
+    200
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self { instructions: String::new(), page_size: default_page_size(), builtins: true, output_schemas: true, mount: None }
+    }
+}
+
+/// A GET route also offered as an MCP resource, at a fixed URI or an RFC 6570
+/// level-1 template whose variables are the route's path parameters.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourceDef {
+    pub uri: String,
+    pub name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_resource_mime")]
+    pub mime_type: String,
+    pub route_id: u32,
+}
+
+fn default_resource_mime() -> String {
+    "application/json".into()
+}
+
+impl ResourceDef {
+    /// The template's variable names, in order; empty for a fixed URI.
+    pub fn variables(&self) -> Vec<&str> {
+        template_variables(&self.uri)
+    }
+
+    pub fn is_template(&self) -> bool {
+        self.uri.contains('{')
+    }
+}
+
+/// A POST route offered as an MCP prompt. Its arguments are strings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptDef {
+    pub name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub arguments: Vec<PromptArgument>,
+    pub route_id: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptArgument {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub required: bool,
+}
+
+/// The `{name}` variables of an RFC 6570 level-1 template, in order.
+pub fn template_variables(uri: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = uri;
+    while let Some(open) = rest.find('{') {
+        let Some(close) = rest[open..].find('}') else { break };
+        out.push(&rest[open + 1..open + close]);
+        rest = &rest[open + close + 1..];
+    }
+    out
+}
+
+/// Why `uri` cannot be an MCP resource URI or level-1 template, if it cannot.
+pub fn resource_uri_problem(uri: &str) -> Option<String> {
+    let Some((scheme, rest)) = uri.split_once(':') else {
+        return Some("it has no scheme (e.g. notes://recent)".into());
+    };
+    let mut chars = scheme.chars();
+    if !chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return Some(format!("its scheme {scheme:?} is not a URI scheme"));
+    }
+    if scheme.eq_ignore_ascii_case("webcortex") {
+        return Some("the webcortex:// scheme is reserved for the framework's own resources".into());
+    }
+    if rest.is_empty() {
+        return Some("it has nothing after the scheme".into());
+    }
+    if uri.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '<' | '>' | '\\' | '^' | '`' | '|')) {
+        return Some("it contains a space, a control character or a character URIs do not allow".into());
+    }
+    // Level 1 only: `{name}`, a plain name, no operators, no nesting.
+    let mut depth = 0;
+    for c in uri.chars() {
+        match c {
+            '{' if depth == 0 => depth = 1,
+            '}' if depth == 1 => depth = 0,
+            '{' | '}' => return Some("its braces do not pair up".into()),
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Some("its braces do not pair up".into());
+    }
+    let vars = template_variables(uri);
+    for v in &vars {
+        if v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Some(format!(
+                "{{{v}}} is not a level-1 template variable (a plain name; operators such as + # / ? are not supported)"
+            ));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    if let Some(dup) = vars.iter().find(|v| !seen.insert(**v)) {
+        return Some(format!("the variable {{{dup}}} appears twice"));
+    }
+    if uri.contains("}{") {
+        return Some("two variables are adjacent, so a URI could not be split between them".into());
+    }
+    None
+}
+
+/// Whether a fixed `uri` would match `template` (each variable is one
+/// non-empty run of characters up to the template's next literal).
+pub fn template_matches<'u>(template: &str, uri: &'u str) -> Option<Vec<(String, &'u str)>> {
+    let mut out = Vec::new();
+    let mut t = template;
+    let mut u = uri;
+    loop {
+        match t.find('{') {
+            None => return (t == u).then_some(out),
+            Some(open) => {
+                let literal = &t[..open];
+                u = u.strip_prefix(literal)?;
+                let close = open + t[open..].find('}')?;
+                let name = &t[open + 1..close];
+                t = &t[close + 1..];
+                // The value runs to the next literal, and never across a '/':
+                // a variable is one path segment.
+                let next_literal = t.find('{').map_or(t, |n| &t[..n]);
+                let end = if next_literal.is_empty() {
+                    u.find('/').unwrap_or(u.len())
+                } else {
+                    let stop = u.find(next_literal)?;
+                    if u[..stop].contains('/') {
+                        return None;
+                    }
+                    stop
+                };
+                if end == 0 || (next_literal.is_empty() && !t.is_empty() && end != u.len()) {
+                    return None;
+                }
+                out.push((name.to_string(), &u[..end]));
+                u = &u[end..];
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -305,10 +539,42 @@ pub struct ProviderDef {
     /// Environment variable holding the API key, if the endpoint needs one.
     #[serde(default)]
     pub api_key_env: Option<String>,
+    /// The `anthropic-version` header for a `kind="anthropic"` provider
+    /// (`YYYY-MM-DD`); unset, `WEBCORTEX_ANTHROPIC_VERSION` or `2023-06-01`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
+    /// Send the key over plain `http://` to a host that is not this machine.
+    /// Off: such an endpoint is refused (WC111).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_insecure: bool,
+}
+
+/// The default for `max_tool_calls`: generous for any real tree, and a bound
+/// on a fan-out of fan-outs, which spends no tokens when its workers are plain
+/// routes (2.10.0's map of maps could make a million calls).
+pub const DEFAULT_TREE_TOOL_CALLS: u64 = 2_000;
+
+fn default_tree_tool_calls() -> Option<u64> {
+    Some(DEFAULT_TREE_TOOL_CALLS)
 }
 
 fn default_provider_kind() -> String {
     "openai".into()
+}
+
+impl ModelsConfig {
+    /// Whether a concrete model name is served over the Anthropic Messages
+    /// API: a declared provider of that kind, `anthropic/…`, or a bare name
+    /// that is not OpenAI's (the rule `ProviderRegistry::route` follows).
+    pub fn speaks_anthropic(&self, concrete: &str) -> bool {
+        match concrete.split_once('/') {
+            Some((prefix, _)) => match self.providers.get(prefix) {
+                Some(p) => p.kind == "anthropic",
+                None => prefix == "anthropic",
+            },
+            None => crate::agent::registry::ProviderRegistry::provider_name(concrete) == "anthropic",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
@@ -430,6 +696,16 @@ pub struct FlowDef {
     /// Budget for the whole flow, including every nested agent and behaviour.
     #[serde(default)]
     pub token_budget: Option<u64>,
+    /// Most tool calls (flow steps, agent tool calls and handoffs, behaviour
+    /// calls) in the whole request tree this run starts, counted together;
+    /// set by the tree's root, as `token_budget` is. `None` is no limit.
+    #[serde(default = "default_tree_tool_calls")]
+    pub max_tool_calls: Option<u64>,
+    /// Wall-clock seconds for the whole request tree this run starts: no
+    /// model call or tool call starts after it. `None` is no limit (the
+    /// route's own timeout still applies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_seconds: Option<f64>,
     #[serde(default)]
     pub input_schema: Option<serde_json::Value>,
 }
@@ -586,6 +862,15 @@ pub struct AuthConfig {
     /// default: unauthenticated means unprivileged.
     #[serde(default)]
     pub anonymous_scopes: Vec<String>,
+    /// Also accept an API key sent as `Authorization: Bearer <key>` (the form
+    /// MCP clients send). Set by `<prog> mcp serve --http --token-env VAR`.
+    #[serde(default)]
+    pub bearer_api_keys: bool,
+    /// The most any principal may hold (`mcp serve --http --scopes a,b`): every
+    /// principal's scopes, the token's, an API key's, a JWT's and an anonymous
+    /// caller's, are cut to these (and `webcortex:mcp`). `None`: no cap.
+    #[serde(default)]
+    pub scope_cap: Option<Vec<String>>,
 }
 
 fn default_api_key_header() -> String {
@@ -790,6 +1075,16 @@ pub struct BehaviourDef {
     pub max_steps: u32,
     #[serde(default)]
     pub token_budget: Option<u64>,
+    /// Most tool calls (flow steps, agent tool calls and handoffs, behaviour
+    /// calls) in the whole request tree this run starts, counted together;
+    /// set by the tree's root, as `token_budget` is. `None` is no limit.
+    #[serde(default = "default_tree_tool_calls")]
+    pub max_tool_calls: Option<u64>,
+    /// Wall-clock seconds for the whole request tree this run starts: no
+    /// model call or tool call starts after it. `None` is no limit (the
+    /// route's own timeout still applies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_seconds: Option<f64>,
     #[serde(default = "default_behaviour_model")]
     pub model: String,
     #[serde(default = "default_max_tokens")]
@@ -881,6 +1176,36 @@ pub struct ServerConfig {
     /// sockets cannot exhaust file descriptors or memory. `0` means no cap.
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
+    /// A standalone tool server (`ToolServer`): over HTTP only the MCP
+    /// endpoint (and health) is served, never the tool routes or the rest of
+    /// the control plane, and the `Host` check is always on for a loopback bind.
+    #[serde(default)]
+    pub tools_only: bool,
+    /// Host names a loopback bind accepts besides localhost, 127.0.0.1 and
+    /// [::1]. Non-empty turns the `Host` check on for an ordinary app.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    /// Bytes of a tool's encoded result on the agent surfaces (MCP, the CLI)
+    /// when the tool sets none (WC716). `None`: no cap.
+    #[serde(default)]
+    pub max_output_bytes: Option<usize>,
+    /// Tool calls at once on the agent surfaces (WC717). `None`: no cap.
+    #[serde(default)]
+    pub max_concurrent: Option<usize>,
+    /// Connections one peer address may hold open at once (review round 2, J1;
+    /// a standalone tool server sets 8). Past it a new one is closed at once.
+    /// `None`: no per-peer cap.
+    #[serde(default)]
+    pub max_connections_per_peer: Option<usize>,
+    /// The same for a loopback peer, which every local client shares (a tool server sets 32).
+    /// `None`: `max_connections_per_peer`.
+    #[serde(default)]
+    pub max_connections_per_loopback_peer: Option<usize>,
+    /// Seconds every tool slot may be held by bodies past their timeout before
+    /// the server reports unhealthy and exits with status 7 (decision D3; a
+    /// standalone tool server sets 60). `None`: never.
+    #[serde(default)]
+    pub stuck_grace_secs: Option<u64>,
 }
 
 fn default_max_connections() -> usize {
@@ -934,6 +1259,13 @@ impl Default for ServerConfig {
             approval_ttl_secs: default_approval_ttl(),
             start_halted: false,
             max_connections: default_max_connections(),
+            tools_only: false,
+            allowed_hosts: Vec::new(),
+            max_output_bytes: None,
+            max_concurrent: None,
+            stuck_grace_secs: None,
+            max_connections_per_peer: None,
+            max_connections_per_loopback_peer: None,
         }
     }
 }
@@ -970,6 +1302,14 @@ pub struct Upstream {
     /// response held that much memory per request.
     #[serde(default = "default_max_response_bytes")]
     pub max_response_bytes: usize,
+    /// Header name -> the secret (environment variable, or `NAME_FILE`) whose
+    /// value it carries, resolved at startup like `bearer_env`.
+    #[serde(default)]
+    pub secret_headers: BTreeMap<String, String>,
+    /// On a tool server, the upstream may resolve to loopback, private,
+    /// link-local or CGNAT addresses (never metadata). See [`crate::netguard`].
+    #[serde(default)]
+    pub allow_private: bool,
 }
 
 fn default_timeout_ms() -> u64 {
@@ -1010,6 +1350,33 @@ pub struct Route {
     /// refuses to run while the emergency stop is engaged.
     #[serde(default)]
     pub actuator: bool,
+
+    // ---- Per-call limits on the agent surfaces (2.11, tool servers). ----
+    /// Seconds a tool call may take; `None`: the server's timeout.
+    #[serde(default)]
+    pub timeout_secs: Option<f64>,
+    /// Bytes of the encoded result; `None`: the server's `max_output_bytes`.
+    #[serde(default)]
+    pub max_output_bytes: Option<usize>,
+    /// `"error"` (WC716) or `"truncate"` (cut a string or a list, mark it).
+    #[serde(default)]
+    pub on_overflow: Option<String>,
+    /// `true`, `false` or `"wrap"`: the result is content from outside the
+    /// server's control. `None`: the route's `open_world`, and always for a
+    /// resource.
+    #[serde(default)]
+    pub untrusted: Option<serde_json::Value>,
+    /// `"digest"` (the default) or `"redacted"`: argument values in the audit log.
+    #[serde(default)]
+    pub audit_args: Option<String>,
+}
+
+/// How a route's results are marked on the agent surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Untrusted {
+    No,
+    Mark,
+    Wrap,
 }
 
 /// Controls whether a route is visible to agents as a callable tool.
@@ -1032,6 +1399,20 @@ pub struct ToolExposure {
     /// Scopes the caller must hold. Enforced before the op runs.
     #[serde(default)]
     pub scopes: Vec<String>,
+    /// A human name for the tool: MCP `title`, the CLI's help heading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Whether calling the tool may destroy something; `None` = not declared.
+    /// See [`Manifest::destructive_of`] for the effective value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destructive: Option<bool>,
+    /// MCP `openWorldHint`; `None` = proxies and actuators yes, else no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_world: Option<bool>,
+    /// Argument objects shown in CLI help, `describe` and AGENTS.md. Never
+    /// sent in an MCP description.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub examples: Vec<serde_json::Value>,
 }
 
 /// The executable core. Each variant is a different answer to "who serves this
@@ -1201,6 +1582,16 @@ pub struct AgentDef {
     /// Hard ceiling on tokens per run. Enforced by the runtime, not the model.
     #[serde(default)]
     pub token_budget: Option<u64>,
+    /// Most tool calls (flow steps, agent tool calls and handoffs, behaviour
+    /// calls) in the whole request tree this run starts, counted together;
+    /// set by the tree's root, as `token_budget` is. `None` is no limit.
+    #[serde(default = "default_tree_tool_calls")]
+    pub max_tool_calls: Option<u64>,
+    /// Wall-clock seconds for the whole request tree this run starts: no
+    /// model call or tool call starts after it. `None` is no limit (the
+    /// route's own timeout still applies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_seconds: Option<f64>,
     /// Scopes this agent may exercise. Always intersected with the scopes of
     /// whoever started the run — an agent is a delegate, never an escalation.
     #[serde(default)]
@@ -1244,6 +1635,12 @@ pub struct AgentDef {
     /// [`crate::agent::MAX_OUTPUT_REPAIRS`] corrections fails the run (WC318).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<serde_json::Value>,
+    /// Anthropic beta features, sent as the `anthropic-beta` header (`server-side-fallback-2026-07-01`,
+    /// a compaction or task-budget beta). Only for a model the Anthropic provider serves (a boot
+    /// error otherwise), and each token is `[a-z0-9-]` so the header cannot be broken out of. The
+    /// body fields a beta needs go in `options`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub betas: Vec<String>,
 }
 
 fn default_max_tokens() -> u32 {
@@ -1266,6 +1663,19 @@ impl Manifest {
             }
             if let Some(problem) = options_problem(&a.options) {
                 return Err(format!("agent {:?}: {problem}", a.name));
+            }
+            if !a.betas.is_empty() {
+                if let Some(problem) = a.betas.iter().find_map(|b| crate::agent::provider::beta_problem(b)) {
+                    return Err(format!("agent {:?}: {problem}", a.name));
+                }
+                let concrete = crate::agent::registry::resolve_alias_in(&crate::agent::registry::aliases_of(&self.models), &a.model);
+                if !self.models.speaks_anthropic(&concrete) {
+                    return Err(format!(
+                        "agent {:?} sets betas, which are Anthropic request headers, but its model {:?} \
+                         is served by another provider; remove betas or use a Claude model",
+                        a.name, concrete
+                    ));
+                }
             }
             if let Some(schema) = &a.output_schema {
                 if let Some(problem) = crate::schema::output_schema_problem(schema) {
@@ -1305,6 +1715,16 @@ impl Manifest {
         for (provider, options) in &self.models.options {
             if let Some(problem) = options_problem(options) {
                 return Err(format!("provider {provider:?}: {problem}"));
+            }
+        }
+        for (name, p) in &self.models.providers {
+            if let Some(v) = &p.api_version {
+                if p.kind != "anthropic" {
+                    return Err(format!("provider {name:?}: api_version is the anthropic-version header; only kind=\"anthropic\" takes it"));
+                }
+                if !crate::agent::provider::valid_api_version(v) {
+                    return Err(format!("provider {name:?}: api_version {v:?} is not an Anthropic API version (YYYY-MM-DD, e.g. 2026-10-21)"));
+                }
             }
         }
         if self.tracing.enabled && (self.tracing.keep == 0 || self.tracing.max_spans == 0) {
@@ -1682,7 +2102,221 @@ impl Manifest {
                 ));
             }
         }
+        self.validate_agent_surfaces()
+    }
+
+    /// The MCP settings, resources and prompts: each refers to a route that
+    /// exists, is of the right kind and is not behind an approval gate.
+    fn validate_agent_surfaces(&self) -> Result<(), String> {
+        if self.mcp.page_size == 0 {
+            return Err("mcp(page_size=...) must be at least 1".into());
+        }
+        if let Some(mount) = &self.mcp.mount {
+            if !mount.starts_with('/') || mount.len() < 2 || mount.contains(['{', '}', '?', '#']) {
+                return Err(format!("mcp(mount={mount:?}) must be a plain path such as \"/mcp\""));
+            }
+            if let Some(r) = self.routes.iter().find(|r| &r.path == mount) {
+                return Err(format!(
+                    "mcp(mount={mount:?}) collides with the route {} {}; pick another path",
+                    r.method, r.path
+                ));
+            }
+        }
+        for t in self.routes.iter().filter(|r| r.tool.expose) {
+            for (i, ex) in t.tool.examples.iter().enumerate() {
+                if !ex.is_object() {
+                    return Err(format!(
+                        "tool {:?}: examples[{i}] must be an object of arguments",
+                        t.tool_name()
+                    ));
+                }
+            }
+        }
+
+        let route_of = |id: u32| self.routes.iter().find(|r| r.id == id);
+        let mut names = std::collections::HashSet::new();
+        for res in &self.mcp_resources {
+            let who = format!("resource {:?} ({})", res.name, res.uri);
+            if res.name.is_empty() || !names.insert(res.name.as_str()) {
+                return Err(format!("{who}: every MCP resource needs a distinct, non-empty name"));
+            }
+            if let Some(problem) = resource_uri_problem(&res.uri) {
+                return Err(format!("{who}: not a usable resource URI: {problem}"));
+            }
+            let Some(route) = route_of(res.route_id) else {
+                return Err(format!("{who} points at route {}, which does not exist", res.route_id));
+            };
+            if route.method != "GET" {
+                return Err(format!("{who} is backed by {} {}; a resource is read with GET", route.method, route.path));
+            }
+            if route.approval == Approval::Required {
+                return Err(format!(
+                    "{who} is backed by {} {}, which requires approval; a resource is read with nobody \
+                     to ask, so a gated route cannot be one",
+                    route.method, route.path
+                ));
+            }
+            let mut vars: Vec<&str> = res.variables();
+            let mut params: Vec<String> = route
+                .path
+                .split('/')
+                .filter_map(|s| s.strip_prefix('{').and_then(|s| s.strip_suffix('}')))
+                .map(|s| s.trim_start_matches('*').to_string())
+                .collect();
+            vars.sort_unstable();
+            params.sort_unstable();
+            if vars != params.iter().map(String::as_str).collect::<Vec<_>>() {
+                return Err(format!(
+                    "{who}: the template's variables [{}] must be exactly the route's path parameters [{}] ({} {})",
+                    vars.join(", "),
+                    params.join(", "),
+                    route.method,
+                    route.path
+                ));
+            }
+        }
+        // Two resources one URI could address: the same fixed URI, or two
+        // templates of the same shape. A fixed URI a template also matches is
+        // not one: `resources/read` tries fixed URIs first.
+        let shape = |uri: &str| {
+            let mut out = String::new();
+            let mut inside = false;
+            for c in uri.chars() {
+                match c {
+                    '{' => {
+                        inside = true;
+                        out.push_str("{}");
+                    }
+                    '}' => inside = false,
+                    _ if !inside => out.push(c),
+                    _ => {}
+                }
+            }
+            out
+        };
+        for (i, a) in self.mcp_resources.iter().enumerate() {
+            for b in &self.mcp_resources[i + 1..] {
+                let overlap = match (a.is_template(), b.is_template()) {
+                    (false, false) => a.uri == b.uri,
+                    (true, true) => shape(&a.uri) == shape(&b.uri),
+                    _ => false,
+                };
+                if overlap {
+                    return Err(format!(
+                        "resources {:?} ({}) and {:?} ({}) overlap: one URI could address both",
+                        a.name, a.uri, b.name, b.uri
+                    ));
+                }
+            }
+        }
+
+        let mut names = std::collections::HashSet::new();
+        for p in &self.mcp_prompts {
+            let who = format!("prompt {:?}", p.name);
+            if p.name.is_empty() || !names.insert(p.name.as_str()) {
+                return Err(format!("{who}: every MCP prompt needs a distinct, non-empty name"));
+            }
+            let Some(route) = route_of(p.route_id) else {
+                return Err(format!("{who} points at route {}, which does not exist", p.route_id));
+            };
+            if route.approval == Approval::Required {
+                return Err(format!(
+                    "{who} is backed by {} {}, which requires approval; a prompt is rendered with nobody \
+                     to ask, so a gated route cannot be one",
+                    route.method, route.path
+                ));
+            }
+            if let Op::Flow { flow } = &route.op
+                && let Some((_, gated)) = self.gated_tool_in_flow(flow)
+            {
+                return Err(format!("{who} runs the approval-gated tool {gated:?}; a prompt cannot wait for a human"));
+            }
+            let props = route.input_schema.as_ref().and_then(|s| s.get("properties")).and_then(|p| p.as_object());
+            for arg in &p.arguments {
+                let ty = props.and_then(|m| m.get(&arg.name)).and_then(|s| s.get("type"));
+                let is_string = match ty {
+                    Some(serde_json::Value::String(t)) => t == "string",
+                    Some(serde_json::Value::Array(ts)) => {
+                        ts.iter().all(|t| t == "string" || t == "null") && ts.iter().any(|t| t == "string")
+                    }
+                    _ => false,
+                };
+                if !is_string {
+                    return Err(format!(
+                        "{who}: argument {:?} must be a str (MCP prompt arguments are strings)",
+                        arg.name
+                    ));
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Whether calling `route` as a tool may destroy something, computed once
+    /// for MCP annotations, the CLI's `--yes` rule and `webcortex check`:
+    ///
+    /// 1. `destructive=` declared: that;
+    /// 2. `read_only`: no;
+    /// 3. an actuator, or a DELETE: yes;
+    /// 4. an agent, behaviour or flow: yes when any tool it can reach is
+    ///    destructive or undeclared, else no;
+    /// 5. anything else: `None`, not declared, which MCP clients and the CLI
+    ///    treat as destructive.
+    pub fn destructive_of(&self, route: &Route) -> Option<bool> {
+        let mut seen = std::collections::HashSet::new();
+        self.destructive_walk(route, &mut seen)
+    }
+
+    fn destructive_walk(&self, route: &Route, seen: &mut std::collections::HashSet<u32>) -> Option<bool> {
+        if let Some(d) = route.tool.destructive {
+            return Some(d);
+        }
+        if route.tool.read_only {
+            return Some(false);
+        }
+        if route.actuator || route.method == "DELETE" {
+            return Some(true);
+        }
+        if !seen.insert(route.id) {
+            // Already being decided further up the walk: adds nothing.
+            return Some(false);
+        }
+        let reachable: Vec<String> = match &route.op {
+            Op::Agent { agent } => {
+                let mut agents = vec![agent.clone()];
+                agents.extend(self.handoff_closure(agent));
+                agents
+                    .iter()
+                    .filter_map(|a| self.agents.iter().find(|d| &d.name == a))
+                    .flat_map(|d| d.tools.iter().cloned())
+                    .collect()
+            }
+            Op::Behaviour { behaviour } => match self.behaviours.iter().find(|b| &b.name == behaviour) {
+                // No list means "whatever its caller can": every exposed tool.
+                Some(b) if b.tools.is_empty() => self
+                    .routes
+                    .iter()
+                    .filter(|r| r.tool.expose && r.id != route.id)
+                    .map(|r| r.tool_name())
+                    .collect(),
+                Some(b) => b.tools.clone(),
+                None => return None,
+            },
+            Op::Flow { flow } => match self.flow(flow) {
+                Some(def) => def.kind.steps().iter().map(|s| s.tool.clone()).collect(),
+                None => return None,
+            },
+            _ => return None,
+        };
+        for name in reachable {
+            let Some(target) = self.routes.iter().find(|r| r.tool.expose && r.tool_name() == name) else {
+                continue;
+            };
+            if self.destructive_walk(target, seen) != Some(false) {
+                return Some(true);
+            }
+        }
+        Some(false)
     }
 
     /// Every agent a run started at `agent` can be handed to, directly or
@@ -1827,6 +2461,33 @@ fn edit_distance(a: &str, b: &str) -> usize {
 }
 
 impl Route {
+    /// Whether results are content from outside the server's control: as
+    /// declared, else the route's `open_world` (resources default to marked).
+    pub fn untrusted(&self, is_resource: bool) -> Untrusted {
+        match &self.untrusted {
+            Some(serde_json::Value::Bool(true)) => Untrusted::Mark,
+            Some(serde_json::Value::Bool(false)) => Untrusted::No,
+            Some(serde_json::Value::String(s)) if s == "wrap" => Untrusted::Wrap,
+            _ if is_resource || self.open_world() => Untrusted::Mark,
+            _ => Untrusted::No,
+        }
+    }
+
+    /// MCP `openWorldHint`: as declared, else proxies and actuators.
+    pub fn open_world(&self) -> bool {
+        self.tool.open_world.unwrap_or(self.actuator || matches!(self.op, Op::Proxy { .. }))
+    }
+
+    /// The cap on a tool result's encoded size, if any.
+    pub fn max_output(&self, server: &ServerConfig) -> Option<usize> {
+        self.max_output_bytes.or(server.max_output_bytes)
+    }
+
+    /// Whether an over-cap string or list result is cut rather than refused.
+    pub fn truncates(&self) -> bool {
+        self.on_overflow.as_deref() == Some("truncate")
+    }
+
     /// The name an agent sees. Derived from method+path when not given, so that
     /// exposing a tool is a one-word change rather than a naming exercise.
     pub fn tool_name(&self) -> String {
@@ -2035,5 +2696,190 @@ mod tests {
         assert_eq!(m.gated_tool_behind("outer"), None);
         assert_eq!(m.gated_tool_behind("asker"), None);
         assert_eq!(m.gated_tool_behind("nope"), None);
+    }
+
+    // ---- agent surfaces (2.11) -------------------------------------------
+
+    fn surface_manifest(extra: serde_json::Value) -> super::Manifest {
+        use serde_json::json;
+        let mut m = json!({
+            "name": "s",
+            "routes": [
+                {"id": 0, "method": "GET", "path": "/notes/{id}", "op": {"kind": "static", "body": {}},
+                 "tool": {"expose": true, "name": "get_note", "read_only": true}},
+                {"id": 1, "method": "POST", "path": "/notes", "op": {"kind": "static", "body": {}},
+                 "tool": {"expose": true, "name": "add_note", "destructive": false}},
+                {"id": 2, "method": "POST", "path": "/edit", "op": {"kind": "static", "body": {}},
+                 "tool": {"expose": true, "name": "edit_note"}},
+                {"id": 3, "method": "DELETE", "path": "/notes/{id}", "op": {"kind": "static", "body": {}},
+                 "tool": {"expose": true, "name": "delete_note"}},
+                {"id": 4, "method": "POST", "path": "/arm", "op": {"kind": "static", "body": {}},
+                 "tool": {"expose": true, "name": "arm"}, "actuator": true},
+                {"id": 5, "method": "POST", "path": "/purge", "op": {"kind": "static", "body": {}},
+                 "tool": {"expose": true, "name": "purge"}, "approval": "required"},
+                {"id": 6, "method": "POST", "path": "/a/reader", "op": {"kind": "agent", "agent": "reader"},
+                 "tool": {"expose": true, "name": "reader"}},
+                {"id": 7, "method": "POST", "path": "/a/writer", "op": {"kind": "agent", "agent": "writer"},
+                 "tool": {"expose": true, "name": "writer"}},
+                {"id": 8, "method": "POST", "path": "/f/safe", "op": {"kind": "flow", "flow": "safe"},
+                 "tool": {"expose": true, "name": "safe"}},
+                {"id": 9, "method": "POST", "path": "/f/unsafe", "op": {"kind": "flow", "flow": "unsafe"},
+                 "tool": {"expose": true, "name": "unsafe"}},
+                {"id": 10, "method": "POST", "path": "/a/handsoff", "op": {"kind": "agent", "agent": "handsoff"},
+                 "tool": {"expose": true, "name": "handsoff"}},
+                {"id": 11, "method": "GET", "path": "/recent", "op": {"kind": "static", "body": []}},
+                {"id": 12, "method": "POST", "path": "/prompts/p", "op": {"kind": "static", "body": "hi"},
+                 "input_schema": {"type": "object", "properties": {"topic": {"type": "string"}, "n": {"type": "integer"}}}}
+            ],
+            "agents": [
+                {"name": "reader", "model": "m", "tools": ["get_note", "add_note"]},
+                {"name": "writer", "model": "m", "tools": ["get_note", "edit_note"]},
+                {"name": "handsoff", "model": "m", "tools": ["get_note"], "handoffs": ["writer"]}
+            ],
+            "flows": [
+                {"name": "safe", "kind": {"kind": "pipeline", "steps": [{"tool": "get_note"}, {"tool": "reader"}]}},
+                {"name": "unsafe", "kind": {"kind": "pipeline", "steps": [{"tool": "safe"}, {"tool": "delete_note"}]}}
+            ]
+        });
+        if let (Some(obj), Some(more)) = (m.as_object_mut(), extra.as_object()) {
+            for (k, v) in more {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        serde_json::from_value(m).unwrap()
+    }
+
+    #[test]
+    fn destructive_follows_the_rules_in_order() {
+        let m = surface_manifest(serde_json::json!({}));
+        m.validate().unwrap();
+        let of = |name: &str| {
+            let r = m.routes.iter().find(|r| r.tool_name() == name).unwrap();
+            m.destructive_of(r)
+        };
+        assert_eq!(of("get_note"), Some(false), "read_only");
+        assert_eq!(of("add_note"), Some(false), "declared");
+        assert_eq!(of("edit_note"), None, "a mutating tool that does not say is undeclared");
+        assert_eq!(of("delete_note"), Some(true), "DELETE");
+        assert_eq!(of("arm"), Some(true), "actuator");
+        assert_eq!(of("reader"), Some(false), "an agent whose tools are all safe");
+        assert_eq!(of("writer"), Some(true), "an agent reaching an undeclared tool");
+        assert_eq!(of("handsoff"), Some(true), "through a handoff");
+        assert_eq!(of("safe"), Some(false), "a flow of safe steps, one an agent");
+        assert_eq!(of("unsafe"), Some(true), "a flow with a DELETE step, through a nested flow");
+        // Declared beats everything, both ways.
+        let mut m2 = m.clone();
+        m2.routes[3].tool.destructive = Some(false);
+        m2.routes[1].tool.destructive = Some(true);
+        let r3 = m2.routes[3].clone();
+        assert_eq!(m2.destructive_of(&r3), Some(false));
+        let reader = m2.routes[6].clone();
+        assert_eq!(m2.destructive_of(&reader), Some(true));
+    }
+
+    #[test]
+    fn a_2_10_manifest_still_loads_with_the_defaults() {
+        let m = surface_manifest(serde_json::json!({}));
+        assert_eq!(m.mcp.page_size, 200);
+        assert!(m.mcp.builtins && m.mcp.output_schemas && m.mcp.mount.is_none());
+        assert!(m.mcp_resources.is_empty() && m.mcp_prompts.is_empty());
+        assert!(m.routes[0].tool.title.is_none() && m.routes[0].tool.examples.is_empty());
+        // And round-trips: the new fields are left out when unset.
+        let again: super::Manifest = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(again.routes.len(), m.routes.len());
+        let tool = serde_json::to_value(&m.routes[2].tool).unwrap();
+        assert!(tool.get("destructive").is_none() && tool.get("title").is_none(), "{tool}");
+    }
+
+    #[test]
+    fn resources_and_prompts_are_validated() {
+        use serde_json::json;
+        let ok = surface_manifest(json!({
+            "mcp_resources": [
+                {"uri": "notes://{id}", "name": "note", "route_id": 0},
+                {"uri": "notes://recent", "name": "recent", "route_id": 11}
+            ],
+            "mcp_prompts": [{"name": "p", "arguments": [{"name": "topic", "required": true}], "route_id": 12}]
+        }));
+        ok.validate().expect("a template beside a fixed URI it also matches is fine");
+
+        let bad = |extra: serde_json::Value, needle: &str| {
+            let err = surface_manifest(extra).validate().unwrap_err();
+            assert!(err.contains(needle), "{needle:?} not in {err}");
+        };
+        bad(json!({"mcp_resources": [{"uri": "webcortex://mine", "name": "x", "route_id": 11}]}), "reserved");
+        bad(json!({"mcp_resources": [{"uri": "no-scheme", "name": "x", "route_id": 11}]}), "no scheme");
+        bad(json!({"mcp_resources": [{"uri": "n://{+id}", "name": "x", "route_id": 0}]}), "level-1");
+        bad(json!({"mcp_resources": [{"uri": "n://{a}{b}", "name": "x", "route_id": 0}]}), "adjacent");
+        bad(json!({"mcp_resources": [{"uri": "n://{other}", "name": "x", "route_id": 0}]}), "path parameters");
+        bad(json!({"mcp_resources": [{"uri": "n://fixed", "name": "x", "route_id": 0}]}), "path parameters");
+        bad(json!({"mcp_resources": [{"uri": "n://x", "name": "x", "route_id": 1}]}), "GET");
+        bad(json!({"mcp_resources": [{"uri": "n://x", "name": "x", "route_id": 99}]}), "does not exist");
+        bad(json!({"mcp_resources": [{"uri": "n://a", "name": "x", "route_id": 11},
+                                     {"uri": "n://a", "name": "y", "route_id": 11}]}), "overlap");
+        bad(json!({"mcp_resources": [{"uri": "n://{id}", "name": "x", "route_id": 0},
+                                     {"uri": "n://{id}", "name": "y", "route_id": 3}]}), "GET");
+        bad(json!({"mcp_resources": [{"uri": "n://a", "name": "x", "route_id": 11},
+                                     {"uri": "n://b", "name": "x", "route_id": 11}]}), "distinct");
+        bad(json!({"mcp_prompts": [{"name": "p", "arguments": [{"name": "n"}], "route_id": 12}]}), "must be a str");
+        bad(json!({"mcp_prompts": [{"name": "p", "route_id": 5}]}), "requires approval");
+        bad(json!({"mcp": {"page_size": 0}}), "page_size");
+        bad(json!({"mcp": {"mount": "/notes"}}), "collides");
+        bad(json!({"mcp": {"mount": "mcp"}}), "plain path");
+        // A resource over a gated GET route is refused at boot.
+        let mut gated = surface_manifest(json!({"mcp_resources": [{"uri": "n://r", "name": "x", "route_id": 11}]}));
+        gated.routes[11].tool.expose = true;
+        gated.routes[11].approval = super::Approval::Required;
+        assert!(gated.validate().unwrap_err().contains("requires approval"));
+        // An example that is not an argument object.
+        let mut ex = surface_manifest(json!({}));
+        ex.routes[0].tool.examples = vec![json!([1])];
+        assert!(ex.validate().unwrap_err().contains("examples[0]"));
+    }
+
+    #[test]
+    fn templates_match_one_segment_per_variable() {
+        use super::template_matches;
+        assert_eq!(template_matches("n://{id}", "n://3").unwrap(), vec![("id".to_string(), "3")]);
+        assert!(template_matches("n://{id}", "n://3/4").is_none());
+        assert!(template_matches("n://{id}", "n://").is_none());
+        assert!(template_matches("n://{id}", "m://3").is_none());
+        let got = template_matches("n://{a}/x/{b}.json", "n://p%2Fq/x/r.json").unwrap();
+        assert_eq!(got, vec![("a".to_string(), "p%2Fq"), ("b".to_string(), "r")]);
+        assert!(template_matches("n://{a}/x/{b}.json", "n://p/q/x/r.json").is_none());
+        assert_eq!(template_matches("n://fixed", "n://fixed").unwrap(), vec![]);
+    }
+
+    #[test]
+    fn betas_and_api_versions_are_checked_at_boot() {
+        use serde_json::json;
+        let m = |agent: serde_json::Value, models: serde_json::Value| -> Result<(), String> {
+            let m: super::Manifest = serde_json::from_value(json!({"name": "t", "agents": [agent], "models": models})).unwrap();
+            m.validate()
+        };
+        let fallback = json!(["server-side-fallback-2026-07-01"]);
+        m(json!({"name": "a", "model": "claude-opus-5-5", "betas": fallback, "options": {"fallbacks": "default"}}), json!({})).unwrap();
+        m(json!({"name": "a", "model": "anthropic/claude-opus-5", "betas": fallback}), json!({})).unwrap();
+        m(json!({"name": "a", "model": "default", "betas": fallback}), json!({})).unwrap();
+        m(json!({"name": "a", "model": "gw/claude-opus-5", "betas": fallback}),
+          json!({"providers": {"gw": {"kind": "anthropic", "base_url": "https://gw.test", "api_version": "2026-10-21"}}})).unwrap();
+        let refused = |agent: serde_json::Value, models: serde_json::Value, needle: &str| {
+            let e = m(agent, models).unwrap_err();
+            assert!(e.contains(needle), "{needle:?} not in {e}");
+        };
+        refused(json!({"name": "a", "model": "ollama/qwen3.5:9b", "betas": fallback}), json!({}), "another provider");
+        refused(json!({"name": "a", "model": "gpt-5", "betas": fallback}), json!({}), "another provider");
+        refused(json!({"name": "a", "model": "local", "betas": fallback}), json!({"aliases": {"local": "ollama/x"}}), "ollama/x");
+        refused(json!({"name": "a", "model": "lab/m", "betas": fallback}),
+                json!({"providers": {"lab": {"base_url": "http://lab.test/v1"}}}), "another provider");
+        refused(json!({"name": "a", "model": "claude-opus-5", "betas": ["ok", "x\r\nx-api-key: k"]}), json!({}), "a-z, 0-9");
+        refused(json!({"name": "a", "model": "claude-opus-5", "betas": [""]}), json!({}), "1 to 64");
+        refused(json!({"name": "a", "model": "m"}),
+                json!({"providers": {"gw": {"kind": "anthropic", "base_url": "https://gw.test", "api_version": "latest"}}}), "YYYY-MM-DD");
+        refused(json!({"name": "a", "model": "m"}),
+                json!({"providers": {"lab": {"base_url": "http://lab.test/v1", "api_version": "2026-10-21"}}}), "kind=\"anthropic\"");
+        // Unset, nothing new is serialised: a 2.10 manifest reads the same.
+        let def: super::AgentDef = serde_json::from_value(json!({"name": "a", "model": "m"})).unwrap();
+        assert!(serde_json::to_value(&def).unwrap().get("betas").is_none());
     }
 }

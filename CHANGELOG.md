@@ -3,6 +3,634 @@
 Notable changes per release. Versions follow [semantic versioning](https://semver.org); before 2.0, minor
 bumps could contain breaking changes.
 
+## [2.11.0] — 2026-12-18
+
+2.11.0 releases three lines of work that were built beside 2.10.0 (swarms) and had not shipped,
+plus a security review of 2.10.0 and a way to drive WebCortex with your own AI API:
+
+- **Your AI API, securely** (new): `app.models_from_env()` in one line; `app.agent_tools()`,
+  `tool_schemas(format=)` and `execute_tool_call()` to hand this app's tools to an Anthropic or
+  OpenAI SDK loop you run, through the same checks as MCP; whole-tree `max_tool_calls` and
+  `max_seconds` beside `token_budget`; untrusted results fenced and cleaned in the agent loop.
+- **Agent surfaces**: MCP 2026-07-28 and the `initialize` handshake over HTTP and stdio, the
+  agent CLI, `webcortex mcp list|call|config|install`, starters `-t mcp|cli|tool-server`, and
+  secure standalone tool servers (`ToolServer`) sharing a guard core with Jongo.
+- **The native bridge**: the per-request path between Rust and Python handlers in Rust;
+  measured in its own session, small Python routes ran within 1.1–1.5x of a native route
+  (2.9.1: 3.5–4.6x). Figures and method below.
+
+### Upgrade notes
+
+Read these first; each changes what an existing app does.
+
+1. **Every request tree has a tool-call allowance**, `max_tool_calls=2000` by default, set on
+   the agent, flow or behaviour that starts the tree: every flow step, agent tool call, handoff
+   and behaviour `ctx.call` in it counts (`WC407`). A run that reaches it ends
+   `budget_exhausted`. Pass a larger number, or `max_tool_calls=None` for none.
+2. **A model key is never sent over plain http to another host.** `app.provider(...,
+   api_key_env=...)` with an `http://` base URL that is not localhost raises `WC111` (pass
+   `allow_insecure=True` for a network you trust), and an `ANTHROPIC_BASE_URL` or
+   `OPENAI_BASE_URL` like that makes the provider answer every call with `WC111`. `http://`
+   to localhost, 127.0.0.1 and ::1 is unchanged, and so is a keyless endpoint.
+3. **Model providers no longer follow redirects** (a 3xx is a `WC304` error naming the status)
+   and read at most 32 MiB of a response (`WC305`). Point the base URL at the final address.
+4. **The built-in tiers moved** to `claude-opus-5-5` (`default`) and `claude-haiku-5-5`
+   (`fast`). Cassettes recorded against a built-in tier go stale once (`WC319`).
+5. **What an agent's model sees of a tool result changed** in two ways: it is cleaned as every
+   surface cleans it (declared secrets and the app's model keys masked, invisible characters
+   removed), and a result from an open-world or `untrusted=` tool is fenced, with a line in the
+   system prompt saying what the fence means. Cassettes of agents with such tools go stale once.
+6. **A swarm's judge, critic and reviser prompts fence the other agents' words** (candidates,
+   drafts, feedback). Cassettes of vote and refine flows with agent judges or critics go stale
+   once.
+7. **`app.swarm(...)` refuses an entry agent with `max_steps=None` and no `token_budget`.**
+8. Codes `WC326`–`WC330` are the agent-surface codes numbered `WC321`–`WC325` on the unreleased
+   2.11 branch; 2.10.0's `WC321` and `WC322` (swarms) keep their meaning.
+9. The agent-surface changes listed under "Agent surfaces" below (items 18 to 22 there change
+   what existing tools return over MCP and the CLI).
+
+### Security
+
+From an adversarial review of the 2.10.0 swarm code and the provider path, each with a
+regression test:
+
+- **High: unbounded fan-out amplification.** A map whose worker is a map (or a flow whose steps
+  are flows) multiplied calls up to `max_items` per level (1,000 x 1,000 at two levels), and
+  plain-route workers spend no tokens, so `token_budget` never stopped it; `concurrency` bounded
+  only one level. Every call in a tree is now taken from one allowance, atomically, before it
+  starts (`WC407`). Tests: `flow.rs` `a_fan_out_of_fan_outs_stops_at_the_tree_tool_call_limit`,
+  `agent.rs` `concurrent_workers_cannot_take_more_calls_than_the_limit`.
+- **High: the Anthropic key could follow a redirect.** Provider clients followed redirects;
+  reqwest drops `Authorization` on a cross-host redirect but not `x-api-key`, so an Anthropic
+  base URL (or gateway) answering 307 sent the key and the prompt to the new host. Redirects are
+  no longer followed. Test: `provider.rs`
+  `a_redirect_is_not_followed_so_the_key_never_leaves_the_configured_host`.
+- **Medium: keys in plaintext.** A key was sent to any `http://` base URL. Now `WC111` unless the
+  host is this machine (or `allow_insecure=True`). Tests: `provider.rs`
+  `a_key_goes_only_over_https_or_to_this_machine`, `test_2_11_your_ai_api.py`.
+- **Medium: unbounded provider responses.** A provider's body was buffered whole. Now 32 MiB,
+  checked against `Content-Length` and while reading. Test: `an_oversized_body_is_refused_unread`.
+- **Medium: one model turn could make any number of tool calls.** `max_steps` counts model turns;
+  a response holding 2,000 `tool_use` blocks ran them all. Now bounded by `max_tool_calls`. Test:
+  `a_model_that_asks_for_too_many_calls_in_one_turn_stops_at_the_tree_limit`.
+- **Medium: peers that never stop.** Swarm peers pass a conversation with handoffs, which were
+  not counted anywhere; with an entry agent of `max_steps=None` and no budget, two peers could
+  hand off until the route timed out. Handoffs now count against `max_tool_calls`, and such a
+  swarm is refused at declaration.
+- **Medium: tool results reached models uncleaned.** The agent loop sent tool results to the
+  provider without the hygiene every MCP and CLI result gets, and without the untrusted fence.
+  Test: `an_untrusted_result_is_fenced_and_cleaned_before_the_model_sees_it`.
+- **Low: a worker's output could address the next agent as instructions.** Candidates, drafts
+  and feedback are fenced with a nonce in the judge, critic and reviser prompts (advice to the
+  model; the enforced boundary, unchanged, is that each agent has only its own `tools=` and the
+  caller's scopes).
+- **Low: key and credential leakage into errors.** A key an upstream quoted back is masked, an
+  upstream error message is cut to 500 characters, a connection error no longer prints the URL
+  (which may hold userinfo), and the app's model keys are registered with the result hygiene,
+  so traces, status and run results cannot carry one. Tests: `hardening_tests` in `provider.rs`,
+  `test_a_declared_secret_never_reaches_the_model`.
+- Budget accounting across threads was already exact for tokens (a saturating CAS, tested by
+  `concurrent_runs_on_one_shared_budget_charge_every_token_exactly`); the token budget can still
+  be overshot by model calls already in flight (documented), the call allowance cannot.
+- `cargo audit` is clean with the documented exceptions in `.cargo/audit.toml`; `pip-audit`
+  is clean for the docs toolchain.
+
+### Added
+
+- `app.models_from_env(*, environ=None) -> dict`: `default`/`fast` from `ANTHROPIC_API_KEY`,
+  `OPENAI_API_KEY` (+ `OPENAI_BASE_URL`), `OPENROUTER_API_KEY` or `OLLAMA_HOST`, with
+  `WEBCORTEX_MODEL` / `WEBCORTEX_FAST_MODEL`; returns what it chose, never a key.
+- `app.agent_tools(*, scopes=None, key=None, token=None, allow=None, read_only=False,
+  confirm=None, max_tool_calls=200) -> AgentTools` (`webcortex.agenttools`), with
+  `tool_schemas(format="anthropic"|"openai"|"mcp")`, `execute_tool_call(call, *, format=None)`,
+  `execute_tool_calls(calls)`, `names` and `system_note`; and the shortcuts
+  `app.tool_schemas(format, **kw)` and `app.execute_tool_call(call, **kw)`. Every call goes
+  through the in-process app (scopes, approval gate, output schemas, hygiene, audit, rate
+  limit); gated tools are never offered, destructive ones need `confirm=`.
+- `max_tool_calls` and `max_seconds` on `app.agent`, `@app.behaviour` and `app.flow`.
+- `app.provider(..., allow_insecure=False)`.
+- `WC111` (model endpoint refused), `WC407` (tool-call limit), `WC408` (time limit).
+- docs/your-ai-api.md; "Other shapes" in docs/swarms.md (supervisor, router, debate,
+  hierarchical, as compositions).
+
+### Tests
+
+`tests/test_2_11_your_ai_api.py` (17), Rust `agent.rs` `limits_tests` (5), `provider.rs`
+`hardening_tests` (6) and two `flow.rs` tests. Locally on CPython 3.13: 2,690 Python passed
+(1 xfail), 478 webcortex-core and 13 webcortex-py Rust tests, clippy `-D warnings` clean on both
+crates, `mkdocs build --strict`, `cargo audit` and `pip-audit` clean. The realtime stress tests
+now run under a 120 s per-test timeout (`pytest-timeout`, in CI and the `dev` extra) that dumps
+every thread's stack, so a hang fails fast and names the test.
+
+### Fixed
+
+- `tests/test_stress_realtime.py::test_a_reconnect_storm_releases_every_subscription` failed on
+  slow macOS runners (the v2.10.0 release run). Not a leak: every storm subscription is released
+  before the loop ends. The test read its baseline while the previous test's stalled viewers on
+  the same device were still being released, so the count later fell below it. Both tests now
+  wait for the device's subscriber count to settle. A re-run of that job then hung until the
+  15-minute job limit with no log left; eight concurrent local runs of the module (44 tests each)
+  did not reproduce it, so the module now has the per-test timeout above, and the raw WebSocket
+  connects in it a 10 s socket timeout (was 30 s, inside 60-iteration loops).
+
+### Agent surfaces
+
+**Agent surfaces.** One declaration is now three surfaces: a route, agent, behaviour or flow
+with `tool=True` is an HTTP endpoint, an MCP tool and an agent CLI command, and every new door
+goes through one choke point in the runtime (`surface.rs`), where the approval gate, scopes, the
+actuator rule, per-op timeouts, output validation and the audit record are written once. The
+MCP server speaks the current revision (2026-07-28) and the older `initialize` handshake, over
+HTTP and now stdio, with resources, prompts, pagination, progress and cancellation; an MCP
+client no longer needs an admin key; and every app gets a command line an AI agent can drive.
+Built on the native bridge below, whose hot path it leaves unchanged.
+
+#### Changed
+
+Changed comes first: items 18 to 22 change what an existing app's tools return over MCP and the CLI.
+
+1. The newest MCP revision is 2026-07-28; an `initialize` asking for an unknown revision is
+   answered with 2025-11-25 (was 2025-06-18).
+2. `destructiveHint` follows one rule (declared; read-only no; actuator or DELETE yes; an agent,
+   behaviour or flow by what it can reach) and is omitted when undeclared, so clients assume
+   `true`. Through 2.10 it was `true` only for actuators, so every DELETE route said `false`.
+3. Tool descriptors gain `title`, `outputSchema` (wrapped like `structuredContent` before
+   2026-07-28) and `_meta` (`webcortex/approval`, `actuator`, `op`, `destructive`, `examples`);
+   `requiresApproval` and `actuator` inside `annotations` are deprecated.
+4. A tool result that does not match its declared output schema is a WC326 error over MCP and
+   the CLI; `app.mcp(output_schemas=False)` restores the old behaviour.
+5. `tools/list` is paginated above `page_size` (default 200).
+6. `/mcp` accepts `webcortex:mcp` as well as `webcortex:admin`.
+7. `GET` and `DELETE` on `/mcp` answer 405 with `Allow: POST` (GET was a 200 info document).
+8. Agent, behaviour and flow tools called over MCP get `agent_timeout`; every MCP tool call now
+   has a time limit (`request_timeout` for the rest).
+9. A legacy JSON-RPC batch costs one rate-limit token per `tools/call` in it.
+10. `webcortex mcp-config` prints a reference to `WEBCORTEX_API_KEY`, not the key
+    (`--show-secrets` prints the old output).
+11. A failing MCP tool's `structuredContent.error` carries the route's own `message` (no longer
+    the whole response body) and gains `status`, and `retry_after` / `trace_id` when they apply.
+12. MCP tool calls are recorded in the audit trail (`tool_called` / `tool_refused`, with the
+    `surface` they came through).
+13. `webcortex check` exits 1 when an agent-surface problem is an error (a destructive tool
+    callable with no credential while auth is on, an input schema that is not an object, an
+    unresolved `$ref`).
+14. CRUD tools from `app.resource(..., tools=True)` declare `destructive` (create no; update and
+    delete yes).
+15. The built-in tiers are `default = claude-opus-5-5` and `fast = claude-haiku-5-5` (2.10:
+    `claude-opus-5` and `claude-haiku-4-5-20251001`). A cassette recorded against a built-in
+    tier fingerprints the concrete name, so it goes stale once (WC319); record it again, or
+    name the old models in `app.models(...)`.
+16. The Anthropic provider still sends `anthropic-version: 2023-06-01`. `2026-10-21` is opt-in,
+    because it refuses `temperature`, `top_p` and `top_k` on every model (WebCortex sends
+    `temperature` whenever an app sets it); under it such a call fails before it is sent,
+    with WC101. Every other request and response field WebCortex uses is unaffected.
+17. An unhandled exception in a Python handler is still `WC002` with the message `internal error`,
+    and its error object now names the exception's built-in class (`"type": "KeyError"`; an app's own exception class is reported as its nearest built-in base), on the HTTP route,
+    over MCP (`structuredContent.error`) and in the agent CLI's envelope. A failing surface error
+    also carries `capability` and `retryable` when the handler's error body sets them.
+18. **Every tool on the agent surfaces (MCP over HTTP and stdio, the CLI, the test client) now has
+    an output cap and a concurrency cap**: a result over `tool_max_output` (1 MiB) is `WC716`
+    rather than sent, and more than `tool_max_concurrent` (8) calls at once get `WC717`
+    (retryable). Raise them on `WebCortex(...)` or per tool (`max_output=`). Plain HTTP routes are
+    unaffected.
+19. **Results, resources, prompts and errors on the agent surfaces are cleaned**: declared secret
+    values become `[secret:NAME]`, credential-shaped text `[redacted]`, and invisible characters
+    (the Unicode tag block, bidi controls, zero-width characters, C0/C1 controls but newline and
+    tab) are removed; descriptions and titles lose the same characters. A tool that echoes control
+    characters back gets them back without them.
+20. Results of `open_world` tools, and every resource, carry `_meta["webcortex/untrusted"]` (and
+    `"untrusted": true` in the CLI envelope); `truncated` likewise when a tool opted in to it.
+21. A loopback-bound `ToolServer` (or an app with `allowed_hosts`) refuses a `Host` that does not
+    name this machine with 403 `WC731`; a `ToolServer` serves only MCP and health over HTTP.
+
+22. `app.upstream(...)` returns the upstream's handle (it returned `None`), and `headers=` values
+    may be `app.secret(...)` (sent, never published: the manifest lists the header names).
+
+#### Added
+
+- **MCP 2026-07-28**, served beside the handshake revisions (2025-11-25, 2025-06-18,
+  2025-03-26, 2024-11-05) on one endpoint, decided per message: `server/discover`, the version
+  and client capabilities in `_meta`, `resultType`, serverInfo and cache hints (`ttlMs`,
+  `cacheScope`) on results, `MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name` header checks
+  (`-32020`, WC221), `-32022` with the supported list (WC220), 404 for an unknown method.
+- **MCP over stdio**: `webcortex mcp serve api.py --stdio` (and `<script> mcp serve --stdio`).
+  Handlers' `print()` cannot reach the protocol stream; identity from `WEBCORTEX_API_KEY` /
+  `WEBCORTEX_TOKEN` (a refused credential stops the server, WC603), else `--scopes`, else
+  anonymous; concurrent requests; `notifications/cancelled`; `--cwd`.
+- **Resources, templates and prompts**: `@app.mcp_resource(uri, ...)` (fixed URIs and RFC 6570
+  level-1 templates), `resource="notes://{id}"` on a GET route, `@app.mcp_prompt(...)`;
+  `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`, `prompts/get`.
+- **`@app.tool(...)`**, sugar for `@app.post("/tools/<name>", tool=True, ...)`, and route keywords
+  `title`, `destructive`, `open_world`, `examples` (also on agents, behaviours and flows).
+- **`app.mcp(instructions=, page_size=200, builtins=True, output_schemas=True, mount=None)`**.
+- **Pagination** of every list method (cursors bound to what the caller can see).
+- **Progress and cancellation**: `params._meta.progressToken` gets `notifications/progress` from
+  agent steps, `ctx.progress(done, total=None, message="")` in behaviours, and flow steps; over
+  HTTP as Server-Sent Events (when the client accepts them), over stdio as lines. Closing the
+  stream, stdio `notifications/cancelled`, or a legacy HTTP `notifications/cancelled` from the
+  same authenticated caller stops the run.
+- **`webcortex:mcp`**: the scope that reaches the MCP endpoint and nothing else on the control
+  plane. `app.mcp(mount="/mcp")` serves the endpoint at a second path.
+- **Output validation**: a tool with a declared output schema has its result checked before it
+  is sent; a mismatch is **WC326** and the value is not sent.
+- **`webcortex mcp config | install | list | call | read | prompt`**: client configuration for
+  Claude Code, Claude Desktop, Cursor and Codex (a reference to `WEBCORTEX_API_KEY`, never the
+  key; merges, backs up, refuses to clobber without `--force`, writes off a terminal only with
+  `--yes`; a file target becomes an absolute path with `--cwd`, a module of an installed package
+  is passed by name), and JSON-RPC from the command line, in-process or `--url`.
+- **The agent CLI**: `app.cli()` and `webcortex cli [target] ...`: every tool a command, flags
+  from its schema, `--input '{...}' | @file | -`, one JSON line off a terminal, stable exit codes
+  0–10 and 130, `--yes` for destructive tools, `--dry-run`, `describe`, `schema`, `manifest`,
+  `agents-md --write`, and `--url` with the same output and exit codes. The conventions are shared
+  with Jongo's generated CLIs. [docs/agent-cli.md](docs/agent-cli.md).
+- **`webcortex.testing.MCPTestClient`**, in-process MCP for tests, on `_core.LocalApp`.
+- **`webcortex new -t mcp`** and **`-t cli`** starters, and **`-t tool-server`**: a src-layout
+  package that is its own command (`[project.scripts]`, `web-cortex-framework>=2.11,<2.12`), an
+  upstream, a secret and a file root through the guard, tests against
+  **`webcortex.testing.FakeUpstream`** (a fake API on 127.0.0.1 with a request log; point an
+  upstream at it with `Upstream.replace`, tests only), `tools.lock`, README and AGENTS.md rules,
+  and a publish workflow with commit-pinned actions and trusted publishing. No model key needed.
+  The `mcp` and `cli` starters now pin the framework (`>=2.11,<2.12`), the `mcp` starter has a
+  `pyproject.toml`, and its librarian agent became a commented next step. [Tool servers](docs/tool-servers.md).
+- **`webcortex check`** reports `agent_surface` problems (undescribed or undeclared-destructive
+  tools, destructive tools callable with no credential, schemas that are not objects or whose
+  `$ref` does not resolve, CLI flag collisions, an MCP endpoint no key can reach); **`doctor`**
+  adds `mcp.surface` and `cli.surface`, and with `--online` asks the running app which revisions
+  it speaks; the **context pack** gains an "Agent surfaces" section.
+- **`webcortex.guard`**, the guard core for tool servers, byte-identical with Jongo's
+  (`guard/_core.py`, stdlib only, its sha256 pinned by `tests/test_guard_sync.py`): outbound HTTP
+  to declared origins only (resolved once, every address classified, connected to the vetted
+  address, no redirects unless asked, credentials dropped on an origin change, one deadline,
+  response and inflation caps, no proxy variables, TLS always verified); file roots opened one
+  component at a time with `O_NOFOLLOW` (regular files only, size caps, read-only unless
+  declared); declared programs run from an argument list with a rebuilt environment and a
+  process-group kill; secrets by name that never print; the shared conformance vectors
+  (`tests/agent_security_vectors.json`).
+- **`ToolServer` and capability declarations**: `ToolServer(name, instructions=...)` is a
+  package that is its own MCP server and agent CLI for another system (`main = app.main` as the
+  console script; version from the owning distribution; built-in tools off; strict mode on).
+  Every app gains `app.secret(NAME)`, `app.upstream(...)` returning a guarded handle (`bearer=`,
+  `redirects=`, `allow_private=`, `allow_http=`, `ca_file=`), `app.files(name, path, write=,
+  max_bytes=, symlinks=, create=)`, `app.program(name, path=None)` and `app.capabilities(strict=)`;
+  per-tool `timeout`, `max_output`, `on_overflow`, `untrusted` and `audit_args`; and
+  `WebCortex(allowed_hosts=, tool_max_output=, tool_max_concurrent=, audit=)`. The manifest gains
+  `capabilities`, `secrets` (names only), `audit`, `package` and the per-route and server limits.
+  Guard refusals are WC700–WC722 (plus WC106, WC203, WC204, WC210 and WC217 where they already
+  meant the same thing), with `capability` and `retryable` in the error and the shared contract's
+  exit statuses.
+- **`<prog> mcp serve | config | install | pin | verify`** in every generated CLI (shared contract
+  10.2): stdio by default; `--http` serves MCP only, with the Host check, and needs `--token-env VAR`
+  (sent as `Authorization: Bearer`) or `--no-token` on a loopback bind (WC730 otherwise);
+  `--read-only`, `--tools`, `--audit-log`, `--env-file` (0600 or refused, WC714), `--expect-digest`;
+  a missing required secret refuses to start (WC106). `config`/`install` use the shared install
+  emitters (claude-code, claude-desktop, cursor, codex, vscode, gemini, windsurf, goose, agent-sdk,
+  json) with a pinned `uvx`/`pipx` launcher; `pin`/`verify` keep `tools.lock`. The manifest gains
+  `package`, `capabilities`, `limits`, per-command `untrusted`/`timeout`/`max_output` and
+  `mcp.launchers`.
+- **Security lints in `webcortex check`** (WC740-WC753), from the guard's rule engine shared with
+  Jongo, over the files that hold tools: problems (shell, SQL from strings, eval/pickle, stdout in a
+  tool module, token passthrough) fail the check; the rest warn; `# guard: allow WC741 <reason>` is
+  listed, not hidden. **`doctor` for a tool server** (and the `<prog> doctor` built-in): secrets,
+  roots, programs, upstreams, strict mode, the audit log (WC754), the lock and the pin.
+- **Strict mode** (`app.capabilities(strict=True)`, the default on a `ToolServer`): during each tool
+  call a PEP 578 audit hook refuses a connection, a program or a file write the app does not declare,
+  even when the code bypasses the helpers (WC719); a refusal the tool swallows still fails the call.
+  It is a tripwire, not a sandbox: ctypes, a C extension or a child process can step around it, and
+  the Rust proxy client is not watched (it is vetted by its own resolver). Threads a tool starts
+  carry the call's scope. What it covers is listed in docs/tool-servers.md.
+- **The audit log**: `WebCortex(audit=PATH)` / `--audit-log` / `WEBCORTEX_AUDIT_LOG` writes one
+  JSON line per tool call, resource read and prompt get on an agent surface (the shared contract's
+  `"audit": 1` record: surface, principal, target, argument digest and keys, outcome, code,
+  capability, duration, output size; values only with `audit_args="redacted"`), 0600, append-only;
+  results carry `_meta["webcortex/audit_id"]`.
+- **Proxy tools take their path parameters** (`get_issue --id 7`), each one encoded segment; on a
+  `ToolServer` each upstream resolves through a resolver that refuses private and metadata addresses
+  (WC702) unless `allow_private=True`, and upstream headers may carry secrets.
+- **Boot refusals**: a resource or prompt over an approval-gated route, a bad or overlapping
+  resource URI, the reserved `webcortex://` scheme, a prompt argument that is not `str`, a mount
+  that collides with a route.
+- Error codes **WC109** (client config not written), **WC110** (CLI usage), **WC220**, **WC221**,
+  **WC326**, **WC327** (confirmation required), **WC507** (actuators run only in the served app).
+- The `interop` extra (`mcp>=2.0`), test-only: `tests/test_mcp_interop.py` drives the server
+  with the official Python SDK over stdio and Streamable HTTP in both eras.
+- **The current Claude API** ([docs/models.md](docs/models.md#claude-models)):
+  - **Structured output on models that refuse forced tool use.** Claude Opus 5.5, Sonnet 5.5,
+    Fable 5.1/5.2 and Mythos 5.1/5.2 answer a forced `tool_choice` with a 400, which broke
+    `output=`, `ctx.ask(schema=...)` and flow routing on them. The Anthropic provider now asks
+    instead: `tool_choice: auto`, an instruction in a second system block, and `strict: true`
+    on the tool when its schema is inside the strict subset (dataclass and `TypedDict` outputs
+    usually are). An answer in text is asked for once more, then fails with **WC329**; prose is
+    never taken for structured output on such a call. A model not on the list that gives the
+    same 400 is retried unforced and remembered for the process. Other models are forced as
+    before, with the same request body.
+  - **Refusals** (`stop_reason: "refusal"`) are **WC328**, carrying `stop_details.category`: an
+    agent run fails (nothing the model sent with it is kept in the session), `ctx.ask` raises with `code` and
+    `category`, a flow answers 502. Never an answer, never structured output.
+    `model_context_window_exceeded` is cut off like `max_tokens`, as **WC330**.
+  - **`betas=[...]` on `app.agent`**, sent as `anthropic-beta`: for server-side refusal
+    fallback (`betas=["server-side-fallback-2026-07-01"], options={"fallbacks": "default"}`),
+    compaction or task budgets. Anthropic models only (boot error otherwise), `[a-z0-9-]`
+    tokens, part of a cassette's fingerprint when set, listed by `GET /_webcortex/agents`.
+  - **The API version is configurable**: `WEBCORTEX_ANTHROPIC_VERSION`, or
+    `app.provider(..., kind="anthropic", api_version=...)`; validated as `YYYY-MM-DD`.
+  - `webcortex check` warns (`model.sampling_rejected`) when an agent or behaviour sets
+    `temperature`, `top_p` or `top_k` for a Claude model that refuses them.
+  - `usage.iterations` (fallback and compaction attempts) is summed, so every billed attempt
+    is charged to the budget.
+
+#### Security
+
+- **Review round 4 follow-up.**
+  - A new tool-server connection is spared from eviction for 500 ms while an older
+    unauthenticated one exists.
+  - A loopback peer holds 32 connections (`max_connections_per_loopback_peer`).
+  - What the built-in server withstands is documented with measurements.
+  - `--url` with spaces or control characters is WC110.
+  - Text full of `&` is cleaned at plain speed.
+- **Review round 4.**
+  - A non-JSON upstream body with non-ASCII text no longer panics, and a stdio request always
+    gets an answer.
+  - Lazy tool results are evaluated inside the call's scope.
+  - Only read-only or idempotent tools are retryable after a timeout.
+  - A tool server cuts connections that don't authenticate within 5 s, and evicts the oldest
+    unauthenticated one when it runs out of places.
+  - Masks never split a JSON escape, HTML references without `;` and invisible-holding secrets
+    are matched, and the mixed-encoding pass is lazy (shared core, Jongo 6860e8e, and Rust).
+  - `\r` releases the stream hold, and logging extras are scrubbed.
+  - The CLI's saved stdout is close-on-exec and above 1024.
+  - Health is 503 for 3 s before a stuck exit.
+  - The `--url` event-stream cap holds inside one line.
+  - `--host LOCALHOST`, a malformed `--url` (WC110) and the `--no-token` warning text are fixed.
+- **Review round 3, shared guard (Jongo 78dc776, re-synced byte for byte).**
+  - Strict ATTACH, VACUUM INTO and `sqlite3.connect` refuse every URI form.
+  - A cross-origin 307/308 with a body is refused.
+  - The wrapped-base64 scan is linear, in Python and in Rust.
+  - The lint catches keyword SQL and execute aliases, and `webcortex check` notes that it is a
+    best-effort aid, not a proof.
+- **Review round 3, WebCortex items.**
+  - The per-peer connection cap keys IPv6 peers by /64.
+  - The standalone redacting stream holds a partial line until its newline, 8 KiB or exit, even
+    across `flush()`.
+  - The docs list exactly what is not redacted.
+  - A console-script CLI keeps descriptor 1 on stderr after printing its envelope, so a tool
+    module's atexit handler can't forge a second one.
+- **Review round 2, shared guard (Jongo 08e3c70, re-synced byte for byte).**
+  - sqlite: an ATTACH or VACUUM INTO whose filename is an expression is denied.
+  - The invisible set is every Default_Ignorable_Code_Point.
+  - A cross-origin redirect keeps only safelisted headers.
+  - Dot-and-blank path values are refused.
+  - Root writes are capped through `seek()` and `truncate()`.
+  - A program's argv[0] is the path found.
+  - The redactor also matches MIME/PEM base64, HTML references and double percent-encoding.
+  - The lints catch more evasions, and the tripwire closes more bypasses and documents the rest.
+  - Rust's hygiene, redactor and proxy path rule follow the same vectors.
+- **Review round 2.**
+  - A tool server caps connections per peer (8, loopback included) and cuts a connection that has
+    not sent its headers after 5 s.
+  - Standalone, a tool's `print()` and writes to `sys.__stdout__`/`sys.__stderr__` are redacted
+    over HTTP as well as over stdio and the CLI.
+  - Output caps are measured on the bytes sent: the text block JSON-escaped plus the structured
+    copy, for tools, resources and prompts.
+  - An untrusted resource's error is marked in `error.data`.
+  - The Rust proxy refuses path values that are only dots and spaces once invisible characters
+    are gone.
+  - The tool-server starter's actions are pinned to the same verified commits as Jongo's.
+- **Review round 1, D4/D8 on WebCortex.**
+  - `mcp serve --http --scopes a,b` now caps every principal (it was ignored over HTTP).
+  - A tool running in the CLI's process can no longer forge the stdout envelope: descriptor 1
+    points at stderr during the call.
+  - Errors from `open_world` tools are marked untrusted (MCP `_meta`, a top-level `"untrusted"`,
+    and the CLI envelope); successful untrusted results gain the top-level field too.
+  - The tool-server starter's publish workflow builds with a pinned `uv build` in a job without
+    `id-token`; only the publish job, which runs no build tooling, can request it.
+  - Audit records of a body that outlived its timeout carry `"final"` (the shared core,
+    Jongo 57c66ee).
+- **Review round 1, shared guard (Jongo 6850327, re-synced byte for byte).** The tripwire covers
+  reverse lookups, binds, `os.chdir`, `dir_fd` paths, `sqlite3`, raw `fork_exec` and native
+  libraries, and threads started in a call carry its scope. `app.files` refuses hard-linked files
+  unless `hardlinks=True` (WC708), holds the root open and caps open streams. Dot-segment path
+  variables are refused (WC722). There are new lints WC755 (a model's value before `--` in a
+  program's arguments) and WC756 (an unparsable file), and installs write through no symlinked
+  directory. In Rust, the invisible set is the canonical D1 set, the redactor matches the shared
+  vectors (forms, JSON-safe masks, timings), and proxy path values are encoded exactly as Python's
+  `quote(safe="")` (`@`, `:`, `=` and the rest now percent-encoded).
+- **Review round 1, tool execution.** A timed-out tool body keeps its concurrency slot until it
+  returns (Python cannot be stopped), so `tool_max_concurrent` bounds running code. The WC203
+  answer says it may still be running and is retryable only for read-only or idempotent tools.
+  The audit log records `timeout_still_running`, then `finished_after_timeout`. A standalone
+  server whose every slot stays stuck for `stuck_grace` (60 s; `ToolServer(stuck_grace=)`)
+  reports 503 from health and exits with status 7. Prompts get the output cap, and prompts and
+  resource reads take a slot. Sync-generator tools run inside strict mode and the deadline.
+  `--text` marks untrusted results, and `--raw` notes them on stderr.
+- **Review round 1, result hygiene.** Declared secrets are also masked as hex, lower-case
+  percent-encoding, JSON `\u` escapes and base64 at any offset (a Basic credential); invisible
+  characters are stripped before secrets are looked for; binary resources are scrubbed; a secret
+  reloaded at run time (`reload()`, a rotated `NAME_FILE`) is masked from then on; a result that is
+  not strict JSON (NaN, a lone surrogate) is read leniently and cleaned; standalone, tool code's
+  stderr and log records pass the redactor; the error `"type"` names only built-in exception
+  classes; repeated `"://"` no longer makes cleaning slow.
+- **Review round 1, network.** `--host [::1]` no longer turns the Host check off (and `::1`,
+  `localhost` start); a tool server bound beyond loopback without a token refuses to start
+  (WC730) however it is started (`webcortex run`, `app.run()`, `WEBCORTEX_HOST`, not only
+  `mcp serve --http`); proxy tools refuse undeclared arguments (WC206) instead of forwarding them
+  as query parameters with the server's credential; `.` path values are refused; a tool server caps
+  connections at 64, closes refused ones at once and allows 10 s for headers; remote `--url`
+  ignores proxy variables, refuses plain http to another machine with a credential unless
+  `--insecure-http`, never echoes the URL's password or query, and caps answers at 64 MiB;
+  a tool server's unauthenticated health is `{"ok": true}`; the Rust address classifier treats `::a.b.c.d` and
+  `::ffff:0:a.b.c.d` as reserved and 169.254.170.23 as metadata. SECURITY.md lists each with its
+  repro.
+- **Log output cannot stop a server.** Every log line was written on the thread that produced
+  it, and a refused request writes one: a server whose stdout or stderr was a pipe nobody read
+  stopped answering anyone after a few hundred unauthenticated requests (found by the raw-socket
+  fuzz of `mcp serve --http`). Lines now go to a writer thread through a bounded queue, dropped
+  and counted (`dropped N log lines`) when it is full; lines a caller without a credential can
+  cause (Host and origin refusals, failed credentials, rate limits, errors answered to an
+  unauthenticated caller, failed accepts, unhandled handler exceptions logged from Python) have a
+  budget per kind, 20 at once then one a second, with what was held back reported inline
+  (`suppressed=N`) and every 5 s (`suppressed N similar log lines`). An audit log written to `-`
+  goes through the same writer; a file keeps every record.
+- **A redirect never carries a credential.** The agent CLI's `--url` mode, `webcortex mcp list |
+  call | read | prompt --url`, and the operator commands that send the admin key (`webcortex
+  status`, `trace`, `halt`, `release`, `doctor` against a running app) used `urllib`'s default
+  opener, which follows a 3xx to any host and copies `x-api-key` and `Authorization` across: a
+  server, or anything on the path to it, could hand the credential to a third party with one
+  `Location` header. A redirect is now WC108, naming the origin it pointed at (exit 7 from the
+  agent CLI), and nothing is sent there. The operator commands had done this since 2.2 (`halt`,
+  `release`) and 2.5 (`status`, `doctor`).
+- **Tracebacks are logged without credentials.** The log line for an unhandled exception in a
+  handler, behaviour or encoder printed the exception text as raised, and client libraries put
+  the token they sent in their messages (`?api_key=...`, `Authorization: Bearer ...`,
+  `https://user:password@...`). The traceback now goes through the guard's shared redactor
+  (`REDACTOR.scrub`, the same one Jongo uses): declared secret values become `[secret:NAME]`,
+  those shapes `[redacted]` (a URL password `***`), before it is written and before it is
+  returned under `WEBCORTEX_DEBUG_ERRORS=1`.
+
+#### Known limits
+
+- No OAuth resource-server mode: clients authenticate with an API key or a bearer JWT.
+- No progress from plain Python tools; only agents, behaviours and flows report it.
+- Cancellation stops a run at its next model or tool call; a synchronous Python handler already
+  running finishes, and its result is discarded.
+- A legacy (handshake-era) client's `notifications/cancelled` over HTTP is honoured only from an
+  authenticated caller; an anonymous one is stopped by closing the connection.
+- No dynamic resource lists (no runtime data in names or titles).
+- In-process surfaces (stdio, the CLI without `--url`, the test client) cannot run actuators or
+  grant approvals, and rate limits and sessions last one process; `--timeout` applies to `--url`
+  only (in-process calls keep the app's own limits).
+- Claude Desktop does not expand `${VAR}` in its config: add the key to the entry's `env`
+  yourself, or use `--scopes`.
+- An app with no authentication answers a request that carries an API key with 401 (WC603), as
+  every route does; the official SDK reports that as a generic HTTP error.
+- Typed parameters are still converted, not validated (`strict_params` deferred).
+- The audit log does not yet list the requests a tool made through an `app.upstream(...)` handle
+  (the shared record's optional `upstream` list): the handle runs in Python and the record is
+  written by the runtime, which do not share the call's id yet.
+- An integer outside the 64-bit range in a JSON argument or body crosses the Rust core as a
+  float (serde_json without arbitrary precision), on every surface; send such values as strings.
+- The Windows code paths (stdio OS handles, closed pipes) are covered by a new CI job and were
+  not run locally.
+- Which Claude models refuse forced tool use, and which reject sampling parameters, is a list
+  in `provider.rs` taken from the Claude docs (November 2026); a later model that refuses
+  forcing costs one 400 per process before it is learned. The strict-schema check is a
+  conservative reading of the documented subset, and the API's complexity limits for strict
+  tools are undocumented: a schema it refuses is resent without `strict`.
+- With server-side fallback, the ledger and the step record still name the model the agent
+  asked for, not the fallback that answered.
+- The new Claude API behaviour was tested against a local stand-in for `/v1/messages`, not the
+  live API.
+
+#### Tests
+
+Standalone tool servers: `test_standalone_adversarial.py` runs every case of the shared plan's 8.2
+against the `tool-server` starter installed with its console script (injected and invisible text,
+redirects with the token, `--url` remote mode, a raw fd-1 write, a 50 MB result, a 30 s upstream, a
+secret in an exception versus stdout, stderr and the audit log, the Host/Origin matrix, the
+tripwire, pinned and idempotent install entries, `--expect-digest`); it found a deadlock in the
+shared core's tripwire (fixed in both projects). `test_parity_standalone.py` runs the CLI script
+shared with Jongo against the starter and matches Jongo's golden transcript on every exit status,
+`ok`, `untrusted`, error meaning, `capability` and `retryable`. The generated CLI accepts the
+hyphenated command form (`get-issue` for `get_issue`), as Jongo's does.
+`test_standalone_http_fuzz.py` sends seeded raw requests to `mcp serve --http` (Host spellings,
+a duplicate Host, absolute-form targets, h2c upgrades, credential variants): the tool runs only
+with the token and a Host naming this machine, every error body has a code, and the server
+survives. It found that a server whose output is a pipe nobody reads stops answering after a
+few hundred refused requests (one log line each); fixed (Security), with
+`test_log_backpressure.py` as the regression test.
+`test_definitions_lock.py` covers the digest, the lock and the manifest's `definitions`.
+From Jongo with the shared files: `test_guard_redos.py` (every pattern in the shared files, and
+the traceback scrub, linear on adversarial input) and `test_mutation_killers_guard.py`; the
+vectors add `redaction_time` and `redaction_long`. `test_guard_mapping_killers.py` kills the
+mutants of `guard/__init__.py` that survived a mutation pass (the status of each refusal, checked
+against the error catalogue, hints, `retryable`, `retry_after`, `replace()` outside tests).
+
+New: `test_agent_surfaces_api.py`, `test_mcp_protocol.py`, `test_mcp_reach.py`,
+`test_mcp_testclient.py`, `test_mcp_stdio.py`, `test_mcp_progress.py`, `test_mcp_cli.py`,
+`test_agent_cli.py`, `test_agent_surfaces_check.py`, `test_mcp_interop.py`; Rust unit tests in
+`surface.rs`, `mcp/era.rs`, `mcp/page.rs`, `mcp/stdio.rs` and `manifest.rs`, and an MCP property
+in `proptest_fuzz.rs`. Python: 1,391 passed on 3.13 (1,191 at 2.10.0), and the 196 agent-surface tests on 3.14t.
+Rust: 388 in webcortex-core (327 unit, 61 integration and doc) and 13 in webcortex-py. clippy
+`-D warnings`, `cargo audit` and `mkdocs build --strict` are clean. The 2.10.0 bridge files are
+untouched, and its differential tests pass.
+
+The Claude API work adds `test_2_11_claude_api.py` (10 tests, through a local stand-in for
+`/v1/messages` that answers a forced call to an unforceable model with the API's 400) and 24
+Rust tests in `provider.rs` (wire-level, against a local upstream), `agent.rs`, `flow.rs`,
+`replay.rs`, `manifest.rs` and `surface.rs`: webcortex-core is at 412 (351 unit), and the
+Python suite gains 10 (1,346 → 1,356 passed locally on 3.13, without the `interop` extra).
+
+### The native bridge
+
+The per-request bridge between the Rust runtime and Python handlers is native. In 2.9.1 a
+trivial Python route spent about 2.5 µs running Python and about 13 µs on the hand-off around
+it: a tokio thread attached to the interpreter, built the request as dicts, and called a
+Python dispatcher, whose pool thread bound the parameters and encoded the result in Python.
+Now the runtime queues the request without touching the interpreter, and a pool thread binds,
+calls, encodes and completes it in Rust. Everything a value-dependent rule decides is still the
+Python code that defined it in 2.9.1 (`_fallback`, `jsonable`, `schema._coerce` for an
+annotation that does not resolve at boot, every error path), and the results are held to 2.9.1
+byte for byte by differential tests against a frozen copy of the 2.9.1 bridge. No public API,
+decorator, manifest field, WC code or message changes.
+
+#### Performance
+
+Measured with `benchmarks/bridge/` (release builds, `ab -k -n 20000`, five interleaved rounds
+with the published 2.9.1 wheel in the same session, 10-core arm64 Mac); the full table is in
+DESIGN.md §2, "The bridge, measured".
+
+- **Small synchronous Python routes run within 1.1–1.5x of a native route** at concurrency 32
+  (2.9.1: 3.5–4.6x): 49.5k → 156.5k req/s for a small dict, 36.9k → 139.8k with six typed
+  parameters, 37.0k → 155.8k with a JSON body bound to four parameters (CPython 3.13). At
+  concurrency 1 a small-dict route answers in 34.7 µs (41.7 µs).
+- **Free-threaded 3.14t is as fast as the GIL build**: the same routes went from 6–18k req/s
+  to 111–149k. Part of this ships alone as the first commit of the series (each runtime thread
+  keeps one interpreter thread state instead of creating and destroying one per call).
+- **Python load no longer stalls native routes**: with a heavy Python route loaded at
+  concurrency 32, a native route kept 82% of its throughput on 3.13 (2.9.1: 14%). On 3.14t it
+  kept 57% (2.9.1: 7%), the rest being CPU taken by Python threads that really run in parallel.
+- `async def` routes gain less (1.7x at concurrency 32; 5% at concurrency 1), since the
+  event-loop wake dominates; a route returning 100 dicts gains about 2x.
+- The standing claim that native routes run "roughly 1.7–2x" the Python bridge is withdrawn:
+  this session measured 3.5–4.6x for 2.9.1 at concurrency 32.
+
+#### Changed
+
+- **`Request` is a native class** (`webcortex._core.Request`, still `webcortex.Request` and
+  `webcortex._bridge.Request`, now with `__module__ == "webcortex"`). `Request(raw_dict)`
+  behaves exactly as before, it can be subclassed, and `_raw` still reads the request dict. For
+  the runtime's own requests, `params`, `query`, `headers`, `user`, `scopes` and `body` become
+  Python objects on first access (and are kept, so identity and changes behave as before); a
+  typed handler that takes no `Request` gets none at all.
+- **Tracebacks for errors raised while binding parameters, encoding a result or dispatching no
+  longer show `_bridge.py` frames** (nor the `sync_handler`/`call` wrapper frames of
+  `_bind_handler`), and on 3.14 an error raised from a `_fallback` hook while encoding no
+  longer carries `json`'s "when serializing …" notes. Visible in the log, and to a client only
+  with `WEBCORTEX_DEBUG_ERRORS`.
+- **Annotations of dataclass and `TypedDict` parameters are read once**, when the `Dispatcher`
+  is built (at boot), when they resolve then; one that does not resolve at boot is still read
+  per request, as before.
+- **A valid JSON body nested past 512 levels gets the same message on every interpreter**:
+  "request body is not valid JSON: it is nested more than 512 levels deep". On 3.12/3.13 a body
+  nested past the C recursion limit (about 1,000 levels) used to say "it is nested too deeply".
+  Still a 400 (`WC205`).
+- **The response encoder's depth limit is a fixed 1,000 levels** (a deeper result is refused,
+  as before, with `RecursionError` in the log); 2.9.1's limit depended on the interpreter and
+  the thread's C stack.
+- **Async handlers are handed to their event loop from a small pool of their own**
+  (`webcortex-feed-N` threads, one per loop, started as needed), so the runtime never has to
+  attach to the interpreter to start one.
+- `import webcortex` needs the compiled extension (`_bridge` imports `_core`); it already did
+  for anything useful.
+- `webcortex._core.serve` and `eval_call` (private) require a `webcortex._bridge.Dispatcher`.
+- `schema.coercion_plan(annotation)` is new public API in `webcortex.schema`: the
+  annotation's half of `coerce`, as a plain tuple tree.
+
+#### Unchanged on purpose
+
+Kept from 2.9.x and pinned by the unmodified suite: the separate, capped behaviour pool and
+`WC215`; bounded `ctx.*` waits and the deadline grace; daemon threads and a `shutdown()` that
+never waits; actuator checks at start (423/504); `MAX_JSON_DEPTH`; coercion that never raises
+and never loses information; the result caps (`WC406`) and closing a generator given up on;
+abandoned queued handlers still run; parameters are converted, not validated; the generator
+two-pass quirk of the `jsonable` retry; tracebacks hidden unless `WEBCORTEX_DEBUG_ERRORS`.
+
+#### Tests
+
+- `tests/oracles/bridge_2_9_1.py` (test-only, never shipped) is the 2.9.1 bridge, frozen, and
+  `tests/test_bridge_differential.py` compares it with the current build: encoding (200,000
+  random payloads plus a 109x9 grid and every `Response` shape), request bodies (100,000
+  generated and byte-mutated bodies plus a 103-case corpus), coercion (100,000 annotation and
+  value pairs plus a 57x170 grid), binding and dispatch (20,000 random requests plus ~120 canned
+  ones over 13 handler shapes), and property tests. The suite runs it at 200 examples per test;
+  `WEBCORTEX_DIFF_EXAMPLES` raises that.
+- `tests/test_bridge_native.py`: runtime threads attach only to start pool threads
+  (`_core._runtime_attaches()`); a result another thread mutates while it is encoded never
+  crashes; a 1,000-deep list encodes on a pool thread and 1,001 levels is refused.
+- Rust unit tests and a proptest for the pool's accounting (carrying the intent of the 2.9.1
+  mutation killers for `_Pool`, whose Python body no longer exists), the escapes and the
+  integer formatting.
+- All 1,073 tests of 2.9.1 pass unmodified on 3.12, 3.13, 3.14 and 3.14t; 41 of 41 user
+  workflows pass with every result body identical to a 2.9.1 run.
+
 ## [2.10.0] — 2026-12-16
 
 Swarms: four arrangements for several agents working on one job, each a declaration the

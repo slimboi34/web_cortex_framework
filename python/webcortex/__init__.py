@@ -17,6 +17,8 @@ server exposing six tools — from nine lines.
 from ._bridge import HTTPError, Request, Response, free_threaded
 from .app import WebCortex, Resource
 from .media import Image
+from . import guard
+from .toolserver import ToolServer
 
 
 def doctor(app: "WebCortex", *, online: bool = False, url: str | None = None,
@@ -25,10 +27,12 @@ def doctor(app: "WebCortex", *, online: bool = False, url: str | None = None,
     return app.doctor(online=online, url=url, key=key)
 
 
-__version__ = "2.10.0"
+__version__ = "2.11.0"
 
 __all__ = [
     "WebCortex",
+    "ToolServer",
+    "guard",
     "Request",
     "Response",
     "HTTPError",

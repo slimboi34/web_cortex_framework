@@ -1,0 +1,3 @@
+[mcp_servers.acme]
+url = "https://acme.example.com/mcp"
+bearer_token_env_var = "ACME_MCP_TOKEN"

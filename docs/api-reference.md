@@ -1,7 +1,7 @@
 # API reference
 
 ```python
-from webcortex import WebCortex, Request, Response, HTTPError, free_threaded
+from webcortex import WebCortex, ToolServer, Request, Response, HTTPError, free_threaded, guard
 ```
 
 ## `WebCortex(name, **options)`
@@ -23,6 +23,10 @@ app = WebCortex(
     start_halted=False,      # boot with the emergency stop engaged
     max_connections=10_000,  # open connections incl. WebSockets; past it 503 WC218; 0 = no cap
     api_key_header="x-api-key",  # 2.9: the header API keys are read from
+    allowed_hosts=None,      # 2.11: Host names accepted on a loopback bind (DNS rebinding check)
+    tool_max_output=1_048_576,  # 2.11: bytes of a tool result on MCP and the CLI (WC716)
+    tool_max_concurrent=8,   # 2.11: tool calls at once on MCP and the CLI (WC717)
+    audit=None,              # 2.11: a JSONL audit-log path, or "-" for stderr
 )
 ```
 
@@ -30,6 +34,19 @@ app = WebCortex(
 `webcortex release`: see [Vision and robotics](vision-and-robotics.md#actuators-and-the-emergency-stop).
 `api_key_header` must be a valid HTTP header name; it is lower-cased, and `authorization`,
 `cookie` and other reserved names are refused (`ValueError`).
+
+`allowed_hosts` turns on the `Host` check for a loopback bind: a request whose `Host` is not
+`localhost`, `127.0.0.1`, `[::1]` or one of these names is refused with 403 `WC731` (a page that
+rebinds its own name to 127.0.0.1 sends that name). A `ToolServer` always checks.
+
+## `ToolServer(name, *, version=None, description="", instructions=None, package=None, request_timeout=60, tool_max_output=1_048_576, tool_max_concurrent=8, audit=None, allowed_hosts=None, **options)`
+
+A `WebCortex` app that is a standalone tool server for another system: its own MCP server and
+agent CLI, in its own package. `version` defaults to the owning distribution's (`package`, else
+the one that ships the calling module; `"0+local"` when there is none); the built-in
+`webcortex_*` tools are off; strict mode is on; over HTTP it serves only MCP and always checks
+`Host`; an upstream that needs `allow_http` or `allow_private` and lacks it is a declaration error.
+`app.main(argv=None)` is the console-script entry (`[project.scripts] acme = "acme_tools.server:main"`).
 
 ---
 
@@ -56,6 +73,20 @@ Shared options on every route-declaring call:
 | `read_only` | by method | MCP hint |
 | `idempotent` | by method | MCP hint |
 | `summary` | docstring | |
+| `description` | docstring | Replaces the docstring as the tool's description (`route` and the shorthands) |
+| `title` | `summary` | A human name: MCP `title`, the CLI's help heading |
+| `destructive` | not declared | Whether a call may destroy something. Not declared, a tool that is not read-only counts as destructive: MCP omits `destructiveHint` (clients assume `true`) and the agent CLI asks for `--yes` ([rules](mcp.md#destructive-tools)) |
+| `open_world` | proxies and actuators | MCP `openWorldHint` |
+| `examples` | `None` | Argument dicts shown in CLI help, `describe` and AGENTS.md; never sent in an MCP description |
+| `resource` | `None` | Also offer this GET route as an MCP resource at this URI or level-1 template (`"notes://{id}"`) |
+| `timeout` | `request_timeout` | Seconds a tool call may take (`WC203`); guard helpers stop at the same deadline |
+| `max_output` | `tool_max_output` | Bytes of the encoded result on MCP and the CLI (`WC716`) |
+| `on_overflow` | `"error"` | `"truncate"` cuts a string or a list at `max_output` and marks the result `truncated` |
+| `untrusted` | `open_world` | Results are content from outside the server's control: marked in `_meta` and the CLI envelope; `"wrap"` also fences the text block |
+| `audit_args` | `"digest"` | `"redacted"` writes argument values (redacted, 500 characters each) to the audit log |
+
+`app.agent`, `app.behaviour` and `app.flow` take `title`, `destructive`, `open_world` and
+`examples` too.
 
 Typed parameters are converted to their annotations, but a value that cannot be converted
 reaches the handler unchanged: see [Routing](routing.md#two-handler-styles).
@@ -109,10 +140,53 @@ Decorator. The function returns a dict used as template context.
 
 ### `app.static_files(path, directory, *, index=None, cache_secs=3600)`
 
-### `app.upstream(name, base_url, *, headers=None, bearer_env=None, timeout_ms=30000, max_response_bytes=67108864)`
+### `app.upstream(name, base_url, *, headers=None, bearer_env=None, timeout_ms=30000, max_response_bytes=67108864, bearer=None, redirects=0, allow_private=False, allow_http=False, ca_file=None) -> guard.Upstream`
 
 A proxy route buffers the upstream's answer; one over `max_response_bytes` (64 MiB) is a 502 `WC217`.
 Repeated query keys are forwarded as sent.
+
+2.11: it returns a handle tool code calls the API through: `acme.get("/issues/{id}", id=7).json()`
+(also `head`, `post`, `put`, `patch`, `delete`, `request`; `params=`, `json=`, `data=`, `headers=`,
+`check=False`). Each path variable is encoded as one segment. The handle reaches this origin only,
+connects to the address it vetted (loopback, private and link-local only with `allow_private=True`,
+cloud metadata never), follows no redirect unless `redirects=N` (each hop vetted, credentials
+dropped on an origin change), needs `allow_http=True` for plain `http://`, verifies TLS (a private CA
+through `ca_file`), and reads at most the smaller of `max_response_bytes` and the calling tool's
+`max_output`. `bearer=app.secret("NAME")` is `bearer_env="NAME"` plus redaction; a header value may
+be a Secret. A non-2xx answer raises `WC706` with the upstream's status mapped to the CLI's exit
+code (401/403 → 4, 404 → 3, 429 → 6); unreachable or slow is `WC210` (exit 7).
+
+### `app.secret(name, *, required=True, min_length=8) -> guard.Secret`
+
+A secret by name (`UPPER_CASE`): the environment variable, else the file named by `NAME_FILE`.
+It never prints; its value (and its base64 and URL-encoded forms) is scrubbed from results, errors
+and logs; the manifest, install entries and `doctor` name it, never its value. Missing, shorter
+than `min_length` or a placeholder: the call that needs it fails with `WC106` (exit 8).
+
+### `app.files(name, path, *, write=False, max_bytes=1_048_576, symlinks=False, create=False, hardlinks=False) -> guard.Root`
+
+A directory tools may use by name: `read_text`, `read_bytes`, `write_text`, `write_bytes`, `list`,
+`exists`, `open`, `resolve`. Names are relative: `..`, absolute paths, drives, streams, `~` and
+reserved device names are `WC707`. Opened one component at a time without following links
+(`WC708`; `symlinks=True` follows links that stay inside), regular files only, up to `max_bytes`
+(`WC709`; an open stream and a file that grows while read too), read-only unless `write=True`
+(`WC710`; an overwrite keeps the file's mode). A file with other hard links is `WC708` unless
+`hardlinks=True` (it may be a file outside the root). The root is held open from the start, so
+replacing the directory later does not redirect it. `create=True` makes the directory (0700).
+
+### `app.program(name, path=None) -> guard.Program`
+
+A program tools may run: `app.program("git").run("log", "-n", "5")`. Found once (on `PATH`, or the
+absolute `path`) and pinned; run from a list of arguments, never a shell (`WC711`), with a rebuilt
+environment, its process group killed at the timeout, and capped output (`WC712`).
+
+### `app.capabilities(*, strict=None)`
+
+`strict=True` adds the strict-mode tripwire (a Python audit hook): during a tool call a connection,
+lookup, listener, program, file write or sqlite file the app does not declare is refused with
+`WC719`, in the common ways code goes around the helpers ([the list](tool-servers.md#strict-mode-a-tripwire-not-a-sandbox)).
+It is a tripwire, not a sandbox: C code without an audit event, ctypes and what a permitted child
+process does step around it. Default: strict on a `ToolServer`, helpers-only on a plain app. Called once.
 
 ### `app.proxy(method, path, *, upstream, rewrite=None, **opts)`
 
@@ -120,6 +194,64 @@ Forwards only `content-type` and `accept`, never the caller's credentials. A `3x
 upstream is relayed with its `Location`, never followed.
 
 ---
+
+## Agent surfaces
+
+The same declarations are an MCP server and an agent CLI. See [MCP server](mcp.md) and
+[Agent CLI](agent-cli.md).
+
+### `@app.tool(name=None, *, description="", title=None, read_only=None, idempotent=None, destructive=None, open_world=None, scopes=(), approval="never", actuator=False, examples=None, expose_at=None, timeout=None, max_output=None, on_overflow="error", untrusted=None, audit_args="digest")`
+
+Function-first sugar: exactly `@app.post(expose_at or "/tools/<name>", tool=True, tool_name=name, ...)`.
+The name defaults to the function's.
+
+### `@app.mcp_resource(uri, *, name=None, title="", description="", mime_type="application/json", scopes=(), expose_at=None, untrusted=True, max_output=None, timeout=None)`
+
+`uri` is fixed (`notes://recent`) or an RFC 6570 level-1 template (`notes://{id}`) whose
+variables are exactly the function's parameters. Served by `GET /resources/<name>[/{param}...]`
+(or `expose_at`). Returning `str` gives text, `bytes` a blob, anything else JSON. The
+`webcortex://` scheme is reserved; a gated route cannot be a resource (boot error).
+
+### `@app.mcp_prompt(name=None, *, title="", description="", scopes=(), expose_at=None)`
+
+Every parameter must be annotated `str`. Return a `str` (one user message) or a list of
+`{"role": "user" | "assistant", "content": str}`. Served by `POST /prompts/<name>`.
+
+### `app.mcp(*, instructions=None, page_size=200, builtins=True, output_schemas=True, mount=None)`
+
+| Option | Default | |
+|---|---|---|
+| `instructions` | the app's `description` | What the server tells a client about itself |
+| `page_size` | `200` | Items per page of each list method |
+| `builtins` | `True` | Offer the `webcortex_*` tools and `webcortex://` resources to callers who may read the control plane |
+| `output_schemas` | `True` | Advertise each tool's `outputSchema` and hold results to it (`WC326` on a mismatch) |
+| `mount` | `None` | A second path serving the same endpoint, e.g. `"/mcp"` |
+
+### `app.cli(argv=None, *, prog=None) -> int`
+
+The app's own agent CLI, for a console script: `raise SystemExit(app.cli())`.
+
+### `app.agent_tools(*, scopes=None, key=None, token=None, allow=None, read_only=False, confirm=None, max_tool_calls=200, workers=None) -> AgentTools`
+
+The app's tools for a model loop you run with your own SDK client. A context manager.
+`tools.tool_schemas(format="anthropic"|"openai"|"mcp") -> list[dict]`;
+`tools.execute_tool_call(call, *, format=None) -> dict` runs an Anthropic `tool_use` block, an
+OpenAI tool call or `{"name", "arguments"}` (dicts or SDK objects) and returns the result block;
+`tools.execute_tool_calls(calls)` does every call in a response; `tools.names`;
+`tools.system_note`. Approval-gated tools are never offered (`WC314`); destructive ones need
+`confirm(name, arguments)` (`WC327`); `max_tool_calls` per tool set (`WC407`). See
+[Your AI API](your-ai-api.md).
+
+### `app.tool_schemas(format="anthropic", **kw) -> list[dict]` · `app.execute_tool_call(call, *, format=None, **kw) -> dict`
+
+The same, without a `with` block: `**kw` are `agent_tools`'s, and the tool set for them is
+built once and kept for the process.
+
+### `webcortex.testing.MCPTestClient(app, *, scopes=None, key=None, token=None, protocol="2026-07-28", mode="live", cassette=None, actuators=False)`
+
+In-process MCP for tests: `list_tools()`, `call(name, **args) -> ToolResult` (`is_error`, `data`,
+`error_code`, `progress`), `read(uri)`, `list_resources()`, `list_resource_templates()`,
+`list_prompts()`, `get_prompt(name, **args)`, `rpc(method, params)`. See [MCP server](mcp.md#testing).
 
 ## Security
 
@@ -150,15 +282,26 @@ or `iss` claim. A token whose `sub` equals an API key's `id` is refused. See
 ### `app.models(**aliases)`
 
 ```python
-app.models(default="claude-opus-5", fast="claude-haiku-4-5-20251001", local="ollama/qwen3.5:9b")
+app.models(default="claude-opus-5-5", fast="claude-haiku-5-5", local="ollama/qwen3.5:9b")
 ```
 
 `default` and `fast` have built-in values. Aliases may chain.
 
-### `app.provider(name, *, base_url, kind="openai", api_key_env=None, options=None)`
+### `app.models_from_env(*, environ=None) -> dict`
+
+Sets `default` and `fast` from the first configured API: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`
+(with `OPENAI_BASE_URL`), `OPENROUTER_API_KEY`, `OLLAMA_HOST`; `WEBCORTEX_MODEL` and
+`WEBCORTEX_FAST_MODEL` name the models. Returns `{"provider", "default", "fast", "key_env"}`,
+never a key. `environ` replaces `os.environ` (for tests). `WC106` when nothing is set, `WC111`
+for a plaintext base URL. See [Your AI API](your-ai-api.md).
+
+### `app.provider(name, *, base_url, kind="openai", api_key_env=None, options=None, api_version=None, allow_insecure=False)`
 
 Reachable as `<name>/<model>`. `kind` is `"openai"` or `"anthropic"`. `options` are extra
-request-body fields for every call to it.
+request-body fields for every call to it. `api_version` (`kind="anthropic"` only, `YYYY-MM-DD`)
+is the `anthropic-version` header; unset, it is `WEBCORTEX_ANTHROPIC_VERSION` or `2023-06-01`.
+See [Models](models.md#the-api-version). With `api_key_env`, `base_url` must be `https://` or
+`http://` to this machine (`WC111`) unless `allow_insecure=True`.
 
 ### `app.request_options(provider, /, **options)`
 
@@ -219,6 +362,8 @@ app.agent(
     expose_scopes=None,      # who may START a run; defaults to scopes
     max_steps=12,
     token_budget=None,       # shared with everything the run calls
+    max_tool_calls=2000,     # every tool call in the tree this run starts (WC407); None: no limit
+    max_seconds=None,        # wall clock for that tree (WC408)
     cache=True,
     tool_result_limit=16_384,
     context_window=None,
@@ -232,6 +377,7 @@ app.agent(
     tool=True,
     output=None,             # a dataclass, TypedDict or object schema the answer must match
     options=None,            # extra provider request-body fields, e.g. {"seed": 7}
+    betas=None,              # Anthropic beta names, sent as the anthropic-beta header
 )
 ```
 
@@ -245,7 +391,13 @@ answers `{run_id, agent, path, status, output, steps, usage, trace_id?, data?, c
 pending_approval?, session_id?}`. With `output=` the agent answers through a `final_answer`
 tool, the runtime validates the answer (two corrections, then `failed` / `WC318`) and `data`
 holds it: see [Structured output](structured-output.md). `trace_id` names the run's
-[trace](tracing.md).
+[trace](tracing.md). A model that declines fails the run with `WC328`; a model that refuses
+forced tool use and will not call `final_answer` when asked twice fails it with `WC329`.
+
+`betas` (2.11) is for a model the Anthropic provider serves (a boot error otherwise), each name
+`[a-z0-9-]`; the body fields a beta needs go in `options`, e.g.
+`betas=["server-side-fallback-2026-07-01"], options={"fallbacks": "default"}`. See
+[Models](models.md#refusals-and-server-side-fallback).
 
 ### `@app.behaviour(name=None, **opts)`
 
@@ -258,6 +410,8 @@ holds it: see [Structured output](structured-output.md). `trace_id` names the ru
     scopes=(),
     max_steps=50,
     token_budget=None,
+    max_tool_calls=2000,     # as for agents: the tree's tool calls (WC407)
+    max_seconds=None,        # and its wall clock (WC408)
     model="default",
     max_tokens=16_000,
     temperature=None,        # sent only when set
@@ -282,6 +436,7 @@ def triage(ctx, input): ...
 | `ctx.run` | `(name, **kwargs) -> Any` |
 | `ctx.log` | `(message) -> None` |
 | `ctx.halt` | `(reason) -> NoReturn` |
+| `ctx.progress` | `(done, total=None, message="") -> None` — progress for an MCP caller that asked (2.11); a no-op otherwise; `done` must increase |
 | `ctx.tools` | `list[str]` |
 | `ctx.contexts` | `list[str]` |
 | `ctx.user` | `dict` — `{id, root_id, authenticated, scopes}` |
@@ -318,6 +473,8 @@ app.flow(
     scopes=(),
     expose_scopes=None,
     token_budget=None,
+    max_tool_calls=2000,     # every step in the tree, nested flows included (WC407)
+    max_seconds=None,        # wall clock for the tree (WC408)
     expose_at=None,          # defaults to /flows/<name-with-hyphens>
     tool=True,
     input_schema=None,

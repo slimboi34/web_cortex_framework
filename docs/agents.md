@@ -133,7 +133,7 @@ they are the interesting events.
   "output": "Three tickets are urgent: #41, #47 and #52.",
   "session_id": "u1-2026-09-13",
   "steps": [
-    {"index": 0, "kind": "model", "result": {"model": "claude-opus-5", "input_tokens": 2104, "output_tokens": 88}, "duration_ms": 1410},
+    {"index": 0, "kind": "model", "result": {"model": "claude-opus-5-5", "input_tokens": 2104, "output_tokens": 88}, "duration_ms": 1410},
     {"index": 1, "kind": "tool_call", "tool": "list_tickets", "arguments": {"limit": 50}, "result": [...], "duration_ms": 3},
     {"index": 1, "kind": "model", "result": {...}, "duration_ms": 980}
   ],

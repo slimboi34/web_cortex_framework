@@ -88,6 +88,14 @@ undeclared context, a gate on a non-tool, a duplicate route — all fail at
 
 ---
 
+## Agent surfaces
+
+The app you build is itself usable by agents: `webcortex mcp install api.py --client claude-code`
+wires it into Claude Code as an MCP server, and `webcortex cli api.py <tool>` (or `app.cli()`)
+is a command line that prints one JSON line and exits with a stable code. `webcortex agents-md
+--write` adds a block to the project's `AGENTS.md` telling a coding agent how to use both. See
+[MCP server](mcp.md) and [Agent CLI](agent-cli.md).
+
 ## `AGENTS.md`
 
 The repository ships an [`AGENTS.md`](https://github.com/slimboi34/web_cortex_framework/blob/main/AGENTS.md):
