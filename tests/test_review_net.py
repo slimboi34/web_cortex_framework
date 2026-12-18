@@ -190,14 +190,51 @@ def test_unauthenticated_health_says_only_ok(pkg):
 
 # -- t12: descriptors -------------------------------------------------------------------------
 
+def _open_descriptors(pid: int) -> int | None:
+    """How many descriptors process ``pid`` holds (Linux /proc, else lsof), or None."""
+    if os.path.isdir(f"/proc/{pid}/fd"):
+        return len(os.listdir(f"/proc/{pid}/fd"))
+    lsof = "/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else "lsof"
+    try:
+        out = subprocess.run([lsof, "-n", "-P", "-p", str(pid), "-F", "f"], capture_output=True, text=True,
+                             timeout=20).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return sum(1 for line in out.splitlines() if line.startswith("f") and line[1:].isdigit())
+
+
+def _idle_descriptors(pkg, port) -> int:
+    """The server's descriptors once it is up and idle: what the limit must leave room above.
+    Free-threaded 3.14 on macOS starts with far more than the GIL build."""
+    proc = subprocess.Popen([str(pkg["acme"]), "mcp", "serve", "--http", "--port", str(port), "--token-env",
+                             "ACME_MCP_TOKEN"], cwd=pkg["root"] / "work", stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, env=env(ACME_API_TOKEN=TOKEN, ACME_MCP_TOKEN=MCP_TOKEN))
+    try:
+        deadline = time.time() + 30
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=0.3).close()
+                break
+            except OSError:
+                assert time.time() < deadline and proc.poll() is None
+                time.sleep(0.1)
+        time.sleep(0.5)
+        return _open_descriptors(proc.pid) or 128
+    finally:
+        proc.kill()
+        proc.wait(10)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="RLIMIT_NOFILE")
 def test_partial_header_sockets_cannot_exhaust_descriptors(pkg):
-    """300 connections that never finish their headers, against a server limited to 256
-    descriptors: the connection cap (64) keeps descriptors free, the 10 s header timeout frees
-    the held slots, and an authenticated client is served within 15 s."""
+    """300 connections that never finish their headers, against a server limited to its idle
+    descriptors plus 128 (at least 256): the connection cap (64) keeps descriptors free, the 10 s
+    header timeout frees the held slots, and an authenticated client is served within 15 s."""
+    baseline = _idle_descriptors(pkg, free_port())
+    cap = max(256, baseline + 128)
     port = free_port()
     log = pkg["root"] / "work" / f"loris-{port}.log"
-    limit = lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))  # noqa: E731
+    limit = lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (cap, cap))  # noqa: E731
     with open(log, "w") as out:
         proc = subprocess.Popen([str(pkg["acme"]), "mcp", "serve", "--http", "--port", str(port), "--token-env",
                                  "ACME_MCP_TOKEN"], cwd=pkg["root"] / "work", stdout=out, stderr=subprocess.STDOUT,
@@ -237,7 +274,7 @@ def test_partial_header_sockets_cannot_exhaust_descriptors(pkg):
             s.close()
         proc.kill()
         proc.wait(10)
-    assert "accept failed" not in log.read_text(), "the descriptor limit was reached"
+    assert "accept failed" not in log.read_text(), f"the descriptor limit was reached ({baseline} idle, limit {cap})"
 
 
 # -- t14, t19: remote --url ----------------------------------------------------------------------

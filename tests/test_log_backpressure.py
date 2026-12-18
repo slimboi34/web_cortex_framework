@@ -163,7 +163,7 @@ def test_handler_tracebacks_over_stdio_are_budgeted_and_never_block(pkg):
         proc.stdin.write((json.dumps(m) + "\n").encode())
     proc.stdin.flush()
     deadline = time.time() + 120
-    while len([k for k in answers if isinstance(k, int) and k >= 10]) < 600:
+    while len([k for k in list(answers) if isinstance(k, int) and k >= 10]) < 600:  # list(): atomic on 3.14t
         assert time.time() < deadline, f"{len(answers)} answers: the server stalled"
         assert proc.poll() is None or len(answers) >= 601
         time.sleep(0.05)
