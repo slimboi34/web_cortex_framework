@@ -1004,7 +1004,7 @@ def _cmd_mcp_config(app: Any, args: argparse.Namespace) -> int:
         return 0
     if not args.yes:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
-            raise CLIError("WC322", f"install would write {plan['path']}, and there is no terminal to ask",
+            raise CLIError("WC327", f"install would write {plan['path']}, and there is no terminal to ask",
                            "Pass --yes to write it, or --dry-run to see the change only.")
         if input("Write it? [y/N] ").strip().lower() not in ("y", "yes"):
             print("nothing written")

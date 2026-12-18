@@ -169,15 +169,15 @@ pub static CATALOGUE: &[ErrorInfo] = &[
        "A run replayed from a cassette asked for a model response the cassette does not hold: the agent's system prompt, model, tools or options changed since it was recorded, or the run now takes a different path. If the change is intended, record again with `webcortex eval --record`."),
     e!("WC320", "agent", None, "Unreadable cassette or eval",
        "An eval could not be run: its cassette file is not valid JSON or not a cassette this version reads, or the eval names a target that is not a tool. Delete the cassette and record again with `webcortex eval --record`, or fix the target in app.eval(...)."),
-    e!("WC321", "agent", Some(500), "Tool result does not match its output schema",
+    e!("WC326", "agent", Some(500), "Tool result does not match its output schema",
        "The tool returned a value its declared output schema does not allow, so the value was not sent (MCP requires structured results to conform). Fix the handler or its return annotation, or turn checking off with app.mcp(output_schemas=False)."),
-    e!("WC322", "agent", None, "Confirmation required",
+    e!("WC327", "agent", None, "Confirmation required",
        "The tool may destroy something and this run cannot ask (no terminal). Pass --yes to run it, or --dry-run to see what it would do. Declare destructive=False on a tool that only adds or reads."),
-    e!("WC323", "agent", Some(502), "Model refused",
+    e!("WC328", "agent", Some(502), "Model refused",
        "The model declined the request (Anthropic stop_reason \"refusal\"); the step's error names the policy category, and nothing it produced was used. Reword the request, or retry on another model: on the Claude API, betas=[\"server-side-fallback-2026-07-01\"] with options={\"fallbacks\": \"default\"} lets the API retry on a recommended model. A reasoning_extraction refusal means a prompt or schema asks the model to write out its reasoning; ask for a short explanation instead."),
-    e!("WC324", "agent", Some(502), "Model did not call the required tool",
+    e!("WC329", "agent", Some(502), "Model did not call the required tool",
        "Structured output needs the answer as a tool call. This model does not accept a forced tool_choice, so it was asked with tool_choice auto and an instruction, answered in text, was asked once more, and answered in text again. Say in the system prompt that the answer goes through the tool, simplify the schema, or use a model that accepts forced tool use."),
-    e!("WC325", "agent", None, "Response filled the context window",
+    e!("WC330", "agent", None, "Response filled the context window",
        "The model stopped because the conversation filled its context window (model_context_window_exceeded), before max_tokens; no tool call in that response was run. Send less: set context_window= so older turns are compacted, lower tool_result_limit, or start a new session."),
 
     // ---- WC4xx budgets and limits ---------------------------------------
@@ -496,8 +496,8 @@ mod tests {
         assert_eq!(classify_run_error("anthropic 529 Overloaded: overloaded"), "WC304");
         assert_eq!(classify_run_error("something odd"), "WC300");
         let refused = crate::agent::provider::Refusal { category: Some("cyber".into()), explanation: None };
-        assert_eq!(classify_run_error(&refused.message("claude-x")), "WC323");
-        assert_eq!(classify_run_error(&crate::agent::provider::not_called_message("respond", "x")), "WC324");
+        assert_eq!(classify_run_error(&refused.message("claude-x")), "WC328");
+        assert_eq!(classify_run_error(&crate::agent::provider::not_called_message("respond", "x")), "WC329");
     }
 
     #[test]

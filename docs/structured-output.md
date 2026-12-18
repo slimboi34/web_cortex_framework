@@ -81,7 +81,7 @@ more sentence of system prompt telling it to answer through that tool. Then:
    `status: "failed"`, `code: "WC318"`, HTTP 502. Each refusal is a step with `kind: "output"`,
    `code: "WC318"` and the problems in `error`, so you can see what the model kept getting wrong.
 5. **The model declines** (Anthropic's `stop_reason: "refusal"`). Nothing it sent is used: the run
-   fails with `WC323`, and the step's `error` names the refusal category. A refusal is never an
+   fails with `WC328`, and the step's `error` names the refusal category. A refusal is never an
    answer and never structured output.
 
 ### Models that refuse forced tool use
@@ -99,7 +99,7 @@ the Anthropic provider asks instead of forcing, and keeps as much of the guarant
   `nullable` is sent without it, and checked by the runtime as always. A schema the API still
   refuses under `strict` is sent again without it, and remembered;
 - if the model answers in text, it is asked once more; a second answer in text fails with
-  `WC324`. Prose is not searched for JSON on a call that could not be forced: what a model writes
+  `WC329`. Prose is not searched for JSON on a call that could not be forced: what a model writes
   when it was asked for a tool call is not taken for one.
 
 A model not on that list that answers a forced call with the same 400 is retried unforced at once

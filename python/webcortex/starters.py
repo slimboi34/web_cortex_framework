@@ -1431,7 +1431,7 @@ def test_not_found_is_exit_3(capsys):
 
 def test_a_destructive_tool_needs_yes(capsys):
     code, doc = run(capsys, "delete_task", "--id", "1")
-    assert code == 5 and doc["error"]["code"] == "WC322"
+    assert code == 5 and doc["error"]["code"] == "WC327"
     code, doc = run(capsys, "delete_task", "--id", "1", "--dry-run")
     assert code == 0 and doc["dry_run"] is True and doc["would_run"] is True
     code, doc = run(capsys, "delete_task", "--id", "1", "--yes")

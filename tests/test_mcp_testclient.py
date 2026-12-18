@@ -92,10 +92,10 @@ def test_scopes_filter_what_the_client_sees_and_calls():
         assert reader.call("nope").error_code == "WC314"
 
 
-def test_output_that_breaks_its_schema_is_WC321():
+def test_output_that_breaks_its_schema_is_WC326():
     with MCPTestClient(notes_app()) as mcp:
         res = mcp.call("bad_shape")
-        assert res.is_error and res.error_code == "WC321"
+        assert res.is_error and res.error_code == "WC326"
         assert "not a number" not in res.text
 
 

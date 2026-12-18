@@ -127,7 +127,7 @@ destructive.
 
 A result is `structuredContent` (the value) plus the value as text for the model; images a tool
 returns become MCP image items. When a tool declares an output schema the result is checked
-against it before it is sent; a mismatch is an error result, **WC321**, naming the failing path
+against it before it is sent; a mismatch is an error result, **WC326**, naming the failing path
 (`app.mcp(output_schemas=False)` turns checking and advertising off). A failing tool is an
 `isError` result with `structuredContent.error = {code, message, hint, status}`; an unknown tool
 is a JSON-RPC `-32602` (WC314).

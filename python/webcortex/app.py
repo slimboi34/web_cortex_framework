@@ -721,7 +721,7 @@ class WebCortex:
         (default: the app's description). ``page_size`` bounds each page of
         the list methods. ``builtins=False`` hides the ``webcortex_*`` tools.
         ``output_schemas=False`` stops advertising and enforcing each tool's
-        ``outputSchema`` (a result that does not match is otherwise WC321).
+        ``outputSchema`` (a result that does not match is otherwise WC326).
         ``mount="/mcp"`` serves the same endpoint at a second path.
         """
         self._mcp = {

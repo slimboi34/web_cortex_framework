@@ -141,7 +141,7 @@ def test_install_writes_merges_is_idempotent_and_keeps_user_files_private(pkg, h
 def test_install_needs_write_off_a_terminal_and_dry_run_writes_nothing(pkg, home):
     _, project = home
     code, doc = acme(pkg, home, "mcp", "install", "--client", "claude-code", check=False)
-    assert code == 5 and doc["error"]["code"] == "WC322"
+    assert code == 5 and doc["error"]["code"] == "WC327"
     _, doc = acme(pkg, home, "mcp", "install", "--client", "claude-code", "--dry-run")
     assert doc["result"]["clients"][0]["dry_run"] is True and not (project / ".mcp.json").exists()
 

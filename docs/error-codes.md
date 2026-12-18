@@ -372,31 +372,31 @@ A run replayed from a cassette asked for a model response the cassette does not 
 
 An eval could not be run: its cassette file is not valid JSON or not a cassette this version reads, or the eval names a target that is not a tool. Delete the cassette and record again with `webcortex eval --record`, or fix the target in app.eval(...).
 
-### WC321 — Tool result does not match its output schema {#wc321}
+### WC326 — Tool result does not match its output schema {#wc326}
 
 *agent · HTTP 500*
 
 The tool returned a value its declared output schema does not allow, so the value was not sent (MCP requires structured results to conform). Fix the handler or its return annotation, or turn checking off with app.mcp(output_schemas=False).
 
-### WC322 — Confirmation required {#wc322}
+### WC327 — Confirmation required {#wc327}
 
 *agent*
 
 The tool may destroy something and this run cannot ask (no terminal). Pass --yes to run it, or --dry-run to see what it would do. Declare destructive=False on a tool that only adds or reads.
 
-### WC323 — Model refused {#wc323}
+### WC328 — Model refused {#wc328}
 
 *agent · HTTP 502*
 
 The model declined the request (Anthropic stop_reason "refusal"); the step's error names the policy category, and nothing it produced was used. Reword the request, or retry on another model: on the Claude API, betas=["server-side-fallback-2026-07-01"] with options={"fallbacks": "default"} lets the API retry on a recommended model. A reasoning_extraction refusal means a prompt or schema asks the model to write out its reasoning; ask for a short explanation instead.
 
 A refusal is never taken for an answer: an agent run is `failed` with the category in its last step's
-`error` (`model "claude-fable-5-2" refused to answer (WC323, category cyber): …`), nothing the
+`error` (`model "claude-fable-5-2" refused to answer (WC328, category cyber): …`), nothing the
 model sent with it is kept in the session, `ctx.ask` raises a `RuntimeError` with `code` and `category`, and a
 flow whose classifier refused answers 502 with this code. See
 [Models](models.md#refusals-and-server-side-fallback).
 
-### WC324 — Model did not call the required tool {#wc324}
+### WC329 — Model did not call the required tool {#wc329}
 
 *agent · HTTP 502*
 
@@ -406,7 +406,7 @@ Raised for an agent's `output=`, `ctx.ask(schema=...)` and a flow's classifier o
 Sonnet 5.5, Fable 5.1/5.2 and Mythos 5.1/5.2 (or any model that answered a forced call with the
 API's 400). See [Structured output](structured-output.md#models-that-refuse-forced-tool-use).
 
-### WC325 — Response filled the context window {#wc325}
+### WC330 — Response filled the context window {#wc330}
 
 *agent*
 

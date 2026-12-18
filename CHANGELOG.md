@@ -26,7 +26,7 @@ Changed comes first: items 18 to 22 change what an existing app's tools return o
 3. Tool descriptors gain `title`, `outputSchema` (wrapped like `structuredContent` before
    2026-07-28) and `_meta` (`webcortex/approval`, `actuator`, `op`, `destructive`, `examples`);
    `requiresApproval` and `actuator` inside `annotations` are deprecated.
-4. A tool result that does not match its declared output schema is a WC321 error over MCP and
+4. A tool result that does not match its declared output schema is a WC326 error over MCP and
    the CLI; `app.mcp(output_schemas=False)` restores the old behaviour.
 5. `tools/list` is paginated above `page_size` (default 200).
 6. `/mcp` accepts `webcortex:mcp` as well as `webcortex:admin`.
@@ -101,7 +101,7 @@ Changed comes first: items 18 to 22 change what an existing app's tools return o
 - **`webcortex:mcp`**: the scope that reaches the MCP endpoint and nothing else on the control
   plane. `app.mcp(mount="/mcp")` serves the endpoint at a second path.
 - **Output validation**: a tool with a declared output schema has its result checked before it
-  is sent; a mismatch is **WC321** and the value is not sent.
+  is sent; a mismatch is **WC326** and the value is not sent.
 - **`webcortex mcp config | install | list | call | read | prompt`**: client configuration for
   Claude Code, Claude Desktop, Cursor and Codex (a reference to `WEBCORTEX_API_KEY`, never the
   key; merges, backs up, refuses to clobber without `--force`, writes off a terminal only with
@@ -179,7 +179,7 @@ Changed comes first: items 18 to 22 change what an existing app's tools return o
   resource URI, the reserved `webcortex://` scheme, a prompt argument that is not `str`, a mount
   that collides with a route.
 - Error codes **WC109** (client config not written), **WC110** (CLI usage), **WC220**, **WC221**,
-  **WC321**, **WC322** (confirmation required), **WC507** (actuators run only in the served app).
+  **WC326**, **WC327** (confirmation required), **WC507** (actuators run only in the served app).
 - The `interop` extra (`mcp>=2.0`), test-only: `tests/test_mcp_interop.py` drives the server
   with the official Python SDK over stdio and Streamable HTTP in both eras.
 - **The current Claude API** ([docs/models.md](docs/models.md#claude-models)):
@@ -188,14 +188,14 @@ Changed comes first: items 18 to 22 change what an existing app's tools return o
     `output=`, `ctx.ask(schema=...)` and flow routing on them. The Anthropic provider now asks
     instead: `tool_choice: auto`, an instruction in a second system block, and `strict: true`
     on the tool when its schema is inside the strict subset (dataclass and `TypedDict` outputs
-    usually are). An answer in text is asked for once more, then fails with **WC324**; prose is
+    usually are). An answer in text is asked for once more, then fails with **WC329**; prose is
     never taken for structured output on such a call. A model not on the list that gives the
     same 400 is retried unforced and remembered for the process. Other models are forced as
     before, with the same request body.
-  - **Refusals** (`stop_reason: "refusal"`) are **WC323**, carrying `stop_details.category`: an
+  - **Refusals** (`stop_reason: "refusal"`) are **WC328**, carrying `stop_details.category`: an
     agent run fails (nothing the model sent with it is kept in the session), `ctx.ask` raises with `code` and
     `category`, a flow answers 502. Never an answer, never structured output.
-    `model_context_window_exceeded` is cut off like `max_tokens`, as **WC325**.
+    `model_context_window_exceeded` is cut off like `max_tokens`, as **WC330**.
   - **`betas=[...]` on `app.agent`**, sent as `anthropic-beta`: for server-side refusal
     fallback (`betas=["server-side-fallback-2026-07-01"], options={"fallbacks": "default"}`),
     compaction or task budgets. Anthropic models only (boot error otherwise), `[a-z0-9-]`

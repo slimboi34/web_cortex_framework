@@ -60,7 +60,7 @@ EXIT_CODES = {
 }
 
 #: Codes whose exit status is not the one their HTTP status would give.
-_CODE_EXITS = {"WC322": 5, "WC309": 9, "WC502": 10, "WC507": 10, "WC401": 6, "WC108": 7, "WC203": 7,
+_CODE_EXITS = {"WC327": 5, "WC309": 9, "WC502": 10, "WC507": 10, "WC401": 6, "WC108": 7, "WC203": 7,
                "WC216": 7, "WC215": 7, "WC110": 2, "WC205": 2, "WC206": 2, "WC208": 2, "WC209": 2,
                "WC314": 2, "WC603": 4, "WC601": 4, "WC602": 4, "WC604": 4, "WC201": 3, "WC207": 3,
                # Tool servers (2.11, shared contract 10.4): too large is a failure (1), not a usage
@@ -762,9 +762,9 @@ class Program:
             if sys.stdin.isatty() and sys.stdout.isatty():
                 answer = input(f"{t['name']} may destroy something. Run it? [y/N] ")
                 if answer.strip().lower() not in ("y", "yes"):
-                    raise CLIFailure("WC322", f"{t['name']} was not confirmed")
+                    raise CLIFailure("WC327", f"{t['name']} was not confirmed")
             else:
-                raise CLIFailure("WC322", f"{t['name']} may destroy something, and there is no terminal to ask",
+                raise CLIFailure("WC327", f"{t['name']} may destroy something, and there is no terminal to ask",
                                  "Pass --yes to run it, or --dry-run to see what it would do.")
         progress = bool(self.args.opt("progress"))
 
@@ -937,13 +937,13 @@ class Program:
         write = sub == "install"
         if write and not (opts.get("write") or opts.get("yes") or opts.get("dry-run")):
             if not (sys.stdin.isatty() and sys.stdout.isatty()):
-                raise CLIFailure("WC322", "mcp install writes client config files, and there is no terminal to ask",
+                raise CLIFailure("WC327", "mcp install writes client config files, and there is no terminal to ask",
                                  "Pass --write (or --yes) to write them, or --dry-run to see the change.")
             plan = standalone.configure(self.app, {**opts, "dry-run": True}, prog=self.prog, write=True)
             for c in plan["clients"]:
                 print(f"{c['client']}: {c['path'] or '(printed only)'}", file=sys.stderr)
             if input("Write them? [y/N] ").strip().lower() not in ("y", "yes"):
-                raise CLIFailure("WC322", "nothing written")
+                raise CLIFailure("WC327", "nothing written")
         result = standalone.configure(self.app, opts, prog=self.prog, write=write)
         lines = []
         for c in result["clients"]:

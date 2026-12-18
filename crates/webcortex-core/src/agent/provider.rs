@@ -24,11 +24,11 @@ pub enum StopReason {
     MaxTokens,
     /// The response filled the model's context window before `max_tokens`
     /// (Anthropic's `model_context_window_exceeded`). Cut off, like
-    /// `MaxTokens`, and reported as WC325.
+    /// `MaxTokens`, and reported as WC330.
     ContextWindow,
     /// The model declined to answer (Anthropic's `refusal`). Never an answer
     /// and never structured output: [`ProviderResponse::refusal`] says why,
-    /// and every caller turns it into WC323.
+    /// and every caller turns it into WC328.
     Refusal,
     Other,
 }
@@ -45,10 +45,10 @@ pub struct Refusal {
 }
 
 impl Refusal {
-    /// The error a caller fails with: catalogued as WC323, category first.
+    /// The error a caller fails with: catalogued as WC328, category first.
     pub fn message(&self, model: &str) -> String {
         let category = self.category.as_deref().unwrap_or("none given");
-        let mut out = format!("model {model:?} refused to answer (WC323, category {category})");
+        let mut out = format!("model {model:?} refused to answer (WC328, category {category})");
         if let Some(e) = self.explanation.as_deref().filter(|e| !e.is_empty()) {
             out.push_str(": ");
             out.push_str(e);
@@ -58,11 +58,11 @@ impl Refusal {
 }
 
 /// The error for a model that was asked twice to answer through `tool` and
-/// answered in text both times (WC324).
+/// answered in text both times (WC329).
 pub fn not_called_message(tool: &str, model: &str) -> String {
     format!(
         "model {model:?} answered in text instead of calling the {tool} tool, after being asked again \
-         (WC324): it does not accept a forced tool_choice, so the call cannot be required"
+         (WC329): it does not accept a forced tool_choice, so the call cannot be required"
     )
 }
 
@@ -104,7 +104,7 @@ pub struct ProviderResponse {
     /// The request named a tool to force, but the model does not accept a
     /// forced `tool_choice`, so it was sent with `tool_choice: auto` and an
     /// instruction to call the tool instead. The model may still have
-    /// answered in text: the caller asks once more, then fails with WC324.
+    /// answered in text: the caller asks once more, then fails with WC329.
     pub unforced: bool,
 }
 
@@ -129,7 +129,7 @@ impl ProviderResponse {
         self.unforced && self.stop_reason != StopReason::Refusal && !self.calls(tool)
     }
 
-    /// The WC323 error for a refusal, `None` for any other response.
+    /// The WC328 error for a refusal, `None` for any other response.
     pub fn refusal_error(&self) -> Option<String> {
         (self.stop_reason == StopReason::Refusal)
             .then(|| self.refusal.clone().unwrap_or_default().message(&self.model))
@@ -2123,8 +2123,8 @@ mod tests {
         assert_eq!(r.stop_reason, StopReason::Refusal);
         assert_eq!(r.refusal, Some(Refusal { category: Some("cyber".into()), explanation: Some("declined".into()) }));
         let e = r.refusal_error().unwrap();
-        assert!(e.contains("WC323") && e.contains("cyber") && e.contains("declined"), "{e}");
-        assert_eq!(crate::errors::classify_run_error(&e), "WC323");
+        assert!(e.contains("WC328") && e.contains("cyber") && e.contains("declined"), "{e}");
+        assert_eq!(crate::errors::classify_run_error(&e), "WC328");
         // Both detail fields may be null, permanently.
         let r = parse_anthropic(&json!({"content": [], "stop_reason": "refusal",
             "stop_details": {"type": "refusal", "category": null, "explanation": null}}), "m").unwrap();

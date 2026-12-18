@@ -62,8 +62,8 @@ pub struct RunResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     /// Set when the run did not complete: a catalogued code (`WC3xx` for a
-    /// failure, `WC323` a refusal, `WC402` budget, `WC404` step limit, `WC312`
-    /// or `WC325` cut off) and what to do about it. Absent for `completed` and `awaiting_approval`.
+    /// failure, `WC328` a refusal, `WC402` budget, `WC404` step limit, `WC312`
+    /// or `WC330` cut off) and what to do about it. Absent for `completed` and `awaiting_approval`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,7 +92,7 @@ pub const MAX_OUTPUT_REPAIRS: u32 = 2;
 pub enum RunStatus {
     Completed,
     /// The last response was cut off at `max_tokens` (WC312), or by the
-    /// model's context window (WC325): `output` may be incomplete, and any
+    /// model's context window (WC330): `output` may be incomplete, and any
     /// tool call in that response was not run.
     MaxTokens,
     /// Hit `max_steps` before the model stopped asking for tools.
@@ -795,10 +795,10 @@ impl AgentRuntime {
             // is cut off, like one at max_tokens, under its own code.
             let refused = response.refusal_error();
             let (error, code) = match (&refused, &response.stop_reason) {
-                (Some(e), _) => (Some(e.clone()), Some("WC323".to_string())),
+                (Some(e), _) => (Some(e.clone()), Some("WC328".to_string())),
                 (None, StopReason::ContextWindow) => (
-                    Some("the response filled the model's context window before max_tokens (WC325)".to_string()),
-                    Some("WC325".to_string()),
+                    Some("the response filled the model's context window before max_tokens (WC330)".to_string()),
+                    Some("WC330".to_string()),
                 ),
                 _ => (None, None),
             };
@@ -817,7 +817,7 @@ impl AgentRuntime {
 
             st.emit();
             if let Some(e) = refused {
-                app.tracer().event(st.span.as_ref(), "model", "model refused", Some("WC323"), vec![]);
+                app.tracer().event(st.span.as_ref(), "model", "model refused", Some("WC328"), vec![]);
                 self.audit.record(AuditEvent::agent_failed(&st.run_id, &st.def.name, &e));
                 return self.finish(app, st, RunStatus::Failed, None);
             }
@@ -855,11 +855,11 @@ impl AgentRuntime {
                         arguments: None,
                         result: None,
                         error: Some(message.clone()),
-                        code: Some("WC324".into()),
+                        code: Some("WC329".into()),
                         hint: None,
                         duration_ms: 0,
                     });
-                    app.tracer().event(st.span.as_ref(), "output", "answer tool not called", Some("WC324"), vec![]);
+                    app.tracer().event(st.span.as_ref(), "output", "answer tool not called", Some("WC329"), vec![]);
                     self.audit.record(AuditEvent::agent_failed(&st.run_id, &st.def.name, &message));
                     return self.finish(app, st, RunStatus::Failed, None);
                 }
@@ -1601,7 +1601,7 @@ fn outcome_code(status: RunStatus, steps: &[Step]) -> Option<&'static str> {
         RunStatus::StepLimit => Some("WC404"),
         // Cut off: at max_tokens, or (its own code) by the context window.
         RunStatus::MaxTokens => Some(match steps.last().and_then(|s| s.code.as_deref()) {
-            Some("WC325") => "WC325",
+            Some("WC330") => "WC330",
             _ => "WC312",
         }),
         RunStatus::Failed => Some(
@@ -2342,12 +2342,12 @@ mod tests {
             let opts = RunOptions { session_id: Some("s1".into()), ..Default::default() };
             let out = run_def(&app, &def, opts).await;
             assert_eq!(out.status, RunStatus::Failed, "{}", def.name);
-            assert_eq!(out.code.as_deref(), Some("WC323"));
+            assert_eq!(out.code.as_deref(), Some("WC328"));
             assert!(out.hint.as_deref().unwrap().contains("fallback"));
             assert_eq!(out.data, None, "partial output is not structured output");
             assert_eq!(out.output, "", "nor the answer");
             let step = out.steps.last().unwrap();
-            assert_eq!(step.code.as_deref(), Some("WC323"));
+            assert_eq!(step.code.as_deref(), Some("WC328"));
             assert!(step.error.as_deref().unwrap().contains("category cyber"));
             assert_eq!(provider.calls(), 1, "a refusal is not re-asked");
             assert!(audit.contains("agent_failed"));
@@ -2364,7 +2364,7 @@ mod tests {
         let (app, _, _) = app_with(ScriptedProvider::responses(vec![full])).await;
         let out = run(&app, "a", &caller(&[]), "go").await;
         assert_eq!(out.status, RunStatus::MaxTokens);
-        assert_eq!(out.code.as_deref(), Some("WC325"));
+        assert_eq!(out.code.as_deref(), Some("WC330"));
         assert!(out.hint.as_deref().unwrap().contains("context_window"));
         assert_eq!(out.output, "half");
         // max_tokens keeps its code.
@@ -2373,7 +2373,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unforceable_model_that_answers_in_prose_twice_fails_with_wc324() {
+    async fn an_unforceable_model_that_answers_in_prose_twice_fails_with_wc329() {
         // The second answer even holds conforming JSON: from a call that could
         // not be forced, prose is still not taken for structured output.
         let (app, _, provider) = app_with(ScriptedProvider::responses(vec![
@@ -2382,14 +2382,14 @@ mod tests {
         ])).await;
         let out = run_def(&app, &typed_def(), RunOptions::default()).await;
         assert_eq!(out.status, RunStatus::Failed);
-        assert_eq!(out.code.as_deref(), Some("WC324"));
+        assert_eq!(out.code.as_deref(), Some("WC329"));
         assert_eq!(out.data, None);
         assert_eq!(provider.calls(), 2, "asked once more, then failed");
         let seen = provider.snapshots();
         assert_eq!(seen[0].force_tool, None);
         assert_eq!(seen[1].force_tool.as_deref(), Some(FINAL_TOOL), "the runtime still asks for the call");
         assert!(out.steps.iter().any(|s| s.code.as_deref() == Some("WC318")), "the first answer was corrected");
-        assert!(out.steps.last().unwrap().error.as_deref().unwrap().contains("WC324"));
+        assert!(out.steps.last().unwrap().error.as_deref().unwrap().contains("WC329"));
     }
 
     #[tokio::test]
@@ -2448,7 +2448,7 @@ mod tests {
             .into_arc();
         let out = run(&app, "a", &caller(&[]), "go").await;
         let compaction = out.steps.iter().find(|s| s.kind == StepKind::Compaction).expect("a compaction step");
-        assert_eq!(compaction.code.as_deref(), Some("WC323"), "{:?}", compaction);
+        assert_eq!(compaction.code.as_deref(), Some("WC328"), "{:?}", compaction);
         assert_eq!(out.status, RunStatus::Completed);
         assert_eq!(out.output, "done");
     }

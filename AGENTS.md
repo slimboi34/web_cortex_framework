@@ -814,16 +814,16 @@ dataclass, a `TypedDict` or a schema dict; its top-level type must be `"object"`
   (a conservative reading of the strict subset; a schema the API refuses under strict is
   resent without it and remembered), and sets `ProviderResponse::unforced`. The
   `CompletionRequest` is unchanged, so cassette fingerprints are too. Callers: a forced
-  step whose response `skipped_unforced(FINAL_TOOL)` fails the run with `WC324` (it was
+  step whose response `skipped_unforced(FINAL_TOOL)` fails the run with `WC329` (it was
   already re-asked by the correction), and prose on such a step is never `recover_json`ed;
   `ctx.ask` and a flow's `choose` re-ask once (`correction_turns` +
-  `provider::call_the_tool_now`) and then fail with `WC324`;
+  `provider::call_the_tool_now`) and then fail with `WC329`;
 - **refusals.** `stop_reason: "refusal"` → `StopReason::Refusal` + `ProviderResponse::refusal`
-  (category, explanation). The agent loop charges it, records a model step with `WC323`
+  (category, explanation). The agent loop charges it, records a model step with `WC328`
   and the category, keeps none of the refused output and fails the run; compaction, `ctx.ask`
-  (`code`, `category` on the error), flows (502 `WC323`) and `evolve` treat it as an
+  (`code`, `category` on the error), flows (502 `WC328`) and `evolve` treat it as an
   error. `model_context_window_exceeded` → `StopReason::ContextWindow`: cut off like
-  `max_tokens` (status `max_tokens`) with code `WC325`. `pause_turn` cannot arise (no
+  `max_tokens` (status `max_tokens`) with code `WC330`. `pause_turn` cannot arise (no
   server tools: `tools` is reserved), so it stays `Other`;
 - `flow::unwrap_output` hands the next step `data` rather than `output` when a run has it.
 
@@ -936,7 +936,7 @@ else (2.11). `GET`/`DELETE /mcp` are 405.
 | `@app.tool(name=None, ...)` | exactly `@app.post("/tools/<name>", tool=True, tool_name=name, ...)` |
 | `@app.mcp_resource(uri, ...)` | a GET route at `/resources/<name>[/{param}]` served as an MCP resource (fixed URI or level-1 template) |
 | `@app.mcp_prompt(name=None, ...)` | a POST route at `/prompts/<name>`; `str` parameters only; returns a `str` or `[{"role", "content"}]` |
-| `app.mcp(instructions=, page_size=200, builtins=True, output_schemas=True, mount=None)` | server settings; `output_schemas` holds results to the declared schema (WC321) |
+| `app.mcp(instructions=, page_size=200, builtins=True, output_schemas=True, mount=None)` | server settings; `output_schemas` holds results to the declared schema (WC326) |
 | `app.cli(argv=None, prog=None)` | the agent CLI (`python/webcortex/agentcli.py`) |
 | `ctx.progress(done, total=None, message="")` | behaviour progress to an MCP caller that asked |
 | `webcortex.testing.MCPTestClient` | in-process MCP for tests (`_core.LocalApp`) |

@@ -1193,7 +1193,7 @@ impl App {
                 // keeps its own code: neither is a step's fault.
                 let (status, code) = match crate::errors::code_in(&e) {
                     _ if e.contains("token budget") => (500, "WC402"),
-                    Some(c @ ("WC323" | "WC324")) => (502, c),
+                    Some(c @ ("WC328" | "WC329")) => (502, c),
                     _ => (500, "WC315"),
                 };
                 if let Some(span) = &span {

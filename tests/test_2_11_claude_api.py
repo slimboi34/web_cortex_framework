@@ -119,14 +119,14 @@ def test_structured_output_on_a_model_that_refuses_forcing_is_asked_for_and_comp
     assert "plain text" in _last_user_text(second), "the correction asks for the call"
 
 
-def test_a_model_that_keeps_answering_in_text_fails_with_wc324_not_with_prose(claude):
+def test_a_model_that_keeps_answering_in_text_fails_with_wc329_not_with_prose(claude):
     server, stub = claude
     stub.requests.clear()
     status, body, headers = server.ask("stubborn", "what is n?")
     assert status == 502, body
-    assert body["status"] == "failed" and body["code"] == "WC324", body
+    assert body["status"] == "failed" and body["code"] == "WC329", body
     assert "data" not in body, "the JSON in its prose was not passed off as the answer"
-    assert headers.get("x-webcortex-error") == "WC324"
+    assert headers.get("x-webcortex-error") == "WC329"
     assert len(_sent(stub)) == 2, "asked once more, then failed"
 
 
@@ -149,14 +149,14 @@ def test_a_refusal_is_a_coded_failure_carrying_its_category(claude):
     for agent in ("refuser", "plain-refuser"):
         status, body, headers = server.ask(agent, "something")
         assert status == 502, body
-        assert body["status"] == "failed" and body["code"] == "WC323", body
+        assert body["status"] == "failed" and body["code"] == "WC328", body
         assert "data" not in body and body["output"] == ""
         assert "category cyber" in body["steps"][-1]["error"]
         assert "fallback" in body["hint"]
-        assert headers.get("x-webcortex-error") == "WC323"
+        assert headers.get("x-webcortex-error") == "WC328"
     status, out, _ = server.json("POST", "/behaviours/ask-refused", {})
     assert status == 200, out
-    assert out["code"] == "WC323" and out["category"] == "cyber" and out["error"].startswith("WC323:"), out
+    assert out["code"] == "WC328" and out["category"] == "cyber" and out["error"].startswith("WC328:"), out
 
 
 def test_betas_and_the_api_version_reach_the_wire(claude):
@@ -265,4 +265,4 @@ def test_the_fake_provider_refuses_on_request(monkeypatch):
     app.agent("typed", model="m", output=CLOSED)
     with MCPTestClient(app) as client:
         result = client.call("typed", input="refuse:bio")
-        assert result.error_code == "WC323", result
+        assert result.error_code == "WC328", result

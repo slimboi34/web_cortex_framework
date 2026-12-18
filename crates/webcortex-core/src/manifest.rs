@@ -122,7 +122,7 @@ pub struct McpConfig {
     /// who may read the control plane.
     #[serde(default = "yes")]
     pub builtins: bool,
-    /// Advertise each tool's `outputSchema` and hold its results to it (WC321).
+    /// Advertise each tool's `outputSchema` and hold its results to it (WC326).
     #[serde(default = "yes")]
     pub output_schemas: bool,
     /// A second path that serves the same MCP endpoint, under the same rule.

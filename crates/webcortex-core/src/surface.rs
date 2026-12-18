@@ -3,7 +3,7 @@
 //!
 //! MCP over HTTP, MCP over stdio, the in-process agent CLI and the test client
 //! all come through here, so the approval gate, the scope filter, the
-//! in-process actuator rule, the per-op timeout, output validation (WC321),
+//! in-process actuator rule, the per-op timeout, output validation (WC326),
 //! image extraction and the audit record are each written once. Nothing else
 //! may dispatch a tool by name for a surface: a second path is a second place
 //! for a check to be forgotten.
@@ -906,7 +906,7 @@ async fn call_unaudited(
         if !problems.is_empty() {
             let shown = problems.iter().take(5).cloned().collect::<Vec<_>>().join("; ");
             let mut e = SurfaceError::new(
-                "WC321",
+                "WC326",
                 format!("tool {name:?} returned a result that does not match its output schema: {shown}"),
             );
             e.status = Some(500);
@@ -1716,7 +1716,7 @@ mod tests {
         let app = app(json!([]), json!([])).await;
         let out = call(&app, "liar", &json!({}), &anyone(), CallCtx::new(Surface::McpHttp)).await;
         let e = out.result.unwrap_err();
-        assert_eq!(e.code, "WC321");
+        assert_eq!(e.code, "WC326");
         assert!(e.message.contains("$.id"), "{}", e.message);
         assert!(!out.text.contains("seven"), "the value is not sent");
         // Opted out, the value goes through as before.

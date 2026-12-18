@@ -396,7 +396,7 @@ async fn classify(
     let mut conversation = Conversation { messages: vec![Message { role: "user".into(), content: json!(prompt) }] };
     let mut response = classify_call(app, def, &classifier, &conversation, &tools, budget, parent).await?;
     // A model that refuses a forced tool_choice was asked to call `choose`
-    // instead. Answered in text: ask once more, then fail (WC324), rather
+    // instead. Answered in text: ask once more, then fail (WC329), rather
     // than read a label out of prose.
     if response.skipped_unforced("choose") {
         conversation.messages.extend(crate::agent::correction_turns(
@@ -442,7 +442,7 @@ async fn classify(
 
 
 /// One call to a flow's classifier, under its own model span, charged to the
-/// flow's budget and the ledger. A refusal is an error (WC323): it chooses
+/// flow's budget and the ledger. A refusal is an error (WC328): it chooses
 /// nothing.
 async fn classify_call(
     app: &App,
@@ -609,7 +609,7 @@ mod tests {
         };
         let (app, provider) = app(ScriptedProvider::responses(vec![refused])).await;
         let err = run(&app, flow(&app, "routed"), json!({"input": "x"}), &Principal::anonymous(), 0, None, None).await.unwrap_err();
-        assert!(err.contains("WC323") && err.contains("cyber"), "{err}");
+        assert!(err.contains("WC328") && err.contains("cyber"), "{err}");
         assert_eq!(provider.calls(), 1);
     }
 
@@ -625,10 +625,10 @@ mod tests {
         let again = &provider.snapshots()[1];
         assert_eq!(again.force_tool.as_deref(), Some("choose"));
         assert!(again.messages.last().unwrap()["content"].as_str().unwrap().contains("Call choose now"));
-        // Prose twice: WC324, not a guess.
+        // Prose twice: WC329, not a guess.
         let (a2, _) = app(ScriptedProvider::responses(vec![answer("a", vec![], true), answer("a", vec![], true)])).await;
         let err = run(&a2, flow(&a2, "routed"), json!({"input": "x"}), &who, 0, None, None).await.unwrap_err();
-        assert!(err.contains("WC324"), "{err}");
+        assert!(err.contains("WC329"), "{err}");
         // A forced call answered in prose (a local model) is still read.
         let (a3, provider) = app(ScriptedProvider::responses(vec![answer("a", vec![], false)])).await;
         let out = run(&a3, flow(&a3, "routed"), json!({"input": "x"}), &who, 0, None, None).await.unwrap();

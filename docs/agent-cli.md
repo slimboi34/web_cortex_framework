@@ -107,7 +107,7 @@ Global flags: `--url`, `--key`, `--token-env VAR`, `--scopes a,b`, `--json`, `--
 | 2 | usage or invalid arguments: unknown command or flag, bad JSON input, WC110, WC206, 400, 422 (also from an upstream) |
 | 3 | not found: 404, a missing record or resource, an upstream 404, a file not under the root (WC720) |
 | 4 | not authenticated or not permitted: 401, 403, a refused credential; a capability the server does not declare (WC700–WC711, WC719); an upstream 401/403 |
-| 5 | confirmation required: a destructive command without `--yes`, off a terminal (WC322) |
+| 5 | confirmation required: a destructive command without `--yes`, off a terminal (WC327) |
 | 6 | rate limited: 429 (WC401), an upstream 429, too many tool calls at once (WC717); `retry_after` in the error |
 | 7 | unavailable: `--url` unreachable (WC108), timed out (408, 504), 503; an upstream unreachable or slow (WC210) |
 | 8 | the app could not be loaded: WC101–WC107 (a required secret missing: WC106); secret-file permissions (WC714); serving or install refused (WC730, WC732, WC734) |
@@ -122,7 +122,7 @@ and is in `manifest`.
 
 A tool may destroy something unless it says otherwise: `destructive=False` or `read_only=True`
 (see [the rules](mcp.md#destructive-tools)). Such a tool needs `--yes`. On a terminal the CLI
-asks once; off one it refuses with `WC322`, exit 5, and a hint naming `--yes` and `--dry-run`.
+asks once; off one it refuses with `WC327`, exit 5, and a hint naming `--yes` and `--dry-run`.
 `--yes` is a visible flag on purpose: an agent harness can match it in its permission rules.
 Arguments are checked first (flags, required arguments, scopes, the gate), so bad arguments exit
 2, 3 or 4, never 5.

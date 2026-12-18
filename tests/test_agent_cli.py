@@ -151,7 +151,7 @@ def test_exit_4_not_permitted(mod, capsys):
 def test_exit_5_confirmation_and_the_handler_never_runs(mod, capsys):
     for tool in (["delete_item", "--id", "1"], ["edit", "--arg-text", "t"]):
         code, doc = run(mod.app, capsys, *tool)
-        assert code == 5 and doc["error"]["code"] == "WC322" and "--yes" in doc["error"]["hint"]
+        assert code == 5 and doc["error"]["code"] == "WC327" and "--yes" in doc["error"]["hint"]
     assert mod.CALLS == {"delete": 0, "purge": 0, "edit": 0}
     code, doc = run(mod.app, capsys, "edit", "--arg-text", "t", "-y")
     assert code == 0 and mod.CALLS["edit"] == 1 and doc["result"] == {"text": "t"}

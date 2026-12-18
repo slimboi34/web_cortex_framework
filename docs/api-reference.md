@@ -224,7 +224,7 @@ Every parameter must be annotated `str`. Return a `str` (one user message) or a 
 | `instructions` | the app's `description` | What the server tells a client about itself |
 | `page_size` | `200` | Items per page of each list method |
 | `builtins` | `True` | Offer the `webcortex_*` tools and `webcortex://` resources to callers who may read the control plane |
-| `output_schemas` | `True` | Advertise each tool's `outputSchema` and hold results to it (`WC321` on a mismatch) |
+| `output_schemas` | `True` | Advertise each tool's `outputSchema` and hold results to it (`WC326` on a mismatch) |
 | `mount` | `None` | A second path serving the same endpoint, e.g. `"/mcp"` |
 
 ### `app.cli(argv=None, *, prog=None) -> int`
@@ -364,8 +364,8 @@ answers `{run_id, agent, path, status, output, steps, usage, trace_id?, data?, c
 pending_approval?, session_id?}`. With `output=` the agent answers through a `final_answer`
 tool, the runtime validates the answer (two corrections, then `failed` / `WC318`) and `data`
 holds it: see [Structured output](structured-output.md). `trace_id` names the run's
-[trace](tracing.md). A model that declines fails the run with `WC323`; a model that refuses
-forced tool use and will not call `final_answer` when asked twice fails it with `WC324`.
+[trace](tracing.md). A model that declines fails the run with `WC328`; a model that refuses
+forced tool use and will not call `final_answer` when asked twice fails it with `WC329`.
 
 `betas` (2.11) is for a model the Anthropic provider serves (a boot error otherwise), each name
 `[a-z0-9-]`; the body fields a beta needs go in `options`, e.g.

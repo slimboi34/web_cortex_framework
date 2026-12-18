@@ -647,7 +647,7 @@ fn ask_model(
             };
             let mut res = ask(&conversation).await?;
             // A model that refuses a forced tool_choice was asked to call
-            // `respond`; answered in text, it is asked once more (WC324 after).
+            // `respond`; answered in text, it is asked once more (WC329 after).
             if schema.is_some() && res.skipped_unforced("respond") {
                 conversation.messages.extend(webcortex_core::agent::correction_turns(
                     &res,

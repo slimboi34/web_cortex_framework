@@ -19,7 +19,7 @@ import pytest
 from webcortex import cli
 
 GOLDEN = Path(__file__).parent / "data" / "parity" / "standalone_cli.json"
-MEANING = {"WC322": "confirmation_required", "WC706": "upstream_status", "WC707": "path_refused",
+MEANING = {"WC327": "confirmation_required", "WC706": "upstream_status", "WC707": "path_refused",
            "WC720": "not_found", "WC110": "usage", "WC314": "usage", "WC206": "usage"}
 
 RUNNER = r'''

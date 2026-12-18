@@ -113,7 +113,7 @@ def test_install_merges_backs_up_and_refuses_to_clobber(project, capsys):
     code, out, _ = _run(capsys, "mcp", "install", "api.py", "--client", "claude-code", "--dry-run")
     assert code == 0 and "dry run" in out and "Notes-App" not in target.read_text()
     code, _, err = _run(capsys, "mcp", "install", "api.py", "--client", "claude-code")
-    assert code == 1 and "WC322" in err, "off a terminal, only --yes writes"
+    assert code == 1 and "WC327" in err, "off a terminal, only --yes writes"
     code, out, _ = _run(capsys, "mcp", "install", "api.py", "--client", "claude-code", "--yes")
     assert code == 0
     doc = json.loads(target.read_text())

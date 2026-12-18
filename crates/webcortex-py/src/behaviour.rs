@@ -464,24 +464,24 @@ impl BehaviourContext {
     }
 
     /// The error `ask` raises when the model refused: a RuntimeError whose
-    /// message carries `WC323` and the category, with `code` and `category`
+    /// message carries `WC328` and the category, with `code` and `category`
     /// attributes.
     fn refused(&self, py: Python<'_>, message: &str, response: &webcortex_core::agent::ProviderResponse, elapsed: u64) -> PyErr {
         let category = response.refusal.as_ref().and_then(|r| r.category.clone());
-        self.record("ask_failed", "refused", serde_json::json!({"code": "WC323", "category": &category}), elapsed);
-        self.app.recorder().record_failure("behaviour", &format!("ask in behaviour {}", self.behaviour), "WC323", &self.run_id);
-        let err = PyRuntimeError::new_err(format!("WC323: {message}"));
+        self.record("ask_failed", "refused", serde_json::json!({"code": "WC328", "category": &category}), elapsed);
+        self.app.recorder().record_failure("behaviour", &format!("ask in behaviour {}", self.behaviour), "WC328", &self.run_id);
+        let err = PyRuntimeError::new_err(format!("WC328: {message}"));
         let _ = err.value(py).setattr("category", category);
-        coded(py, err, "WC323", None)
+        coded(py, err, "WC328", None)
     }
 
     /// The error `ask` raises when a model that cannot be forced answered
-    /// in text twice where a `respond` call was required (WC324).
+    /// in text twice where a `respond` call was required (WC329).
     fn not_called(&self, py: Python<'_>, response: &webcortex_core::agent::ProviderResponse, elapsed: u64) -> PyErr {
-        self.record("ask_failed", "structured", serde_json::json!({"code": "WC324"}), elapsed);
-        self.app.recorder().record_failure("behaviour", &format!("ask in behaviour {}", self.behaviour), "WC324", &self.run_id);
+        self.record("ask_failed", "structured", serde_json::json!({"code": "WC329"}), elapsed);
+        self.app.recorder().record_failure("behaviour", &format!("ask in behaviour {}", self.behaviour), "WC329", &self.run_id);
         let message = webcortex_core::agent::provider::not_called_message(RESPOND, &response.model);
-        coded(py, PyRuntimeError::new_err(format!("WC324: {message}")), "WC324", None)
+        coded(py, PyRuntimeError::new_err(format!("WC329: {message}")), "WC329", None)
     }
 
     /// The text `ask` returns for an unstructured answer.
@@ -581,7 +581,7 @@ impl BehaviourContext {
             .collect();
         let mut answers: Vec<Option<Py<PyAny>>> = prompts.iter().map(|_| None).collect();
         // Prompts already asked again after answering in text where the
-        // `respond` call could not be forced: a second such answer is WC324.
+        // `respond` call could not be forced: a second such answer is WC329.
         let mut reasked: Vec<bool> = prompts.iter().map(|_| false).collect();
         let mut pending: Vec<usize> = (0..prompts.len()).collect();
         let mut repairs = 0;

@@ -138,7 +138,7 @@ list beyond the one fact below, and no prices.
 `tool_choice` with a 400. Structured output (`output=`, `ctx.ask(schema=...)`, a flow's
 classifier) forces a tool, so on those models the runtime asks instead: `tool_choice: auto`, an
 instruction, `strict: true` when the schema allows it, one more ask if the model answers in text,
-then `WC324`. A model that answers a forced call with that 400 and is not on the list is retried
+then `WC329`. A model that answers a forced call with that 400 and is not on the list is retried
 unforced and remembered. See [Structured output](structured-output.md#models-that-refuse-forced-tool-use).
 
 **Sampling parameters.** Opus 4.7 and later, Sonnet 5 and later, Fable and Mythos accept only the
@@ -150,8 +150,8 @@ warns (`model.sampling_rejected`) when an agent or behaviour sets one for such a
 The Fable, Opus 5/5.5, Sonnet 5.5 and Haiku 5.5 models can decline a request: an HTTP 200 with
 `stop_reason: "refusal"` and a `stop_details.category` (`cyber`, `bio`, `frontier_llm`,
 `reasoning_extraction`, `general_harms`). The runtime never takes a refusal for an answer: an
-agent run fails with `WC323` and the category in its last step's error, `ctx.ask` raises
-(`e.code == "WC323"`, `e.category`), and a refused flow classifier fails the flow. Its tokens are
+agent run fails with `WC328` and the category in its last step's error, `ctx.ask` raises
+(`e.code == "WC328"`, `e.category`), and a refused flow classifier fails the flow. Its tokens are
 still charged.
 
 On the Claude API the request can be retried on a recommended model by the API itself. That
