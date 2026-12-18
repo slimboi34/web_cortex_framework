@@ -30,6 +30,11 @@ import pytest
 from webcortex import Image, WebCortex
 from webcortex.client import AgentSocket, DeviceConnection, WebSocket, WebSocketError, subscribe
 
+# A hang fails fast and names the test (pytest-timeout, installed in CI): the v2.10.0 release
+# run's re-run sat in this module until the job's 15-minute limit, with no log left to read.
+# "thread" dumps every thread's stack, so the next one shows where it waited.
+pytestmark = pytest.mark.timeout(120, method="thread")
+
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
 )
@@ -196,9 +201,9 @@ def eventually(predicate, timeout=20.0, what="condition"):
 # ------------------------------------------------------------ raw sockets
 
 
-def raw_connect(base, path, key):
+def raw_connect(base, path, key, timeout=10):
     host, port = base.split("//")[1].split(":")
-    s = socket.create_connection((host, int(port)), timeout=30)
+    s = socket.create_connection((host, int(port)), timeout=timeout)
     k = base64.b64encode(os.urandom(16)).decode()
     s.sendall((f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                f"Sec-WebSocket-Key: {k}\r\nSec-WebSocket-Version: 13\r\nx-api-key: {key}\r\n\r\n").encode())
@@ -400,7 +405,24 @@ def test_concurrent_pushes_reach_subscribers_in_sequence_order(hub):
     assert device(hub, "burst")["latest"]["seq"] == max(accepted)
 
 
+def settled_subscribers(base, name, quiet=0.5, timeout=30.0):
+    """The device's subscriber count once it has stopped changing for `quiet`
+    seconds: sockets an earlier test closed are released asynchronously, and a
+    baseline read while they are still going is too high for ever after."""
+    deadline = time.time() + timeout
+    last, since = device(base, name)["subscribers"], time.time()
+    while time.time() < deadline:
+        time.sleep(0.05)
+        now = device(base, name)["subscribers"]
+        if now != last:
+            last, since = now, time.time()
+        elif time.time() - since >= quiet:
+            return now
+    return last
+
+
 def test_a_viewer_that_stops_reading_stalls_neither_ingest_nor_other_viewers(hub):
+    base_subs = settled_subscribers(hub, "dock")
     stuck = []
     for _ in range(3):
         s, _ = raw_connect(hub, "/devices/dock/stream", READ_KEY)
@@ -430,10 +452,17 @@ def test_a_viewer_that_stops_reading_stalls_neither_ingest_nor_other_viewers(hub
     assert len(seen) == 40, "the reading viewer was held up by the stuck ones"
     for s in stuck:
         s.close()
+    # A viewer that stopped reading and then went away is released too: its
+    # blocked send fails once the socket is gone. Waited for here, so the next
+    # test on this device does not count these as its own.
+    eventually(lambda: device(hub, "dock")["subscribers"] == base_subs, what="the stuck viewers to be released")
 
 
 def test_a_reconnect_storm_releases_every_subscription(hub):
-    base_subs = device(hub, "dock")["subscribers"]
+    # Through 2.10.0 the baseline was read at once, while the previous test's
+    # stuck viewers could still be being released on a slow runner; the count
+    # then fell below it and never came back (not a leak: see 2.11.0 notes).
+    base_subs = settled_subscribers(hub, "dock")
     for i in range(60):
         s, rest = raw_connect(hub, "/devices/dock/stream?frames=meta", READ_KEY)
         if i % 3 == 0:

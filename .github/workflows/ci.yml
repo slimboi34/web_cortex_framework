@@ -44,7 +44,7 @@ jobs:
         with:
           toolchain: stable
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test -p webcortex-core --all-features
       # Warnings are errors here: this is where a real defect gets caught for
       # free, and a warning nobody fails on is a warning nobody reads.
@@ -70,7 +70,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Key on the manifests, not just Cargo.lock.
           #
@@ -107,7 +107,10 @@ jobs:
           uv venv --python "$PYTHON"
           # hypothesis and typing_extensions: the 2.9.1 property and mutation
           # tests (they skip without them, so a bare install still passes).
-          uv pip install maturin pytest hypothesis typing_extensions
+          uv pip install maturin pytest pytest-timeout hypothesis typing_extensions pyyaml
+          # The official MCP SDK client, for tests/test_mcp_interop.py (test-only:
+          # the `interop` extra, never a runtime dependency). One job per OS.
+          if [ "$PYTHON" = "3.12" ]; then uv pip install "mcp>=2.0"; fi
           source .venv/bin/activate
           # The exact patch release matters. `3.14` is a moving target — uv
           # hands out whatever the newest build is at the time the runner runs,
@@ -142,6 +145,34 @@ jobs:
           python -c "import webcortex; print(webcortex.__version__, 'free_threaded=', webcortex.free_threaded())"
           pytest tests/ -q
 
+  agent-surfaces-windows:
+    # The Python matrix has no Windows job; the stdio transport (OS handles),
+    # the agent CLI (closed pipes are EINVAL there) and MCP interop need one.
+    name: Agent surfaces (windows-latest, 3.12)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: win-py3.12-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock') }}
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+      - name: Build and test the agent surfaces
+        shell: bash
+        run: |
+          uv venv --python 3.12
+          uv pip install maturin pytest pytest-timeout hypothesis typing_extensions "mcp>=2.0"
+          source .venv/Scripts/activate
+          maturin develop --uv
+          pytest -q tests/test_agent_surfaces_api.py tests/test_mcp_protocol.py tests/test_mcp_reach.py \
+            tests/test_mcp_testclient.py tests/test_mcp_stdio.py tests/test_mcp_progress.py \
+            tests/test_mcp_cli.py tests/test_agent_cli.py tests/test_mcp_interop.py
+
   audit:
     name: Dependency audit
     runs-on: ubuntu-latest
@@ -153,7 +184,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo install cargo-audit --locked
       # Run the binary directly rather than via an action wrapper, so the
       # documented exceptions in .cargo/audit.toml are honoured. The critical

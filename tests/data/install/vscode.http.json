@@ -1,0 +1,19 @@
+{
+  "servers": {
+    "acme": {
+      "type": "http",
+      "url": "https://acme.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${input:ACME_MCP_TOKEN}"
+      }
+    }
+  },
+  "inputs": [
+    {
+      "type": "promptString",
+      "id": "ACME_MCP_TOKEN",
+      "description": "ACME_MCP_TOKEN for the acme MCP server",
+      "password": true
+    }
+  ]
+}

@@ -88,6 +88,23 @@ app.provider("openrouter", base_url="https://openrouter.ai/api/v1",
 These are illustrations of the mechanism. Which fields a given model accepts changes; check the
 provider's documentation for the model you use.
 
+## Anthropic beta headers
+
+Options are body fields only. An Anthropic beta also needs its name in the `anthropic-beta`
+header, which an agent sends with `betas=` (*new in 2.11*). Server-side refusal fallback, for
+example, is the header plus a `fallbacks` field:
+
+```python
+app.agent("desk", model="claude-opus-5-5",
+          betas=["server-side-fallback-2026-07-01"],
+          options={"fallbacks": "default"})
+```
+
+Each name is `[a-z0-9-]`, 1 to 64 characters, so no value can end the header or add another;
+`betas` on an agent whose model is not served by the Anthropic provider is a boot error. Betas
+are part of a cassette's fingerprint when an agent sets any. See
+[Models](models.md#refusals-and-server-side-fallback).
+
 ## Seeing what is sent
 
 `webcortex context` lists each agent's and provider's options. Under

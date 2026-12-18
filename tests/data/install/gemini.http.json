@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "acme": {
+      "httpUrl": "https://acme.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${ACME_MCP_TOKEN}"
+      }
+    }
+  }
+}

@@ -811,7 +811,7 @@ fn template_content_type_and_escaping_agree() {
 #[test]
 fn every_catalogued_code_is_complete() {
     let mut seen = std::collections::HashSet::new();
-    let categories = ["internal", "config", "http", "agent", "limits", "devices", "auth"];
+    let categories = ["internal", "config", "http", "agent", "limits", "devices", "auth", "guard"];
     for e in errors::CATALOGUE {
         assert!(seen.insert(e.code), "{} twice", e.code);
         assert!(e.code.len() == 5 && e.code.starts_with("WC") && e.code[2..].bytes().all(|b| b.is_ascii_digit()), "{}", e.code);
@@ -1090,5 +1090,237 @@ proptest! {
         if exp_ok && exp_plain && nbf_ok && nbf_plain && aud_ok && iss_ok && sub_ok && !aud_extra && iss_typed {
             prop_assert!(result.is_ok(), "refused a good token: {:?} -> {:?}", claims, result.err());
         }
+    }
+}
+
+// ------------------------------------------------------ MCP (2.11 methods)
+
+/// An app with tools, a resource, a template and a prompt, built once.
+fn mcp_app() -> &'static (tokio::runtime::Runtime, std::sync::Arc<webcortex_core::App>) {
+    static APP: OnceLock<(tokio::runtime::Runtime, std::sync::Arc<webcortex_core::App>)> = OnceLock::new();
+    APP.get_or_init(|| {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let m: webcortex_core::Manifest = serde_json::from_value(json!({
+            "name": "fuzz",
+            "routes": [
+                {"id": 0, "method": "GET", "path": "/a", "op": {"kind": "static", "body": [1]},
+                 "tool": {"expose": true, "name": "a", "read_only": true},
+                 "output_schema": {"type": "array"}},
+                {"id": 1, "method": "POST", "path": "/b/{id}", "op": {"kind": "static", "body": {"ok": true}},
+                 "tool": {"expose": true, "name": "b"}},
+                {"id": 2, "method": "POST", "path": "/gated", "op": {"kind": "static", "body": {}},
+                 "tool": {"expose": true, "name": "gated"}, "approval": "required"},
+                {"id": 3, "method": "GET", "path": "/r/{id}", "op": {"kind": "static", "body": "text"}},
+                {"id": 4, "method": "POST", "path": "/p", "op": {"kind": "static", "body": "hello"},
+                 "input_schema": {"type": "object", "properties": {"x": {"type": "string"}}}},
+                {"id": 5, "method": "GET", "path": "/fixed", "op": {"kind": "static", "body": {"f": 1}}}
+            ],
+            "mcp": {"page_size": 2},
+            "mcp_resources": [{"uri": "n://{id}", "name": "n", "route_id": 3},
+                              {"uri": "n://fixed", "name": "f", "route_id": 5}],
+            "mcp_prompts": [{"name": "p", "arguments": [{"name": "x"}], "route_id": 4}]
+        }))
+        .unwrap();
+        let app = rt.block_on(webcortex_core::App::build_without_python(m)).unwrap().into_arc();
+        (rt, app)
+    })
+}
+
+fn arb_mcp_method() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just("server/discover".to_string()), Just("initialize".to_string()), Just("ping".to_string()),
+        Just("tools/list".to_string()), Just("tools/call".to_string()), Just("resources/list".to_string()),
+        Just("resources/templates/list".to_string()), Just("resources/read".to_string()),
+        Just("prompts/list".to_string()), Just("prompts/get".to_string()),
+        Just("webcortex/preflight".to_string()), "[a-z/]{0,12}",
+    ]
+}
+
+fn arb_mcp_params() -> impl Strategy<Value = Value> {
+    let meta = prop_oneof![
+        Just(Value::Null),
+        Just(json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}})),
+        arb_json().prop_map(|v| json!({"io.modelcontextprotocol/protocolVersion": v})),
+        arb_json().prop_map(|v| json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                                      "io.modelcontextprotocol/clientCapabilities": {}, "progressToken": v})),
+    ];
+    let name = prop_oneof![Just(json!("a")), Just(json!("b")), Just(json!("gated")), Just(json!("p")),
+                           Just(json!("webcortex_status")), arb_json()];
+    let uri = prop_oneof![Just(json!("n://fixed")), "n://[a-z%0-9/é]{0,8}".prop_map(Value::from), arb_json()];
+    let cursor = prop_oneof![Just(Value::Null), "[A-Za-z0-9_-]{0,24}".prop_map(Value::from), arb_json()];
+    (meta, name, uri, cursor, arb_json(), any::<bool>()).prop_map(|(meta, name, uri, cursor, args, as_object)| {
+        if !as_object {
+            return args;
+        }
+        let mut p = json!({"name": name, "uri": uri, "arguments": args, "cursor": cursor});
+        if !meta.is_null() {
+            p["_meta"] = meta;
+        }
+        p
+    })
+}
+
+proptest! {
+    #![proptest_config(cases(0.5))]
+
+    /// Any message through the MCP processor, with or without headers: no
+    /// panic, a JSON-RPC answer (or none for a notification), every error
+    /// carrying a catalogued WC code, and only the statuses the eras use.
+    #[test]
+    fn mcp_any_message_gets_a_coded_answer(
+        method in arb_mcp_method(),
+        params in arb_mcp_params(),
+        id in prop_oneof![Just(Value::Null), any::<i64>().prop_map(Value::from), "[a-z]{0,4}".prop_map(Value::from)],
+        with_headers in any::<bool>(),
+        header_method in prop_oneof![Just(None), "[a-z/]{0,10}".prop_map(Some)],
+    ) {
+        let (rt, app) = mcp_app();
+        let mut msg = json!({"jsonrpc": "2.0", "method": method, "params": params});
+        if !id.is_null() {
+            msg["id"] = id;
+        }
+        let mut headers = BTreeMap::new();
+        headers.insert("mcp-protocol-version".to_string(), "2026-07-28".to_string());
+        headers.insert("mcp-method".to_string(), header_method.unwrap_or_else(|| method.clone()));
+        let caller = webcortex_core::Principal::anonymous();
+        let mut conn = webcortex_core::mcp::Conn::local(&caller, webcortex_core::surface::Surface::McpHttp);
+        if with_headers {
+            conn.headers = Some(&headers);
+        }
+        let body = serde_json::to_vec(&msg).unwrap();
+        let answer = rt.block_on(webcortex_core::mcp::process(app, &body, &conn));
+        prop_assert!([200u16, 202, 400, 404].contains(&answer.status), "status {}", answer.status);
+        if let Some(v) = answer.body {
+            prop_assert_eq!(&v["jsonrpc"], "2.0");
+            if let Some(e) = v.get("error") {
+                let code = e["data"]["code"].as_str().unwrap_or("");
+                prop_assert!(errors::lookup(code).is_some(), "uncoded error {}", e);
+                prop_assert!(e["code"].is_i64());
+            } else {
+                prop_assert!(v["result"].is_object(), "{}", v);
+            }
+        }
+    }
+}
+
+// ======================================================================
+// Tool servers (2.11): the Host check and result hygiene
+// ======================================================================
+
+const QUOTE_ALL: &percent_encoding::AsciiSet =
+    &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
+
+/// The characters `strip_invisible` removes, written here from the documented
+/// list (the shared guard core), not from the implementation.
+fn documented_invisible(c: char) -> bool {
+    // The canonical set (decision D1), read from the shared vectors, not from the code under test.
+    static RANGES: std::sync::LazyLock<Vec<(u32, u32)>> = std::sync::LazyLock::new(|| {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/agent_security_vectors.json");
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        ["ranges", "controls"]
+            .iter()
+            .flat_map(|k| v["invisible_ranges"][k].as_array().unwrap().clone())
+            .map(|r| (r[0].as_u64().unwrap() as u32, r[1].as_u64().unwrap() as u32))
+            .collect()
+    });
+    let cp = c as u32;
+    RANGES.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp))
+}
+
+fn text_with_invisibles() -> impl Strategy<Value = String> {
+    prop::collection::vec(
+        prop_oneof![
+            4 => any::<char>(),
+            1 => prop::sample::select(vec!['\u{202E}', '\u{2066}', '\u{200B}', '\u{200D}', '\u{FEFF}', '\u{E0041}',
+                                           '\u{0007}', '\u{0085}', '\n', '\t', '\r', '👩', '💻', '\u{FE0F}',
+                                           '\u{FE00}', '\u{E0100}', '\u{00AD}', '\u{3164}', '\u{1D173}']),
+        ],
+        0..40,
+    )
+    .prop_map(|v| v.into_iter().collect())
+}
+
+proptest! {
+    #![proptest_config(cases(1.0))]
+
+    /// Only localhost, loopback literals and the allowed names pass; a name
+    /// with anything around it never does, whatever the port.
+    #[test]
+    fn host_allowed_only_names_this_machine(label in "[a-z0-9-]{1,12}", port in 0u32..70000, prefix in "[a-z0-9.@-]{0,6}",
+                                            suffix in "[a-z0-9.:@-]{0,6}") {
+        use webcortex_core::middleware::host_allowed;
+        let host = |v: String| BTreeMap::from([("host".to_string(), v)]);
+        let allowed = vec![format!("{label}.internal")];
+        let local = host_allowed(&host(format!("localhost:{port}")), &[]);
+        prop_assert!(local);
+        let named = host_allowed(&host(format!("{label}.internal:{port}")), &allowed);
+        prop_assert!(named);
+        let forged = format!("{prefix}localhost{suffix}");
+        let plain = prefix.is_empty()
+            && (suffix.is_empty() || suffix.strip_prefix(':').is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())));
+        prop_assert_eq!(host_allowed(&host(forged.clone()), &[]), plain, "{}", forged);
+        let longer = host_allowed(&host(format!("{label}.internal.evil:{port}")), &allowed);
+        prop_assert!(!longer);
+        let below = host_allowed(&host(format!("localhost.{label}:{port}")), &[]);
+        prop_assert!(!below);
+    }
+
+    /// strip_invisible is idempotent, removes exactly the documented
+    /// characters (a ZWJ only when it is not between emoji), and keeps the rest
+    /// in order.
+    #[test]
+    fn strip_invisible_removes_only_the_listed_characters(text in text_with_invisibles()) {
+        use webcortex_core::hygiene::strip_invisible;
+        let once = strip_invisible(&text).into_owned();
+        prop_assert_eq!(strip_invisible(&once).into_owned(), once.clone(), "not idempotent for {:?}", text);
+        let kept: String = text.chars().filter(|c| !documented_invisible(*c) && *c != '\u{200D}').collect();
+        let out_without_zwj: String = once.chars().filter(|c| *c != '\u{200D}').collect();
+        prop_assert_eq!(out_without_zwj, kept, "for {:?}", text);
+        prop_assert!(!once.chars().any(documented_invisible));
+    }
+
+    /// No registered value of eight characters or more survives cleaning, in
+    /// any message, raw, base64 or URL-encoded.
+    #[test]
+    fn no_registered_value_survives(value in "[ -~]{8,40}", before in "\\PC{0,30}", after in "\\PC{0,30}", form in 0usize..3) {
+        use base64::Engine as _;
+        use webcortex_core::hygiene::{Hygiene, is_placeholder};
+        prop_assume!(!is_placeholder(&value));
+        let mut h = Hygiene::default();
+        h.add("S", &value);
+        let shown = match form {
+            0 => value.clone(),
+            1 => base64::engine::general_purpose::STANDARD.encode(value.as_bytes()),
+            // Python's urllib.parse.quote(value, safe=""), the form the guard registers.
+            _ => percent_encoding::utf8_percent_encode(&value, QUOTE_ALL).to_string(),
+        };
+        let text = format!("{before}{shown}{after}");
+        let cleaned = h.clean(&text).into_owned();
+        prop_assert!(!cleaned.contains(&value) || before.contains(&value) || after.contains(&value),
+                     "{:?} survived in {:?}", value, cleaned);
+        if form == 1 {
+            prop_assert!(!cleaned.contains(&shown), "the base64 form survived in {:?}", cleaned);
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(cases(1.0))]
+
+    /// A proxy tool's path value is one segment: whatever it holds, the upstream path has
+    /// as many segments as the route template (W11).
+    #[test]
+    fn proxy_path_values_stay_one_segment(values in prop::collection::vec("\\PC{0,12}", 1..4)) {
+        let template = (0..values.len()).map(|i| format!("/s{i}/{{p{i}}}")).collect::<String>();
+        let params: BTreeMap<String, String> = values.iter().enumerate().map(|(i, v)| (format!("p{i}"), v.clone())).collect();
+        let path = webcortex_core::app::substitute_path(&template, &params);
+        let want = template.split('/').filter(|s| !s.is_empty()).count();
+        let got = path.split('/').filter(|s| !s.is_empty()).count();
+        // An empty value leaves an empty segment, which the split drops.
+        let empty = values.iter().filter(|v| v.is_empty()).count();
+        prop_assert_eq!(got + empty, want, "{} from {:?}", path, values);
+        prop_assert!(!path.contains('?') && !path.contains('#') && !path.contains('\\'), "{}", path);
+        prop_assert!(path.split('/').all(|s| s != ".." && s != "."), "{}", path);
     }
 }

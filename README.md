@@ -63,7 +63,7 @@ headers. No second file, no schema written twice, no drift.
 Twenty more lines make it a multi-agent system:
 
 ```python
-app.models(default="claude-opus-5", fast="ollama/qwen3.5:9b")   # tiers, not models
+app.models(default="claude-opus-5-5", fast="ollama/qwen3.5:9b")   # tiers, not models
 
 app.context("policy", data={"max_discount": 0.2})              # what agents know at step one
 notes = app.memory("notes", scopes=["read"])                     # a durable, per-user scratchpad
@@ -91,13 +91,64 @@ the caller; the whole run, handoff included, is bounded by one budget; and
 
 ---
 
+## Tool servers: MCP servers and CLIs for other systems
+
+A package that wraps another system (an HTTP API, a folder, a local program) and is its own
+command: an MCP server any harness can launch, and the same tools from a shell for agents without
+MCP. The framework supplies the dangerous parts; the developer declares what the tools may reach.
+
+```python
+# src/acme_tools/server.py
+from webcortex import ToolServer
+
+app = ToolServer("acme", instructions="Acme tracker tools.")
+token = app.secret("ACME_API_TOKEN")                      # never printed; scrubbed from every output
+acme = app.upstream("acme", "https://api.acme.com/v1", bearer=token)   # this origin only
+data = app.files("data", "~/acme-data")                   # read-only; no .., no links
+
+
+@app.tool(read_only=True, open_world=True)
+def get_issue(issue_id: int) -> dict:
+    """One issue by id."""
+    return acme.get("/issues/{id}", id=issue_id).json()
+
+
+@app.tool(read_only=True)
+def read_note(name: str) -> str:
+    """Read a note from the data folder."""
+    return data.read_text(name)
+
+
+main = app.main                                           # [project.scripts] acme = "acme_tools.server:main"
+```
+
+```console
+$ uvx --from acme-tools==1.2.0 acme mcp serve           # stdio, what an MCP client launches
+$ acme get_issue --issue-id 7                           # the same tool from a shell
+$ acme mcp install --client claude-code,vscode --write  # pinned, secret-free entries
+$ acme mcp serve --http --token-env ACME_MCP_TOKEN      # MCP only, a token, the Host check
+$ acme doctor && webcortex check src/acme_tools/server.py
+```
+
+Through its helpers that file can reach only `api.acme.com` and read only under `~/acme-data`;
+the token is masked in every result, error and log line it would appear in (its common encodings
+too); a call that runs past its timeout is answered (Python code cannot be stopped, so the answer
+says it may still be running and the body keeps its slot); a result over 1 MiB is refused. Results
+from the API are marked untrusted and stripped of invisible characters; every call can be written
+to a JSONL audit log. Strict mode catches the common ways around the helpers (a connection, a
+program, a write it did not declare), but it is a tripwire, not a sandbox: run code you do not
+trust in a container.
+`webcortex new acme -t tool-server` starts one. [Tool servers](docs/tool-servers.md).
+
+---
+
 ## Start here
 
 ```bash
 uv venv --python 3.13 && source .venv/bin/activate   # puts `webcortex` on PATH
 uv pip install web-cortex-framework
 
-webcortex new myapp                # --template api | fullstack | agent | behaviour | orchestration | swarm | robotics | hub
+webcortex new myapp                # --template api | fullstack | agent | behaviour | orchestration | swarm | robotics | hub | mcp | cli | tool-server
 cd myapp
 export WEBCORTEX_API_KEY=$(webcortex keygen)
 webcortex doctor                   # anything else to set first: other keys, model provider keys
@@ -263,10 +314,10 @@ The cost of an agent system is which model answers, how much context each call
 carries, and how many calls are made. Each has a declaration.
 
 ```python
-app.models(default="claude-opus-5", fast="claude-haiku-4-5-20251001",
+app.models(default="claude-opus-5-5", fast="claude-haiku-5-5",
            local="ollama/qwen3.5:9b")
 app.provider("groq", base_url="https://api.groq.com/openai/v1", api_key_env="GROQ_API_KEY")
-app.pricing("claude-opus-5", input_per_mtok=5, output_per_mtok=25)
+app.pricing("claude-opus-5-5", input_per_mtok=5, output_per_mtok=25)
 ```
 
 - **Tiers, not models.** Judgement uses `default`; classification, extraction
@@ -377,7 +428,13 @@ read another's.
 ## Every route is a tool
 
 Mark a route `tool=True` and it appears in MCP `tools/list`, with an input
-schema derived from the handler's own type hints. Agents declared in the same
+schema derived from the handler's own type hints, and becomes a command of the
+app's own agent CLI (`app.cli()`: one JSON line per call, stable exit codes,
+`--yes` for destructive tools, `--dry-run`). The MCP server speaks 2026-07-28
+and the older `initialize` handshake, over HTTP or stdio
+(`webcortex mcp serve api.py --stdio`), with resources, prompts, progress and
+cancellation; `webcortex mcp install` wires it into Claude Code, Claude
+Desktop, Cursor or Codex without writing a key. Agents declared in the same
 app call those tools **in-process** — a function call through the same
 dispatcher the HTTP server uses, not a loopback request. A typo in `tools`,
 `handoffs` or `context` fails at boot with a "did you mean" suggestion.
@@ -400,7 +457,23 @@ tools to the agents people call directly. The gate governs models, not people:
 a caller holding the route's scopes can still call it over plain HTTP.
 
 **Runtime-enforced budgets that compose.** `max_steps` per run;
-`token_budget` for the run and everything under it.
+`token_budget`, `max_tool_calls` (default 2000) and `max_seconds` for the run
+and everything under it: a fan-out of fan-outs stops at the limit, however many
+workers are in flight.
+
+**Untrusted is data.** Results from open-world tools, and other agents' words
+in a swarm, reach a model fenced with a nonce it cannot forge; every result is
+cleaned of declared secrets and the app's model keys before a model sees it.
+
+**Keys stay safe.** Model keys go only over `https://` (or to localhost),
+provider redirects are never followed, and responses are capped (`WC111`).
+
+**Your own model loop, same rules.** `app.agent_tools(...)` hands the app's
+tools to an Anthropic or OpenAI SDK loop you run: `tool_schemas("anthropic")`,
+then `execute_tool_calls(reply.content)` runs what the model asked for through
+the same scopes, approval gate, audit and hygiene, with an allowlist,
+read-only mode, a confirm callback for destructive tools and a call cap. See
+[docs/your-ai-api.md](docs/your-ai-api.md).
 
 **Scope-filtered tool lists.** `tools/list` shows only what *that caller* can
 invoke.
@@ -545,13 +618,18 @@ reviewer that leaves suggestions for the framework's own next iteration.
 ## Commands
 
 ```
-webcortex new <name>      scaffold a project (api | fullstack | agent | behaviour | orchestration | swarm | robotics | hub)
+webcortex new <name>      scaffold a project (api | fullstack | agent | behaviour | orchestration | swarm | robotics | hub | mcp | cli | tool-server)
 webcortex dev             run with a startup report
 webcortex check           validate; the route table, tools, agents, flows and public surface
 webcortex security        what is reachable without a credential
 webcortex tools           the agent tool manifest
 webcortex context         the context pack, for an AI coding tool
-webcortex mcp-config      the MCP client config and `claude mcp add` command for this app
+webcortex mcp serve       the app as an MCP server: --stdio, or --http (= webcortex run)
+webcortex mcp install     write an MCP client's config (claude-code, claude-desktop, cursor, codex)
+webcortex mcp config      print it instead; list | call | read | prompt speak JSON-RPC to the app
+webcortex cli <tool> …    every tool as a command for agents: one JSON line, stable exit codes
+webcortex agents-md       the AGENTS.md block for the app's MCP server and CLI (--write)
+webcortex mcp-config      the HTTP MCP client config and `claude mcp add` command for this app
 webcortex evolve "…"      ask a model to propose an extension
 webcortex typegen         generate a typed TypeScript client
 webcortex openapi         the OpenAPI 3.1 document
@@ -588,7 +666,7 @@ tested, the known limits, and what v2 added to the surface.
 
 ## Status
 
-v2.10.0. Working and tested: the manifest IR, router, native ops (static /
+v2.11.0. Working and tested: the manifest IR, router, native ops (static /
 query / proxy / page / files / flow), the free-threaded Python bridge,
 authentication and scopes, rate limiting, CORS, security headers, graceful
 shutdown, Behaviours with concurrent leaves, the agent runtime with handoffs,
@@ -608,10 +686,18 @@ planned stress test of 2.8: 70 defects fixed or documented, three of them high
 severity (see the [changelog](CHANGELOG.md) and the review in
 [SECURITY.md](SECURITY.md)). 2.9.1 fixes what machine-driven testing of 2.9.0
 found: about 1.2 million fuzzed requests, a differential test of the output
-validator against `jsonschema`, and property and mutation tests.
-**1,442 tests** (369 Rust, including 28 property tests, and 1,073 Python, including a 54-test
-adversarial suite, property and mutation-killing tests, and offline end-to-end suites that
-drive the whole agent stack over HTTP), clippy clean.
+validator against `jsonschema`, and property and mutation tests. 2.10 moves the
+per-request bridge into Rust, held byte-for-byte to the 2.9.1 Python by
+differential tests: small Python routes now run within 1.1–1.5x of a native
+route under load (2.9.1: 3.5–4.6x), free-threaded 3.14t is as fast as the GIL
+build, and Python load no longer stalls native routes (measured in
+[DESIGN.md](DESIGN.md#the-bridge-measured-2100)). 2.11 adds the agent surfaces
+(MCP over HTTP and stdio, the agent CLI, standalone tool servers) and secure
+use of your own AI API: `app.models_from_env()`, `app.agent_tools()`, whole-tree
+tool-call and time limits, and a security review of the 2.10 swarms.
+**3,181 tests** (491 Rust, including property tests, and 2,690 Python, including adversarial,
+property, differential and mutation-killing suites, MCP interop, and offline end-to-end suites
+that drive the whole agent stack over HTTP), clippy clean.
 
 Not yet: Postgres, token-level SSE streaming, durable agent runs that survive a
 restart. See [DESIGN.md](DESIGN.md) for the roadmap, honest risk grading, and —

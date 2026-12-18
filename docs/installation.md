@@ -44,7 +44,7 @@ Verify:
 ```console
 $ .venv/bin/webcortex --help
 $ .venv/bin/python -c "import webcortex; print(webcortex.__version__)"
-2.10.0
+2.11.0
 ```
 
 ## Free-threaded Python
@@ -131,6 +131,9 @@ Eight starters are available (`webcortex new myapp --template <name>`):
 | `swarm` | A planner fanning researchers out, a vote, a refine loop and a group of peers ([Swarms](swarms.md)) |
 | `robotics` | A camera agents can see through, gated actuators and an emergency stop, booting halted ([Vision and robotics](vision-and-robotics.md)) |
 | `hub` | Cameras and sensors streaming to agents, with insights to subscribers and webhooks ([The device hub](device-hub.md)) |
+| `mcp` | An MCP server for AI agents: tools, a resource and a template, a prompt, a gated tool, `.mcp.json` and in-process MCP tests ([MCP server](mcp.md)) |
+| `cli` | A command-line tool for AI agents: `app.cli()` as a console script, JSON output, stable exit codes, `--yes`/`--dry-run` ([Agent CLI](agent-cli.md)) |
+| `tool-server` | A standalone MCP server and agent CLI for another system: a `ToolServer` package with its own command, an upstream, a secret and a file root through the guard, tests against `FakeUpstream`, `tools.lock`, a publish workflow ([Tool servers](tool-servers.md)) |
 
 Every starter boots with authentication, rate limiting, and security headers
 already enabled. A starter that generates an insecure app teaches an insecure

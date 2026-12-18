@@ -145,7 +145,7 @@ app.proxy(
 #    for free: app.models(fast="ollama/qwen3.5:9b").
 # ---------------------------------------------------------------------------
 
-app.models(default="claude-opus-5", fast="claude-haiku-4-5-20251001")
+app.models(default="claude-opus-5-5", fast="claude-haiku-5-5")
 
 app.context(
     "shelf",

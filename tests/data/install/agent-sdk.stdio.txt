@@ -1,0 +1,8 @@
+# Python (claude-agent-sdk)
+import os
+from claude_agent_sdk import ClaudeAgentOptions
+
+options = ClaudeAgentOptions(mcp_servers={"acme": {"type": "stdio", "command": "uvx", "args": ["--from", "acme-tools==1.2.0", "acme", "mcp", "serve"], "env": {"ACME_API_TOKEN": os.environ["ACME_API_TOKEN"]}}})
+
+// TypeScript (@anthropic-ai/claude-agent-sdk)
+const options = { mcpServers: { "acme": { command: "uvx", args: ["--from", "acme-tools==1.2.0", "acme", "mcp", "serve"], env: { ACME_API_TOKEN: process.env.ACME_API_TOKEN! } } } };

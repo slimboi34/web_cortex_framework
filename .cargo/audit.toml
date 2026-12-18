@@ -3,39 +3,14 @@
 # Exceptions are listed here rather than passed as CLI flags so the reasoning
 # lives in version control next to the decision, and so a future reader can
 # re-evaluate it instead of finding a bare `--ignore` in a workflow file.
+#
+# None are needed as of 2.11.0. The two that were here are gone:
+#   * RUSTSEC-2026-0387 (crypto-bigint 0.5): jsonwebtoken 12 (2.10.0) moved to
+#     elliptic-curve 0.14 / crypto-bigint 0.7, which carry the fix.
+#   * RUSTSEC-2023-0071 (rsa, Marvin): `cargo audit` no longer reports it for the
+#     rsa 0.10 that jsonwebtoken 12 resolves to.
+# Add one back only with the same kind of reasoning: why it is not exploitable
+# here, and when to re-evaluate it.
 
 [advisories]
-ignore = [
-    # RUSTSEC-2023-0071 — Marvin Attack: key recovery through timing
-    # sidechannels in `rsa` 0.9.x. No fixed release exists upstream.
-    #
-    # Reached transitively: webcortex-core -> jsonwebtoken -> rsa.
-    #
-    # Not exploitable in WebCortex as written. The advisory concerns RSA *private
-    # key* operations (PKCS#1 v1.5 decryption and signing). WebCortex only ever
-    # constructs `jsonwebtoken::DecodingKey` and only ever *verifies* JWT
-    # signatures, which is a public-key operation. It never signs or issues
-    # tokens, and never holds an RSA private key — there is no
-    # `EncodingKey` anywhere in the codebase.
-    #
-    # Re-evaluate if either of these changes:
-    #   * WebCortex gains the ability to issue/sign JWTs, or
-    #   * jsonwebtoken switches to `aws_lc_rs`, which drops the `rsa` crate
-    #     entirely and would let this exception be removed.
-    "RUSTSEC-2023-0071",
-
-    # RUSTSEC-2026-0387 — timing variability in constant-time operations in
-    # `crypto-bigint` 0.5.x. Fixed in 0.7.6, but 0.5 is what `elliptic-curve`
-    # 0.13 requires, reached as webcortex-core -> jsonwebtoken 11.1 (the latest
-    # release) -> p256/p384 -> elliptic-curve -> crypto-bigint.
-    #
-    # Not exploitable in WebCortex as written, for the reason given above:
-    # the elliptic-curve code only *verifies* ES256/ES384 signatures, and every
-    # input to verification (the public key, the token, its signature) is
-    # public. A timing leak has no secret to reveal. The one `EncodingKey` in
-    # the codebase is an HMAC secret inside `#[cfg(test)]`.
-    #
-    # Re-evaluate when jsonwebtoken moves to elliptic-curve 0.14 (drop this
-    # entry then), or if WebCortex ever signs with an EC private key.
-    "RUSTSEC-2026-0387",
-]
+ignore = []

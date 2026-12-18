@@ -17,7 +17,7 @@ $ webcortex new myapp --template fullstack
 
 | Option | Default | |
 |---|---|---|
-| `--template`, `-t` | `api` | `api` · `fullstack` · `agent` · `behaviour` · `orchestration` · `swarm` · `robotics` · `hub` |
+| `--template`, `-t` | `api` | `api` · `fullstack` · `agent` · `behaviour` · `orchestration` · `swarm` · `robotics` · `hub` · `mcp` · `cli` · `tool-server` |
 | `--directory`, `-d` | `<name>` | Target directory |
 | `--description` | — | Project description |
 
@@ -51,7 +51,7 @@ $ webcortex dev --port 3000
   behaviours: triage
   flows: desk (route), briefing (pipeline)
   memory: notes
-  models: default=claude-opus-5, fast=ollama/qwen3.5:9b
+  models: default=claude-opus-5-5, fast=ollama/qwen3.5:9b
   security: auth, rate-limited, headers
   ⚠ 1 route(s) need no credential (run `webcortex security` to list them)
   approval-gated tools: create_tickets_purge
@@ -106,6 +106,20 @@ approval-gated tool, approval gates on non-tools, a typed agent that can hand
 off to an agent listing a `final_answer` route, a malformed output schema,
 queries without a database, page templates that are missing or do not parse,
 and invalid CORS.
+
+**Security lints (2.11).** `security_lints` reads (never imports) the files that hold the app's
+tools, resources and prompts, and the module that declares the app, with the guard's rule engine
+(shared with Jongo): `{"problems", "warnings", "allowed", "files"}`, each finding with its code,
+file, line and hint. Problems fail the check (exit 1): WC740 a shell (`shell=True`, `os.system`),
+WC743 SQL built from strings, WC744 `eval`/`exec`/`pickle`/`yaml.load`, WC746 stdout in a tool
+module, WC752 the caller's `Authorization` read in a tool. Warnings: WC741 network calls around
+`app.upstream`, WC742 a parameter reaching a file path without `app.files`, WC745 a secret from
+`os.environ` or a literal credential, WC747 instruction-like or invisible text in a description,
+WC748 a read-only tool that writes, WC749 `open_world` that does not match what the tool does,
+WC750 `tools.lock` missing or stale, WC751 an unpinned `web-cortex-framework`, WC753 a tool server
+with nothing declared and strict mode off; plus upstreams that set `allow_http`/`allow_private`.
+A line may carry `# guard: allow WC741 <reason>` (or the rule id, `net_bypass`): it is listed under
+`allowed`, with the reason, not hidden.
 
 ## `webcortex security`
 
@@ -200,11 +214,47 @@ the output is safe to paste into a chat or a ticket. Header names and
 environment variable names stay. `--show-secrets` prints the manifest as
 declared. The Markdown context pack never included those values.
 
+## `webcortex mcp`
+
+The app as an MCP server, and its client configuration. See [MCP server](mcp.md).
+
+```console
+$ webcortex mcp serve api.py --stdio --scopes notes:read   # MCP on stdin/stdout
+$ webcortex mcp serve api.py --http                        # same as webcortex run
+```
+
+`serve --stdio` speaks one JSON-RPC message per line on stdin/stdout; everything a handler
+prints goes to stderr. Identity: `WEBCORTEX_API_KEY` / `WEBCORTEX_TOKEN` through the app's own
+authenticator (a refused credential stops the server with `WC603`), else `--scopes`, else
+anonymous. `--cwd DIR` changes directory before loading the app (for clients whose config has
+no working directory).
+
+## `webcortex cli`
+
+The app's tools as an agent-friendly command line, with no code: `webcortex cli [target] <command> ...`.
+The same CLI an app gets from `app.cli()`. See [Agent CLI](agent-cli.md).
+
+```console
+$ webcortex cli api.py list
+$ webcortex cli api.py search_notes --query invoice --limit 5
+$ webcortex cli api.py delete_note --id 3 --dry-run
+$ webcortex cli delete_note --id 3 --yes --url http://127.0.0.1:8000
+```
+
+Off a terminal it prints one JSON document; exit codes are stable (0 success … 9 approval
+required, 10 halted).
+
+## `webcortex agents-md`
+
+Print, or `--write` into `AGENTS.md` (`--file` for another), the marked block that tells a coding
+agent how to start this app's MCP server and use its CLI. Only the block between
+`<!-- webcortex:agent-surfaces:start -->` and `…:end -->` is ever replaced.
+
 ## `webcortex mcp-config`
 
-Print what an MCP client needs to reach this app: the `mcpServers` entry that
-Claude Desktop, Cursor and other clients read (Streamable HTTP at
-`{control_prefix}/mcp`), and the `claude mcp add` command for Claude Code.
+The HTTP entry of `webcortex mcp config --http`, in its 2.10 shape: the `mcpServers` entry that
+Claude Desktop, Cursor and other clients read (Streamable HTTP at `{control_prefix}/mcp`), and the
+`claude mcp add` command for Claude Code.
 
 ```console
 $ webcortex mcp-config
@@ -213,7 +263,9 @@ $ webcortex mcp-config
     "supportdesk": {
       "type": "http",
       "url": "http://127.0.0.1:8000/_webcortex/mcp",
-      "headers": {}
+      "headers": {
+        "x-api-key": "${WEBCORTEX_API_KEY}"
+      }
     }
   }
 }
@@ -222,18 +274,18 @@ $ webcortex mcp-config
 claude mcp add --transport http supportdesk http://127.0.0.1:8000/_webcortex/mcp --header "x-api-key: $WEBCORTEX_API_KEY"
 ```
 
-With `WEBCORTEX_API_KEY` unset, as here, the header is left for your shell to
-fill in and a note goes to stderr. With it set, the key itself is written into
-both, so treat the output as a secret. The URL is built from `WEBCORTEX_HOST`
-and `WEBCORTEX_PORT` (or the app's own host and port) over plain HTTP; edit it
-for a deployment behind TLS. The server name is the app's name reduced to
-letters, digits, `_` and `-`, and the command is shell-quoted.
+**Changed in 2.11:** the key itself is never printed by default; the entry carries a reference to
+`WEBCORTEX_API_KEY` and the command leaves it for your shell. `--show-secrets` prints the value
+instead (the 2.10 output), so treat that output as a secret. The URL is built from
+`WEBCORTEX_HOST` and `WEBCORTEX_PORT` (or the app's own host and port) over plain HTTP; edit it for
+a deployment behind TLS. The server name is the app's name reduced to letters, digits, `_` and
+`-`, and the command is shell-quoted. For stdio, other clients and writing the config file, use
+[`webcortex mcp config` / `install`](mcp.md#client-setup).
 
-!!! warning "The MCP endpoint is a control-plane route"
-    Once authentication is configured, `/_webcortex/mcp` needs
-    `webcortex:admin`, so the key you give an MCP client is an admin key: it can
-    also decide approvals, halt and release actuators, and read the audit log.
-    Give it to tools you would trust with that.
+!!! note "Who may reach the MCP endpoint"
+    Once authentication is configured, `/_webcortex/mcp` needs `webcortex:mcp` (or
+    `webcortex:admin`). Give an MCP client a key with `webcortex:mcp` and the tools' own scopes,
+    not an admin key: `webcortex:mcp` reaches the endpoint and nothing else on the control plane.
 
 ## `webcortex evolve`
 

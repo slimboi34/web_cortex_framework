@@ -25,7 +25,8 @@ import typing
 import uuid
 from typing import Any
 
-__all__ = ["json_schema_for", "output_schema_for", "schema_from_signature", "coerce", "PRIMITIVES"]
+__all__ = ["json_schema_for", "output_schema_for", "schema_from_signature", "coerce", "coercion_plan",
+           "PRIMITIVES"]
 
 PRIMITIVES: dict[Any, dict] = {
     str: {"type": "string"},
@@ -734,6 +735,123 @@ def _coerce(value: Any, annotation: Any, depth: int) -> Any:
                 for k, v in value.items()}
 
     return value
+
+
+def coercion_plan(annotation: Any) -> tuple:
+    """``coerce(value, annotation)`` with the annotation's half done once.
+
+    Returns ``(root, classes)``: a tree of plain tuples that the native binder
+    (``webcortex._core.Binder``) runs per request, and the dataclass and
+    ``TypedDict`` plans that tree refers to by index (``("class", i)``), so a
+    recursive class needs no recursion here. Every test on the annotation is
+    the one :func:`_coerce` makes, in its order; what depends on the value
+    stays for run time. Nodes:
+
+    ``("pass",)``, ``("str",)``, ``("int",)``, ``("float",)``, ``("bool",)``,
+    ``("literal", choices, texts)`` (``texts[i]`` is ``str(_literal_value(c))``,
+    ``None`` for a bool choice), ``("enum", cls)``, ``("dt", cls)``,
+    ``("uuid", cls)``, ``("decimal", cls)``, ``("bytes",)``, ``("list", item)``,
+    ``("set", item, origin)``, ``("tuple_var", item)``,
+    ``("tuple_fixed", items)``, ``("tuple_bare",)``, ``("dict", value)``,
+    ``("class", index)`` and ``("python", annotation)``: call :func:`_coerce`
+    for this node, as 2.9.1 did, per request.
+
+    A class's plan is kept only when ``typing.get_type_hints`` resolves it now;
+    otherwise the class is a ``"python"`` node and is resolved per request,
+    exactly as before. Plans are built when a ``Dispatcher`` is created, not at
+    decoration, so names defined after a route still resolve.
+    """
+    classes: list = []
+    return _plan(annotation, classes, {}), tuple(classes)
+
+
+_PASS = ("pass",)
+
+
+def _plan(annotation: Any, classes: list, seen: dict) -> tuple:
+    try:
+        return _plan_node(annotation, classes, seen)
+    except Exception:
+        # An annotation odd enough that inspecting it raises: 2.9.1 inspected
+        # it per request, so that is what happens.
+        return ("python", annotation)
+
+
+def _plan_node(annotation: Any, classes: list, seen: dict) -> tuple:
+    if annotation is inspect.Parameter.empty or annotation is Any:
+        return _PASS
+    origin = typing.get_origin(annotation)
+    if origin is typing.Annotated:
+        return _plan(typing.get_args(annotation)[0], classes, seen)
+    supertype = getattr(annotation, "__supertype__", None)
+    if supertype is not None:
+        return _plan(supertype, classes, seen)
+    if origin in (typing.Union, types.UnionType):
+        args = [a for a in typing.get_args(annotation) if a is not type(None)]
+        if len(args) == 1:
+            return _plan(args[0], classes, seen)
+        return _PASS
+    if origin is typing.Literal:
+        choices = typing.get_args(annotation)
+        texts = tuple(None if isinstance(c, bool) else str(_literal_value(c)) for c in choices)
+        return ("literal", choices, texts)
+    if annotation is bool:
+        return ("bool",)
+    if annotation is str:
+        return ("str",)
+    if annotation is int:
+        return ("int",)
+    if annotation is float:
+        return ("float",)
+    if isinstance(annotation, type):
+        if issubclass(annotation, enum.Enum):
+            return ("enum", annotation)
+        if annotation is _dt.datetime or annotation is _dt.date or annotation is _dt.time:
+            return ("dt", annotation)
+        if annotation is uuid.UUID:
+            return ("uuid", annotation)
+        if annotation is decimal.Decimal:
+            return ("decimal", annotation)
+        if annotation is bytes:
+            return ("bytes",)
+    args = typing.get_args(annotation)
+    if origin in (list, set, frozenset):
+        item = _plan(args[0] if args else Any, classes, seen)
+        return ("list", item) if origin is list else ("set", item, origin)
+    if origin is tuple:
+        if len(args) == 2 and args[1] is Ellipsis:
+            return ("tuple_var", _plan(args[0], classes, seen))
+        if args:
+            return ("tuple_fixed", tuple(_plan(a, classes, seen) for a in args))
+        return ("tuple_bare",)
+    if origin is dict and len(args) == 2:
+        return ("dict", _plan(args[1], classes, seen))
+    if dataclasses.is_dataclass(annotation) and isinstance(annotation, type):
+        return _plan_class(annotation, classes, seen, typeddict=False)
+    if _is_typeddict(annotation):
+        return _plan_class(annotation, classes, seen, typeddict=True)
+    return _PASS
+
+
+def _plan_class(cls: Any, classes: list, seen: dict, *, typeddict: bool) -> tuple:
+    if id(cls) in seen:
+        return ("class", seen[id(cls)])
+    try:
+        typing.get_type_hints(cls, include_extras=typeddict)
+    except Exception:
+        return ("python", cls)
+    index = len(classes)
+    seen[id(cls)] = index
+    classes.append(None)  # a recursive field refers to this slot
+    if typeddict:
+        fields = {name: _plan(inner, classes, seen) for name, (inner, _) in typeddict_fields(cls).items()}
+        classes[index] = ("typeddict", cls, fields)
+    else:
+        hints = _class_hints(cls)
+        names = frozenset(f.name for f in dataclasses.fields(cls) if f.init)
+        fields = {name: _plan(hints.get(name, Any), classes, seen) for name in names}
+        classes[index] = ("dataclass", cls, names, fields)
+    return ("class", index)
 
 
 def _coerce_enum(value: Any, annotation: type) -> Any:

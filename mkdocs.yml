@@ -74,6 +74,7 @@ nav:
   - Getting started:
       - Installation: installation.md
       - Tutorial: tutorial.md
+      - Tool servers: tool-servers.md
       - How it works: concepts.md
   - Building:
       - Routing: routing.md
@@ -81,6 +82,8 @@ nav:
       - Frontend: frontend.md
   - Agents:
       - Tools and MCP: agents-tools.md
+      - MCP server: mcp.md
+      - Agent CLI: agent-cli.md
       - Agents: agents.md
       - Structured output: structured-output.md
       - Behaviours: behaviours.md
@@ -88,6 +91,7 @@ nav:
       - Swarms: swarms.md
       - Context and memory: context.md
       - Models and token economy: models.md
+      - Your AI API, securely: your-ai-api.md
       - Request options: request-options.md
       - Evals and cassettes: evals.md
       - Vision and robotics: vision-and-robotics.md

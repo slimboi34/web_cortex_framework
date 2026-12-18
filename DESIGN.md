@@ -63,14 +63,17 @@ Everything else in this document is downstream of those five ideas.
 
 ## 2. What exists and has been measured
 
-Working today, with **377 Rust tests and 1,132 Python tests** passing and clippy
-clean (as of 2.10.0):
+Working today, with **491 Rust tests and 2,690 Python tests** passing and clippy
+clean (as of 2.11.0):
 
 **Runtime**
 - Manifest IR, boot-time validation, method-partitioned radix router
 - Native ops: `Static`, `Query` (SQLite via sqlx), `Proxy`, `Page` (minijinja),
   `Files`
-- Python bridge over PyO3 onto a free-threaded interpreter worker pool
+- Python bridge over PyO3 onto a free-threaded interpreter worker pool. Since
+  2.10 the runtime queues a request without touching the interpreter, and
+  binding, coercion, request parsing and response encoding run in Rust on the
+  pool thread (measured below)
 - Graceful shutdown with connection draining; per-request timeouts
 
 **Security**
@@ -112,8 +115,10 @@ clean (as of 2.10.0):
   cassettes that go stale when the agent they were recorded for changes (2.8)
 
 **Developer surface**
-- OpenAPI 3.1, MCP (`initialize`, `tools/list`, `tools/call`, batching,
-  notifications), TypeScript client generation
+- OpenAPI 3.1, MCP (2026-07-28 and the `initialize` handshake of 2025-11-25 and
+  older; Streamable HTTP with SSE progress, and stdio; tools, resources, templates,
+  prompts, pagination, progress, cancellation), an agent CLI per app
+  (`app.cli()`), TypeScript client generation
 - `webcortex` CLI: `new`, `dev`, `run`, `check`, `security`, `openapi`, `tools`,
   `typegen`, `sql`, `keygen`, `context`, `evolve`, `doctor`, `status`,
   `explain`, `trace`, `eval`
@@ -150,14 +155,56 @@ CPU-bound Python handler, scaling with concurrency:
 - The **throughput table is not yet a meaningful comparison.** Both builds land
   at 25–33k req/s for I/O-shaped routes, and the GIL build is nominally *higher*
   on some rows. That is a strong hint the ~30k ceiling belongs to the stdlib
-  load generator, not to either server. The honest claim from this data is
-  narrow: *native routes sustain roughly 1.7–2x the throughput of the Python
-  bridge path within a build.* The absolute ceiling is unmeasured, and claiming a
-  number against Django or FastAPI would require `wrk`/`oha` and a tuned host.
-  That benchmark is owed before any performance marketing.
+  load generator, not to either server. The native-versus-Python ratio this
+  section used to quote ("roughly 1.7–2x") is superseded by the bridge
+  measurements below. The absolute ceiling is unmeasured, and claiming a number
+  against Django or FastAPI would require `wrk`/`oha` and a tuned host. That
+  benchmark is owed before any performance marketing.
 - Free-threading costs single-thread speed (the well-known ~5–10% CPython
   penalty, visible in the concurrency-1 rows). It wins only when you are
   actually concurrent — which a server is.
+
+### The bridge, measured (2.10.0)
+
+The protocol in `benchmarks/bridge/runab.py`: release builds (fat LTO), `ab -k
+-n 20000` at concurrency 32 and 1, the ten routes of `benchapp.py`, five rounds
+with the published 2.9.1 wheel and the 2.10.0 build interleaved in the same
+session, medians, server logs to `/dev/null`. 10-core arm64 Mac, CPython
+3.13.13 and 3.14.4t. Zero failed requests. Requests per second:
+
+| Route | 3.13, c=32: 2.9.1 → 2.10.0 | 3.14t, c=32: 2.9.1 → 2.10.0 | 3.13, c=1: 2.9.1 → 2.10.0 |
+|---|---:|---:|---:|
+| native (static) | 170,920 → 173,570 | 160,862 → 161,560 | 38,250 → 37,740 |
+| Python, small dict | 49,451 → 156,539 | 17,738 → 148,532 | 23,988 → 28,840 |
+| Python, takes `Request` | 49,666 → 155,767 | 10,100 → 144,119 | 24,043 → 28,931 |
+| Python, `async def` | 43,549 → 74,804 | 7,050 → 83,602 | 13,045 → 13,712 |
+| Python, 6 typed params | 36,894 → 139,799 | 7,176 → 135,811 | 19,312 → 27,179 |
+| Python, JSON body → 4 params | 37,025 → 155,806 | 6,603 → 139,330 | 18,939 → 27,375 |
+| Python, `req.json()` | 45,798 → 117,148 | 6,708 → 141,113 | 21,544 → 27,260 |
+| Python, returns a dataclass | 40,605 → 148,245 | 6,323 → 111,161 | 21,138 → 27,900 |
+| Python, same data as a dict | 48,416 → 151,773 | 6,323 → 141,402 | 23,613 → 28,920 |
+| Python, list of 100 dicts | 13,129 → 25,230 | 6,016 → 26,208 | 10,906 → 14,662 |
+
+What this supports, and no more:
+
+- **Small synchronous Python routes now run within 1.1–1.5x of a native
+  route** at concurrency 32, on both builds (2.9.1, measured in the same
+  session: 3.5–4.6x on 3.13), and within 1.3–1.4x at concurrency 1 (2.9.1:
+  1.6–2.0x). `ab` is single-threaded, so the native figure at concurrency 32 is
+  bound by the client: the true ratio is at least the one quoted, and the
+  Python routes are now close to that client limit too.
+- **Free-threaded 3.14t is no longer 7x slower than the GIL build** for Python
+  routes: 6–18k req/s became 111–149k.
+- `async def` routes gain less (1.7x on 3.13 at concurrency 32; c=1 latency
+  76.7 → 72.9 µs), because the event-loop wake dominates; payload-heavy routes
+  (100 dicts) gain about 2x, because building and encoding the payload is
+  real work.
+- **Python load no longer stalls native routes on a GIL build.** With `/py/big`
+  loaded at concurrency 32, a native route kept 82% of its throughput (2.9.1:
+  14%), because runtime threads no longer wait for the interpreter. On 3.14t it
+  kept 57% (2.9.1: 7%): there the Python threads really run in parallel and
+  take CPU from everything else on the box (71% with two workers instead of
+  ten), which is sharing, not a stall.
 
 ---
 
@@ -253,6 +300,20 @@ than none. `app.pricing` is the operator's statement, and the ledger reports
 **Do not build a vector store.** `app.memory` is substring search over a
 table, on purpose. Semantic retrieval belongs in a Python handler over the
 embedding store the operator already runs.
+
+**Do not build an OAuth authorization server, or MCP sampling.** MCP clients
+authenticate with the app's own API keys or bearer JWTs; an authorization server
+is someone else's product. Sampling would be a second model path beside the
+agent runtime, and elicitation would move the human check to the client the
+approval gate exists to constrain.
+
+**Do not build a sandbox.** The tool-server guard (`webcortex.guard`, shared with Jongo) makes
+the safe path the easy one: declared origins, roots and programs, helpers that refuse everything
+else, and a strict mode that watches a tool call through Python's audit hooks. Python cannot
+sandbox itself, so strict mode is a tripwire, not a sandbox: `ctypes`, a C extension or a child
+process can step around it, and the docs say so. Isolation belongs to the operating system (a
+container, a dedicated user, the platform's sandbox), and WebCortex says how to run under one
+rather than pretending to be one.
 
 **Do not build a third provider abstraction.** Two wire formats cover
 Anthropic and everything OpenAI-compatible, which is everything that matters
@@ -391,7 +452,19 @@ Ordered by what unblocks the most.
    budget, delegated authority, no approval gate inside a flow. Deliberately
    not durable and not distributed (see 12 below).
 
+**v2.11 — shipped: agent surfaces**
+✅ One definition, three surfaces: a route, agent, behaviour or flow with
+   `tool=True` is an HTTP endpoint, an MCP tool and an agent CLI command, all
+   through one choke point (`surface.rs`): the approval gate, scopes, the
+   in-process actuator rule, per-op timeouts, output validation and the audit
+   record live there once. MCP 2026-07-28 and the older handshake on one
+   endpoint, over HTTP and stdio; `webcortex:mcp` reaches it without admin;
+   `webcortex mcp install` for four clients; `app.cli()` with a contract shared
+   with Jongo; `mcp` and `cli` starters.
+
 **Later, if warranted**
+11. An OAuth resource-server mode for hosted, multi-user MCP connectors
+    (RFC 9728 metadata, audience binding), as its own release.
 12. Durable agent runs — only with a real design for exactly-once tool
     execution. Sessions and approvals stay in memory until then, and say so.
 
@@ -439,6 +512,25 @@ bound, so a handful of anonymous requests could hold every thread waiting for
 another. Two independent fixes, either of which prevents the wedge: behaviours
 have their own capped pool that refuses rather than queues, and every wait from
 a behaviour ends at the run's deadline or when its caller goes away.
+
+### The tool-server review (2.11)
+
+Building a standalone server against a fake API with each framework, the way a hurried developer
+writes one, found that the tool surface was a side door of a web app: nothing supplied an HTTP
+client, a path guard or a secret loader, so the naive tools read files outside their folder, ran
+`; echo` through a shell and followed a redirect to another host with the bearer token. The
+framework's own `--url` mode leaked the token the same way; `mcp serve --http` silently served
+stdio; HTTP had no Host check, so a page that rebinds its name to 127.0.0.1 could call the tools;
+every tool was also a public route; and a 50 MB result went out as one line.
+
+What changed in the design, not just the code: the dangerous parts moved into the framework
+(`guard/_core.py`, the same bytes in Jongo and WebCortex, pinned by hash, with shared vectors),
+capabilities became declarations the manifest publishes and the helpers enforce, environment
+variables and flags may only tighten (never loosen) the policy, results are cleaned in one place
+in Rust on every surface, a tool server serves MCP and nothing else, and every install entry is
+pinned and names secrets without holding them. The residual risks are written down: a model can
+still be talked into misusing what a server does declare, and only the operating system can
+contain a malicious dependency.
 
 ## 8. The honest summary
 

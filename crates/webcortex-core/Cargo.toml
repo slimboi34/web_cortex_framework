@@ -4,7 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation.workspace = true
 keywords.workspace = true
 categories.workspace = true
@@ -33,6 +32,9 @@ base64.workspace = true
 uuid.workspace = true
 mime_guess.workspace = true
 tokio-tungstenite.workspace = true
+# Already in the tree (through url/idna); used for NFKC in path-value checks, as Python's
+# unicodedata.normalize does in the shared guard core.
+unicode-normalization = "0.1.25"
 
 [features]
 default = ["sqlite"]

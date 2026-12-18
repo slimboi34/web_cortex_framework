@@ -1,15 +1,27 @@
 """Dispatch of requests from the Rust runtime onto Python handlers.
 
-The Rust side hands us ``(handler_id, request, completer)`` and expects the
-completer to be called exactly once, from any thread, whenever the handler is
-done. How we get there is entirely Python's business.
+Since 2.10.0 the per-request work is native (`webcortex._core`): the runtime
+queues a request without touching the interpreter, and a pool thread binds the
+handler's parameters, calls it, encodes the result and completes the request.
+This module keeps what is Python by nature or by contract:
+
+* the classes users see and subclass (`Response`, `HTTPError`, `InvalidJSON`),
+  and the names the rest of the package and the tests import;
+* the rules the native code defers to, called from Rust wherever a value is
+  not plain: `_fallback` and `jsonable` (how Python values become JSON),
+  `collect`/`acollect` (the result caps), the response checks, the JSON-body
+  parse for unusual bodies, and every error path (`_deliver_exception`,
+  `_unsendable`, `_refused`, the behaviour settlement);
+* the event loops for async handlers, and `Dispatcher`, which builds the
+  pools and holds the native dispatcher.
 
 Three pools, chosen by handler kind:
 
 * **async handlers** go to one of N worker threads, each running its own
   asyncio event loop. On a free-threaded interpreter those loops execute
   genuinely in parallel; on a GIL build they still overlap on I/O, so the same
-  code is correct either way — just slower.
+  code is correct either way — just slower. A small feed pool hands them over,
+  so the runtime never has to attach to the interpreter to do it.
 * **sync handlers** go to a thread pool, so a blocking call can never stall an
   event loop that other requests are sharing.
 * **behaviours** go to a pool of their own. A behaviour blocks its thread
@@ -21,11 +33,15 @@ Three pools, chosen by handler kind:
 
 Every worker thread is a daemon: a handler stuck past the shutdown drain
 deadline must not keep the process alive after SIGTERM.
+
+The 2.9.1 Python implementation lives on, frozen, as the test oracle
+(``tests/oracles/bridge_2_9_1.py``).
 """
 
 from __future__ import annotations
 
 import asyncio
+import atexit
 import base64
 import contextvars
 import dataclasses
@@ -37,7 +53,6 @@ import itertools
 import json
 import math
 import os
-import queue
 import re
 import sys
 import threading
@@ -46,6 +61,32 @@ import traceback
 import uuid
 from collections.abc import Iterable, Mapping
 from typing import Any, Callable, Sequence
+
+from . import _core
+from .guard._core import REDACTOR as _REDACTOR
+
+#: Tracebacks are masked by the shared redactor (registered secrets, credential shapes; linear).
+_scrub = _REDACTOR.scrub
+
+
+def _log(kind: str, text: str) -> None:
+    """A line about one request, for stderr, that never waits for stderr: it goes to the runtime's
+    log writer thread (a stderr nobody reads drops lines, counted, instead of stopping the
+    server), under the same per-kind budget as the runtime's refusal lines (a burst of 20, then
+    one a second; what is held back is reported)."""
+    try:
+        suppressed = _core.log_refusal(kind)
+        if suppressed is None:
+            return
+        if suppressed:
+            text = f"{text.rstrip()}\n[webcortex] ({suppressed} similar '{kind}' lines suppressed before this one)"
+        _core.log_line(text)
+    except Exception:  # pragma: no cover - a build without the writer: never fail a request over a log line
+        pass
+
+
+# The writer thread is a daemon: give it a moment to write what is queued when the interpreter exits.
+atexit.register(lambda: _core.flush_logs(1000) if hasattr(_core, "flush_logs") else None)
 
 __all__ = ["Dispatcher", "free_threaded", "default_worker_count"]
 
@@ -119,7 +160,7 @@ class _LoopWorker:
         try:
             task = self.loop.create_task(_run_async(coro_fn, completer))
         except Exception:
-            _fail(completer, traceback.format_exc())
+            _fail(completer, _scrub(traceback.format_exc()))
             return
         task.add_done_callback(lambda t: _settle_task(t, completer))
 
@@ -127,88 +168,13 @@ class _LoopWorker:
         self.loop.call_soon_threadsafe(self.loop.stop)
 
 
-class _Pool:
-    """A thread pool whose threads are daemons, started as work arrives.
-
-    ``concurrent.futures.ThreadPoolExecutor`` joins its threads when the
-    interpreter exits, so one handler blocked forever kept the process alive
-    after SIGTERM no matter what the drain deadline said. These threads are
-    daemons: once the runtime has drained (or given up), the process exits.
-
-    ``limit`` caps how many tasks may be admitted at once (queued or running);
-    :meth:`try_submit` refuses past it instead of queueing. ``None`` queues
-    without bound, as an executor does. With ``limit <= size`` every admitted
-    task has a thread of its own the moment it is admitted, which is what
-    lets a task wait on another task of the same pool without deadlocking.
-    (The executor's idle accounting overcounts, so a task could sit queued
-    behind a busy thread while the pool was below its size.)
-    """
-
-    def __init__(self, size: int, name: str, *, limit: int | None = None) -> None:
-        self._size = max(1, int(size))
-        self._name = name
-        self._limit = limit
-        self._queue: queue.SimpleQueue = queue.SimpleQueue()
-        self._lock = threading.Lock()
-        # Threads waiting for work that no admitted task has claimed yet.
-        self._idle = 0
-        self._threads: list[threading.Thread] = []
-        self._admitted = 0
-        self._closed = False
-
-    @property
-    def size(self) -> int:
-        return self._size
-
-    @property
-    def admitted(self) -> int:
-        """Tasks accepted and not yet finished."""
-        return self._admitted
-
-    def try_submit(self, task: Callable[[], None]) -> bool:
-        """Queue ``task``; False when the pool is closed or at its limit."""
-        with self._lock:
-            if self._closed:
-                return False
-            if self._limit is not None and self._admitted >= self._limit:
-                return False
-            self._admitted += 1
-            # Claim an idle thread for this task, or start one, up to size;
-            # past size (unlimited pools only) the task waits its turn.
-            if self._idle > 0:
-                self._idle -= 1
-            elif len(self._threads) < self._size:
-                t = threading.Thread(target=self._work, daemon=True,
-                                     name=f"{self._name}-{len(self._threads)}")
-                self._threads.append(t)
-                t.start()
-            self._queue.put(task)
-        return True
-
-    def _work(self) -> None:
-        while True:
-            task = self._queue.get()
-            if task is None:
-                return
-            try:
-                task()
-            except BaseException:  # pragma: no cover - tasks settle their own errors
-                traceback.print_exc()
-            finally:
-                with self._lock:
-                    self._admitted -= 1
-                    self._idle += 1
-
-    def shutdown(self) -> None:
-        """Refuse new work and let idle threads end. Never waits: a thread
-        still running a handler is a daemon and does not hold the process."""
-        with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            count = len(self._threads)
-        for _ in range(count):
-            self._queue.put(None)
+# A thread pool whose threads are daemons, started as work arrives: native
+# since 2.10.0, with the 2.9.1 accounting (pinned by the tests). Its threads
+# are `threading.Thread` objects running a Rust loop that waits detached and
+# takes queued work without re-attaching. `limit` caps admitted work, and with
+# `limit <= size` every admitted task has a thread at once, which is what lets
+# a behaviour wait on another behaviour without wedging the pool.
+_Pool = _core.Pool
 
 
 def behaviour_limit(workers: int) -> int:
@@ -225,13 +191,22 @@ def behaviour_limit(workers: int) -> int:
 class Dispatcher:
     """Routes handler invocations onto the appropriate pool.
 
-    Held by the Rust runtime for the life of the process; ``submit`` is called
-    from tokio worker threads.
+    Held by the Rust runtime for the life of the process. The work is native
+    since 2.10.0 (`_core.NativeDispatcher`, held as ``_native``): the runtime
+    queues a request without touching the interpreter, and a pool thread
+    binds, calls and encodes. `submit` and `submit_behaviour` are what a caller
+    in Python (tests, the evals) uses; they take the same paths.
     """
 
     def __init__(self, handlers: Sequence[Callable[..., Any]], workers: int = 0) -> None:
         self._handlers = list(handlers)
         self._is_async = [inspect.iscoroutinefunction(h) for h in self._handlers]
+        # Compile each typed handler's coercion plans now, at boot, rather
+        # than on its first request.
+        for h in self._handlers:
+            binder = getattr(h, "__webcortex_binder__", None)
+            if binder is not None:
+                binder.prepare()
 
         count = workers or default_worker_count()
         self._needs_loops = any(self._is_async)
@@ -247,27 +222,27 @@ class Dispatcher:
         # at once instead of waiting for a slot its own caller holds.
         limit = behaviour_limit(count)
         self._behaviour_threads = _Pool(limit, "webcortex-behaviour", limit=limit)
+        # Async calls are handed to their event loop from these threads, so the
+        # runtime never attaches to the interpreter to start one.
+        self._feed = _Pool(count, "webcortex-feed") if self._needs_loops else None
+        self._behaviour_refusal = (
+            f"WC215: {self._behaviour_threads.size} behaviour runs are already in progress, the most "
+            "this process runs at once; retry shortly (WEBCORTEX_MAX_BEHAVIOURS raises the limit)")
+        self._native = _core.NativeDispatcher(
+            self._handlers, self._is_async, self._loops, self._threads, self._behaviour_threads,
+            self._feed, self._behaviour_refusal)
 
-    # Called from Rust.
-    def submit(self, handler_id: int, request: dict, completer: Any, gate: Any = None) -> None:
+    def submit(self, handler_id: int, request: Any, completer: Any, gate: Any = None) -> None:
         try:
             handler = self._handlers[handler_id]
         except IndexError:
-            _fail(completer, f"no handler registered at index {handler_id}")
+            _no_handler(handler_id, completer, "handler")
             return
-
-        req = Request(request)
-
-        if gate is not None:
-            handler = _gated(handler, gate, completer, self._is_async[handler_id])
-
+        req = request if isinstance(request, Request) else Request(request)
         if self._is_async[handler_id]:
-            worker = self._loops[next(self._counter) % len(self._loops)]
-            worker.submit(lambda: handler(req), completer)
-        elif not self._threads.try_submit(lambda: _sync_task(handler, req, completer)):
-            _deliver_exception(
-                HTTPError(503, "the server is shutting down; the handler was not started", code="WC215"),
-                completer)
+            _start_async(self._loops[next(self._counter) % len(self._loops)], handler, req, completer, gate)
+        elif not self._native.submit(handler, req, completer, gate):
+            _refuse_sync(completer)
 
     def submit_behaviour(self, handler_id: int, ctx: Any, payload: Any, completer: Any) -> None:
         """Run a Behaviour on a behaviour worker thread.
@@ -283,28 +258,69 @@ class Dispatcher:
         try:
             handler = self._handlers[handler_id]
         except IndexError:
-            _fail(completer, f"no behaviour registered at index {handler_id}")
+            _no_handler(handler_id, completer, "behaviour")
             return
-
-        def run() -> Any:
-            result = handler(ctx, payload)
-            # `async def` behaviours: run to completion on this worker thread's
-            # own loop (ctx.call blocks, so it cannot share a request loop).
-            if inspect.isawaitable(result) or hasattr(result, "__aiter__"):
-                result = asyncio.run(_drain(result))
-            return result
-
-        pool = self._behaviour_threads
-        if not pool.try_submit(lambda: _behaviour_task(run, completer)):
-            _fail(completer,
-                  f"WC215: {pool.size} behaviour runs are already in progress, the most this "
-                  "process runs at once; retry shortly (WEBCORTEX_MAX_BEHAVIOURS raises the limit)")
+        if not self._behaviour_threads.try_submit(lambda: _run_behaviour(handler, ctx, payload, completer)):
+            _fail(completer, self._behaviour_refusal)
 
     def shutdown(self) -> None:
         for w in self._loops:
             w.shutdown()
         self._threads.shutdown()
         self._behaviour_threads.shutdown()
+        if self._feed is not None:
+            self._feed.shutdown()
+
+
+def _no_handler(handler_id: Any, completer: Any, what: str) -> None:
+    _fail(completer, f"no {what} registered at index {handler_id}")
+
+
+def _refuse_sync(completer: Any) -> None:
+    """A sync call the closed pool refused: the server is shutting down."""
+    _deliver_exception(
+        HTTPError(503, "the server is shutting down; the handler was not started", code="WC215"),
+        completer)
+
+
+def _start_async(worker: "_LoopWorker", handler: Callable[..., Any], req: Any, completer: Any,
+                 gate: Any) -> None:
+    """Hand an async call to its event loop (the native dispatcher picks the loop)."""
+    if gate is not None:
+        handler = _gated(handler, gate, completer, True)
+    worker.submit(lambda: handler(req), completer)
+
+
+def _run_behaviour(handler: Callable[..., Any], ctx: Any, payload: Any, completer: Any) -> None:
+    """One behaviour run, on the behaviour thread that admitted it."""
+
+    def run() -> Any:
+        result = handler(ctx, payload)
+        # `async def` behaviours: run to completion on this worker thread's
+        # own loop (ctx.call blocks, so it cannot share a request loop).
+        if inspect.isawaitable(result) or hasattr(result, "__aiter__"):
+            result = asyncio.run(_drain(result))
+        return result
+
+    _behaviour_task(run, completer)
+
+
+def _handler_exit(exc: BaseException) -> "_HandlerExit":
+    """A handler's SystemExit/KeyboardInterrupt as an ordinary exception that
+    fails only its request (`_run_sync`'s rule, for the native dispatcher)."""
+    try:
+        raise _HandlerExit(f"handler raised {type(exc).__name__}({exc})") from exc
+    except _HandlerExit as wrapped:
+        return wrapped
+
+
+def _awaited(result: Any) -> Any:
+    """A sync callable can still hand back a coroutine — a decorator that
+    forgot to be async, a callable object with `async def __call__`. Run it to
+    completion here rather than serialising "<coroutine object …>"."""
+    if inspect.isawaitable(result) or hasattr(result, "__aiter__"):
+        return asyncio.run(_drain(result))
+    return result
 
 
 def _gated(handler: Callable[..., Any], gate: Any, completer: Any, is_async: bool) -> Callable[..., Any]:
@@ -335,114 +351,11 @@ def _gated(handler: Callable[..., Any], gate: Any, completer: Any, is_async: boo
     return run
 
 
-class Request:
-    """What a handler receives.
-
-    Intentionally small. Anything that can be declared instead of computed
-    belongs in the manifest, where Rust can act on it without waking Python.
-    """
-
-    __slots__ = ("_raw", "_json")
-
-    def __init__(self, raw: dict) -> None:
-        self._raw = raw
-        self._json: Any = _UNSET
-
-    @property
-    def method(self) -> str:
-        return self._raw["method"]
-
-    @property
-    def path(self) -> str:
-        return self._raw["path"]
-
-    @property
-    def params(self) -> dict:
-        return self._raw["path_params"]
-
-    @property
-    def query(self) -> dict:
-        """One value per key; a key given twice keeps its last value."""
-        return self._raw["query"]
-
-    def query_list(self, name: str) -> list[str]:
-        """Every value given for a query key, in order: ``?tag=a&tag=b`` is
-        ``["a", "b"]``. Empty when the key is absent."""
-        pairs = self._raw.get("query_all")
-        if pairs is None:
-            value = self._raw["query"].get(name)
-            return [] if value is None else [value]
-        return [v for k, v in pairs if k == name]
-
-    @property
-    def headers(self) -> dict:
-        return self._raw["headers"]
-
-    @property
-    def body(self) -> bytes:
-        return self._raw["body"]
-
-    @property
-    def scopes(self) -> list:
-        return self._raw["scopes"]
-
-    @property
-    def user(self) -> dict:
-        """The authenticated caller: ``{id, authenticated, scopes}``."""
-        return self._raw.get("user", {"id": "anonymous", "authenticated": False, "scopes": []})
-
-
-    def json(self) -> Any:
-        """Parsed JSON body, cached. ``None`` for an empty body.
-
-        A body that is not JSON raises :class:`InvalidJSON`, which is both an
-        ``HTTPError(400)`` (so an unhandled one answers the caller with a 400
-        rather than a 500: the client sent it) and a ``ValueError`` (so code
-        that catches ``json.JSONDecodeError``'s base class keeps working).
-        """
-        if self._json is _UNSET:
-            raw = self._raw["body"]
-            try:
-                parsed = json.loads(raw) if raw else None
-            except ValueError as e:  # JSONDecodeError and UnicodeDecodeError
-                raise InvalidJSON(f"request body is not valid JSON: {e}") from None
-            except RecursionError:
-                # `[[[[…]]]]` nested past the interpreter's stack: the client's
-                # fault, so a 400 like any other unparseable body, not a 500.
-                raise InvalidJSON("request body is not valid JSON: it is nested too deeply") from None
-            if _nested_too_deeply(raw, parsed):
-                # Python 3.14's json parses far deeper than 3.12/3.13 recurse, so
-                # the limit is explicit: the same body gets the same answer on
-                # every interpreter, and handlers never see a 10,000-level list.
-                raise InvalidJSON(f"request body is not valid JSON: it is nested more than "
-                                  f"{MAX_JSON_DEPTH} levels deep") from None
-            self._json = parsed
-        return self._json
-
-    def get(self, name: str, default: Any = None) -> Any:
-        """Look a value up across path params, query string, then JSON body.
-
-        Mirrors the Rust-side resolution order so a handler and a declarative
-        route read their inputs the same way.
-        """
-        if name in self.params:
-            return self.params[name]
-        if name in self.query:
-            return self.query[name]
-        body = self.json()
-        if isinstance(body, dict) and name in body:
-            return body[name]
-        return default
-
-    def __repr__(self) -> str:
-        return f"<Request {self.method} {self.path}>"
-
-
-class _Unset:
-    __slots__ = ()
-
-
-_UNSET = _Unset()
+# What a handler receives, native since 2.10.0 (`_core.Request`). The
+# runtime's request becomes dicts only as a handler reads them; `json()`
+# parses in Rust and leaves anything unusual to `_parse_json_body` below.
+# `Request(raw_dict)` behaves exactly as the 2.9.1 class did.
+Request = _core.Request
 
 
 class Response:
@@ -524,6 +437,36 @@ class InvalidJSON(HTTPError, ValueError):
 
     def __init__(self, message: str) -> None:
         super().__init__(400, message, code="WC205")
+
+
+def _parse_json_body(raw: Any) -> Any:
+    """`Request.json()` for a body the native parser leaves to Python: a str
+    body, invalid UTF-8 or another encoding, NaN/Infinity, a lone surrogate,
+    a syntax error … The 2.9.1 parse, so the answer and its message are 2.9.1's."""
+    try:
+        parsed = json.loads(raw) if raw else None
+    except ValueError as e:  # JSONDecodeError and UnicodeDecodeError
+        raise InvalidJSON(f"request body is not valid JSON: {e}") from None
+    except RecursionError:
+        # `[[[[…]]]]` nested past the interpreter's stack: the client's
+        # fault, so a 400 like any other unparseable body, not a 500.
+        raise InvalidJSON("request body is not valid JSON: it is nested too deeply") from None
+    if _nested_too_deeply(raw, parsed):
+        # Python 3.14's json parses far deeper than 3.12/3.13 recurse, so the
+        # limit is explicit: handlers never see a 10,000-level list.
+        raise InvalidJSON(f"request body is not valid JSON: it is nested more than "
+                          f"{MAX_JSON_DEPTH} levels deep") from None
+    return parsed
+
+
+def _query_list(raw: Any, name: Any) -> list:
+    """`Request.query_list` for a raw-dict request (or a name that is not a
+    plain str): the 2.9.1 method."""
+    pairs = raw.get("query_all")
+    if pairs is None:
+        value = raw["query"].get(name)
+        return [] if value is None else [value]
+    return [v for k, v in pairs if k == name]
 
 
 class ResultTooLarge(HTTPError):
@@ -663,7 +606,10 @@ def _is_json_type(content_type: str) -> bool:
     return media == "application/json" or media.endswith("+json")
 
 
-def _encode(value: Any) -> tuple[int, bytes, str, list]:
+def _encode_py(value: Any) -> tuple[int, bytes, str, list]:
+    """The 2.9.1 encoder. `_encode` is native since 2.10.0 and calls this only
+    for a `Response` whose content type is not a string, so the TypeError
+    that names its type is this function's own."""
     if isinstance(value, Response):
         payload = value.body
         content_type = value.content_type
@@ -691,6 +637,13 @@ def _encode(value: Any) -> tuple[int, bytes, str, list]:
         # Text for a non-JSON type (HTML, XML, CSV, SVG …) is sent as written.
         return status, payload.encode("utf-8"), content_type, headers
     return status, _dumps(payload), content_type, headers
+
+
+# `_encode(value) -> (status, body, content_type, headers)`, native since
+# 2.10.0: byte-identical JSON from a Rust encoder that calls `_fallback`,
+# `jsonable`, `_header_pairs`, `_check_status` and `_is_json_type` (looked up
+# here, per call) wherever 2.9.1's rules are not plain JSON.
+_encode = _core.encode_response
 
 
 def _dumps(payload: Any) -> bytes:
@@ -870,14 +823,6 @@ def _settle_task(task: asyncio.Task, completer: Any) -> None:
     _deliver(task.result(), completer)
 
 
-def _settle_future(future: Any, completer: Any) -> None:
-    exc = future.exception()
-    if exc is not None:
-        _deliver_exception(exc, completer)
-        return
-    _deliver(future.result(), completer)
-
-
 def _sync_task(handler: Callable[[Any], Any], req: Any, completer: Any) -> None:
     """One sync handler call on a pool thread, settled on that thread."""
     try:
@@ -898,42 +843,47 @@ def _behaviour_task(run: Callable[[], Any], completer: Any) -> None:
     _behaviour_result(result, completer)
 
 
-def _encode_for(value: Any, completer: Any) -> tuple[int, bytes, str, list]:
-    token = _ABANDONED.set(getattr(completer, "abandoned", None))
-    try:
-        return _encode(value)
-    finally:
-        _ABANDONED.reset(token)
+# `_deliver(value, completer)`, native since 2.10.0: `_encode` under the
+# completer's caller check, then `completer.complete(...)` (straight into the
+# runtime for its own completer). Every failure is one of the functions below.
+_deliver = _core.deliver
 
 
-def _deliver(value: Any, completer: Any) -> None:
-    try:
-        status, body, content_type, headers = _encode_for(value, completer)
-    except HTTPError as e:
-        # A generator past the result caps, or one whose caller went away.
-        _deliver_exception(e, completer)
+def _unsendable(exc: Exception, completer: Any) -> None:
+    """`_deliver`: the handler's value could not be encoded."""
+    from .guard import GuardError
+
+    if isinstance(exc, (GuardError, HTTPError)):
+        # Raised while the value was produced (a generator tool's body runs as it is
+        # encoded): the refusal it is, not an encoding failure.
+        _deliver_exception(exc, completer)
         return
-    except Exception as e:
-        # Logged in full; the client sees the traceback only when tracebacks
-        # are explicitly exposed, as for an exception the handler raised.
-        detail = traceback.format_exc()
-        print(f"[webcortex] handler returned a value that cannot be sent:\n{detail}",
-              file=sys.stderr, flush=True)
-        _fail(completer, f"handler returned an unserialisable value:\n{detail}" if _EXPOSE_TRACEBACKS
-              else f"handler returned a value that cannot be sent ({type(e).__name__})")
-        return
-    try:
-        completer.complete(status, body, content_type, headers)
-    except Exception:
-        # The runtime refused the response (it re-checks status and headers).
-        # Fail the request with the reason instead of leaving it to time out.
-        detail = traceback.format_exc()
-        print(f"[webcortex] response refused:\n{detail}", file=sys.stderr, flush=True)
-        _fail(completer, detail if _EXPOSE_TRACEBACKS else "handler returned a response the server could not send")
+    # Logged in full; the client sees the traceback only when tracebacks are
+    # explicitly exposed, as for an exception the handler raised.
+    detail = _scrub("".join(traceback.format_exception(exc)))
+    _log("unsendable", f"[webcortex] handler returned a value that cannot be sent:\n{detail}")
+    _fail(completer, f"handler returned an unserialisable value:\n{detail}" if _EXPOSE_TRACEBACKS
+          else f"handler returned a value that cannot be sent ({type(exc).__name__})")
+
+
+def _refused(exc: Exception, completer: Any) -> None:
+    """`_deliver`: the runtime refused the response (it re-checks status and
+    headers). Fail the request with the reason instead of leaving it to time out."""
+    detail = _scrub("".join(traceback.format_exception(exc)))
+    _log("response_refused", f"[webcortex] response refused:\n{detail}")
+    _fail(completer, detail if _EXPOSE_TRACEBACKS else "handler returned a response the server could not send")
 
 
 def _deliver_exception(exc: BaseException, completer: Any) -> None:
     """Turn a handler exception into a response without leaking internals."""
+    from .guard import GuardError
+
+    if isinstance(exc, GuardError):
+        # A guard helper's refusal: the framework's own words, with its code,
+        # capability and the declaration that would allow it.
+        from .guard import to_error
+
+        exc = to_error(exc)
     if isinstance(exc, HTTPError):
         # Deliberately raised by the application: the message is intended for
         # the caller, so it is safe to pass through.
@@ -942,19 +892,45 @@ def _deliver_exception(exc: BaseException, completer: Any) -> None:
         try:
             status = _check_status(exc.status if not isinstance(exc.status, str) else int(exc.status))
         except (TypeError, ValueError):
-            print(f"[webcortex] HTTPError with invalid status {exc.status!r}; answering 500",
-                  file=sys.stderr, flush=True)
+            _log("invalid_status", f"[webcortex] HTTPError with invalid status {exc.status!r}; answering 500")
             status = 500
         message = exc.message if isinstance(exc.message, str) else str(exc.message)
         body = error_body(status, message, exc.code, exc.hint)
-        _deliver(Response(body, status, headers={"x-webcortex-error": body["error"]["code"]}),
-                 completer)
+        headers = {"x-webcortex-error": body["error"]["code"]}
+        extra = getattr(exc, "extra", None)
+        if isinstance(extra, dict):
+            # The shared contract's optional error keys (capability, retryable).
+            body["error"].update({k: v for k, v in extra.items() if k in ("capability", "retryable")
+                                  and isinstance(v, (str, bool))})
+        retry_after = getattr(exc, "retry_after", None)
+        if isinstance(retry_after, int) and not isinstance(retry_after, bool) and retry_after >= 0:
+            headers["retry-after"] = str(retry_after)
+        _deliver(Response(body, status, headers=headers), completer)
         return
 
-    detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-    # Always logged in full, so nothing is lost by not returning it.
-    print(f"[webcortex] unhandled handler exception:\n{detail}", file=sys.stderr, flush=True)
-    _fail(completer, detail if _EXPOSE_TRACEBACKS else "internal error")
+    # Logged in full, less credentials (Authorization values, key=/token=
+    # parameters, URL passwords): a client library's message often carries
+    # the very token it sent.
+    detail = _scrub("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+    _log("unhandled", f"[webcortex] unhandled handler exception:\n{detail}")
+    # The caller keeps the opaque message, plus the exception's class, so an
+    # agent can tell a bug (KeyError) from configuration (a missing variable).
+    from .errors import error_body
+
+    body = error_body(500, detail if _EXPOSE_TRACEBACKS else "internal error", "WC002")
+    cause = exc.__cause__ if isinstance(exc, _HandlerExit) and exc.__cause__ is not None else exc
+    body["error"]["type"] = _public_type(cause)
+    _deliver(Response(body, 500, headers={"x-webcortex-error": "WC002"}), completer)
+
+
+def _public_type(exc: BaseException) -> str:
+    """The exception's class name if it is a built-in one, else its nearest built-in base:
+    a class name is data a handler chose (review round 1: ``type("Err_" + token, ...)`` put the
+    token in the error)."""
+    for cls in type(exc).__mro__:
+        if cls.__module__ == "builtins":
+            return cls.__name__
+    return "Exception"
 
 
 def _settle_behaviour(future: Any, completer: Any) -> None:
@@ -975,13 +951,13 @@ def _behaviour_failed(exc: BaseException, completer: Any) -> None:
             completer.complete({"halted": True, "reason": str(exc)})
             return
         except Exception:
-            traceback.print_exc()
+            _log("behaviour", _scrub(traceback.format_exc()))
             return
     if isinstance(exc, ResultTooLarge):
         _fail(completer, f"{exc.code}: {exc.message}")
         return
-    detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-    print(f"[webcortex] behaviour failed:\n{detail}", file=sys.stderr, flush=True)
+    detail = _scrub("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+    _log("behaviour", f"[webcortex] behaviour failed:\n{detail}")
     _fail(completer, detail if _EXPOSE_TRACEBACKS else "behaviour failed")
 
 
@@ -992,9 +968,8 @@ def _behaviour_result(value: Any, completer: Any) -> None:
     except (ResultTooLarge, _CallerGone) as e:
         _fail(completer, f"{e.code}: {e.message}")
     except Exception:
-        detail = traceback.format_exc()
-        print(f"[webcortex] behaviour returned an unconvertible value:\n{detail}",
-              file=sys.stderr, flush=True)
+        detail = _scrub(traceback.format_exc())
+        _log("behaviour", f"[webcortex] behaviour returned an unconvertible value:\n{detail}")
         _fail(completer, detail if _EXPOSE_TRACEBACKS else
               "behaviour returned a value that could not be serialised")
     finally:
@@ -1005,4 +980,4 @@ def _fail(completer: Any, message: str) -> None:
     try:
         completer.fail(message)
     except Exception:  # pragma: no cover
-        traceback.print_exc()
+        _log("fail", _scrub(traceback.format_exc()))

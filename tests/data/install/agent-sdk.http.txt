@@ -1,0 +1,8 @@
+# Python (claude-agent-sdk)
+import os
+from claude_agent_sdk import ClaudeAgentOptions
+
+options = ClaudeAgentOptions(mcp_servers={"acme": {"type": "http", "url": "https://acme.example.com/mcp", "headers": {"Authorization": "Bearer " + os.environ["ACME_MCP_TOKEN"]}}})
+
+// TypeScript (@anthropic-ai/claude-agent-sdk)
+const options = { mcpServers: { "acme": { type: "http", url: "https://acme.example.com/mcp", headers: { Authorization: `Bearer ${process.env.ACME_MCP_TOKEN}` } } } };

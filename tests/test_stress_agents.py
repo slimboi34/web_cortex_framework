@@ -592,8 +592,10 @@ def _mcp(base, body=None, raw=None):
 
 
 def test_mcp_negotiates_the_protocol_version(fake):
+    # 2.11: an unknown revision is answered with the newest handshake one, 2025-11-25.
     for asked, answered in (("2024-11-05", "2024-11-05"), ("2025-03-26", "2025-03-26"),
-                            ("2025-06-18", "2025-06-18"), ("2031-01-01", "2025-06-18")):
+                            ("2025-06-18", "2025-06-18"), ("2025-11-25", "2025-11-25"),
+                            ("2031-01-01", "2025-11-25")):
         _, out = _mcp(fake, {"jsonrpc": "2.0", "id": 1, "method": "initialize",
                              "params": {"protocolVersion": asked, "capabilities": {},
                                         "clientInfo": {"name": "t", "version": "1"}}})

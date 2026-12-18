@@ -367,8 +367,10 @@ def _control(app: Any, method: str, path: str, body: dict | None = None,
         req.add_header(name, value)
     not_webcortex = ("Check --url (or WEBCORTEX_HOST/WEBCORTEX_PORT) points at the running WebCortex app, "
                      "without a path.")
+    from ._http import urlopen
+
     try:
-        with urllib.request.urlopen(req, timeout=5) as res:
+        with urlopen(req, timeout=5) as res:  # never follows a redirect with the operator's key
             raw = res.read()
     except urllib.error.HTTPError as e:
         raw = e.read().decode(errors="replace")
@@ -507,9 +509,22 @@ def _cmd_new(args: argparse.Namespace) -> int:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(contents)
 
+    if args.template == "tool-server":
+        # The definitions lock, so the first change to a tool shows up in review.
+        server = next(target / r for r in files if r.endswith("/server.py"))
+        try:
+            files["tools.lock"] = _write_lock_for(server, target / "tools.lock")
+        except Exception as e:  # noqa: BLE001 - the project is usable without it
+            print(f"webcortex: tools.lock not written ({type(e).__name__}: {e}); run `mcp pin --write`",
+                  file=sys.stderr)
     print(f"Created {target}/ from the '{args.template}' starter:\n")
     for relative in sorted(files):
         print(f"  {target}/{relative}")
+    if args.template == "tool-server":
+        script = starters._script_name(name)
+        print(f"\nNext:\n  cd {target}\n  pip install -e \".[dev]\"\n  pytest\n  {script} doctor\n"
+              f"  {script} mcp install --client claude-code --write\n")
+        return 0
     print(
         f"\nNext:\n"
         f"  cd {target}\n"
@@ -520,9 +535,42 @@ def _cmd_new(args: argparse.Namespace) -> int:
     return 0
 
 
+def _write_lock_for(server: Path, lock: Path) -> str:
+    """Load a starter's server module from its file and write its definitions lock."""
+    import importlib.util
+    import json as _json
+
+    from .standalone import lock_document
+
+    sys.path.insert(0, str(server.parent.parent))
+    try:
+        spec = importlib.util.spec_from_file_location(f"_webcortex_new_{server.parent.name}", server)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        text = _json.dumps(lock_document(module.app), indent=2, sort_keys=True) + "\n"
+    finally:
+        sys.path.remove(str(server.parent.parent))
+    lock.write_text(text, encoding="utf-8")
+    return text
+
+
+def _tolerant_streams() -> None:
+    """Let the banner's symbols (⚠ → ≤) through on a console that cannot encode
+    them (Windows cp1252): replaced, rather than the boot failing with WC101."""
+    for stream in (sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
+        if enc not in ("utf8", "utf_8") and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _tolerant_streams()
     parser = _parser()
     args = parser.parse_args(argv)
+    args._process_entry = argv is None  # the console script, not a call from Python
     try:
         try:
             return _run(parser, args)
@@ -555,7 +603,8 @@ def _parser() -> argparse.ArgumentParser:
               "memory, context and a local model · swarm: a planner fanning researchers "
               "out, a vote, a refine loop and a group of peers · robotics: a camera agents can see "
               "through, gated actuators and an emergency stop · hub: cameras and sensors "
-              "streaming to agents, insights to subscribers and webhooks"),
+              "streaming to agents, insights to subscribers and webhooks · mcp: an MCP server with tools, "
+              "resources, a prompt and MCP tests · cli: an agent-friendly command-line tool"),
     )
     new.add_argument("--directory", "-d", default=None)
     new.add_argument("--description", default=None)
@@ -572,7 +621,7 @@ def _parser() -> argparse.ArgumentParser:
         ("security", "report the public attack surface"),
         ("typegen", "generate a typed TypeScript client"),
         ("context", "print the context pack: the app described for an AI coding tool"),
-        ("mcp-config", "print the MCP client configuration for this app (Claude Code, Claude Desktop, Cursor)"),
+        ("mcp-config", "print the HTTP MCP client configuration for this app (alias of `mcp config --http`)"),
         ("evolve", "ask a model to propose an extension, anchored on the context pack"),
         ("halt", "engage the emergency stop on the running app: every actuator refuses to run"),
         ("release", "release the emergency stop on the running app"),
@@ -591,6 +640,9 @@ def _parser() -> argparse.ArgumentParser:
             p.add_argument("--workers", type=int, default=None)
         if name == "typegen":
             p.add_argument("--out", "-o", default="client/api.ts")
+        if name == "mcp-config":
+            p.add_argument("--show-secrets", action="store_true",
+                           help="print the value of WEBCORTEX_API_KEY instead of a reference to it")
         if name == "context":
             p.add_argument("--json", action="store_true",
                            help="emit the raw manifest instead (credential values redacted)")
@@ -644,6 +696,17 @@ def _parser() -> argparse.ArgumentParser:
                        help="the running app's base URL (default: WEBCORTEX_HOST/PORT or the app's own)")
     trace.add_argument("--key", default=None,
                        help="admin API key or JWT bearer token (default: $WEBCORTEX_API_KEY, then $WEBCORTEX_TOKEN)")
+
+    _mcp_parser(sub)
+
+    agent_cli = sub.add_parser("cli", add_help=False,
+                               help="the app's tools as an agent-friendly CLI: webcortex cli [target] <command> ...")
+    agent_cli.add_argument("argv", nargs=argparse.REMAINDER)
+    agents_md = sub.add_parser("agents-md", help="print (or --write) the AGENTS.md block for this app's CLI and MCP")
+    agents_md.add_argument("target", nargs="?", default=DEFAULT_MODULE,
+                           help="module path or module:attr (default: api.py)")
+    agents_md.add_argument("--write", action="store_true", help="replace the marked block in the file")
+    agents_md.add_argument("--file", default="AGENTS.md")
 
     explain = sub.add_parser("explain", help="explain an error code (WCnnn), or list them all")
     explain.add_argument("code", nargs="?", default=None)
@@ -783,9 +846,326 @@ def _cmd_eval(app: Any, args: argparse.Namespace) -> int:
     return 0 if report["ok"] else 1
 
 
+def _mcp_parser(sub: Any) -> None:
+    """`webcortex mcp ...`: the app as an MCP server, and its client config."""
+    mcp = sub.add_parser("mcp", help="serve the app over MCP (stdio or HTTP), configure clients, call it")
+    msub = mcp.add_subparsers(dest="mcp_command", required=True)
+
+    def target(p: argparse.ArgumentParser) -> None:
+        p.add_argument("target", nargs="?", default=DEFAULT_MODULE,
+                       help="module path or module:attr (default: api.py)")
+
+    serve = msub.add_parser("serve", help="serve MCP over stdio (default) or HTTP")
+    target(serve)
+    how = serve.add_mutually_exclusive_group()
+    how.add_argument("--stdio", action="store_true", help="speak MCP on stdin/stdout (the default)")
+    how.add_argument("--http", action="store_true", help="serve HTTP and MCP at {control}/mcp: `webcortex run`")
+    serve.add_argument("--scopes", default=None,
+                       help="comma-separated scopes to grant this process when no WEBCORTEX_API_KEY/"
+                            "WEBCORTEX_TOKEN is set (stdio)")
+    serve.add_argument("--workers", type=int, default=None)
+    serve.add_argument("--cwd", default=None, help="change to this directory before loading the app")
+    serve.add_argument("--host", default=None, help="with --http")
+    serve.add_argument("--port", type=int, default=None, help="with --http")
+
+    def transport(p: argparse.ArgumentParser) -> None:
+        how = p.add_mutually_exclusive_group()
+        how.add_argument("--stdio", dest="transport", action="store_const", const="stdio",
+                         help="the client launches the app over stdio (default)")
+        how.add_argument("--http", dest="transport", action="store_const", const="http",
+                         help="the client connects to the running app's HTTP endpoint")
+
+    config = msub.add_parser("config", help="print an MCP client's config entry for this app (no key values)")
+    target(config)
+    config.add_argument("--client", choices=("claude-code", "claude-desktop", "cursor", "codex"),
+                        default="claude-code")
+    transport(config)
+    config.add_argument("--scope", choices=("project", "user"), default=None)
+    config.add_argument("--name", default=None, help="server name (default: the app's)")
+    config.add_argument("--json", action="store_true", help="machine-readable output")
+    config.add_argument("--show-secrets", action="store_true",
+                        help="embed the value of WEBCORTEX_API_KEY on stdout (never written by install)")
+
+    install = msub.add_parser("install", help="add this app to an MCP client's config file")
+    target(install)
+    install.add_argument("--client", choices=("claude-code", "claude-desktop", "cursor", "codex"), required=True)
+    transport(install)
+    install.add_argument("--scope", choices=("project", "user"), default=None)
+    install.add_argument("--name", default=None, help="server name (default: the app's)")
+    install.add_argument("--dry-run", action="store_true", help="show the change, write nothing")
+    install.add_argument("--yes", "-y", action="store_true", help="write without asking (required off a terminal)")
+    install.add_argument("--force", action="store_true", help="replace a different entry of the same name")
+
+    def remote(p: argparse.ArgumentParser) -> None:
+        target(p)
+        p.add_argument("--url", default=os.environ.get("WEBCORTEX_URL"),
+                       help="a running app (its base URL or MCP endpoint) instead of loading it here")
+        p.add_argument("--key", default=None, help="API key (default: $WEBCORTEX_API_KEY)")
+        p.add_argument("--token-env", default=None, metavar="VAR",
+                       help="read a bearer token from this environment variable")
+        p.add_argument("--scopes", default=None, help="in-process: scopes to grant when no key is set")
+        p.add_argument("--insecure-http", action="store_true",
+                       help="with --url: allow sending the key over plain http to another machine")
+
+    mlist = msub.add_parser("list", help="list tools, resources, templates and prompts over MCP")
+    remote(mlist)
+    mlist.add_argument("--json", action="store_true", help="(output is always JSON)")
+    call = msub.add_parser("call", help="call a tool over MCP and print the protocol's result")
+    call.add_argument("tool")
+    remote(call)
+    call.add_argument("--args", default=None, help="the arguments, a JSON object")
+    call.add_argument("--input", default=None, help="the arguments from a file, or - for stdin")
+    call.add_argument("--progress", action="store_true", help="ask for progress; each update goes to stderr")
+    read = msub.add_parser("read", help="read a resource over MCP")
+    read.add_argument("uri")
+    remote(read)
+    prompt = msub.add_parser("prompt", help="get a prompt over MCP")
+    prompt.add_argument("name")
+    remote(prompt)
+    prompt.add_argument("--args", default=None, help="the prompt's arguments, a JSON object of strings")
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    if args.mcp_command == "serve":
+        if args.http:
+            if args.cwd:
+                os.chdir(args.cwd)
+            _load_dotenv()
+            args.command = "run"
+            return _run(argparse.ArgumentParser(prog="webcortex"), args)
+        from .mcpserve import claim_stdio, serve
+
+        claimed = claim_stdio()
+        if args.cwd:
+            try:
+                os.chdir(args.cwd)
+            except OSError as e:
+                print(f"webcortex mcp: [WC107] cannot change to {args.cwd}: {e}", file=sys.stderr)
+                return 8
+        _load_dotenv()
+        return serve(lambda: _load_app(args.target), scopes=args.scopes, workers=args.workers, claimed=claimed)
+    from . import mcptools
+
+    _load_dotenv()
+    if args.mcp_command in ("config", "install"):
+        return _cmd_mcp_config(_load_app(args.target), args)
+    return _cmd_mcp_rpc(args)
+
+
+def _cmd_mcp_config(app: Any, args: argparse.Namespace) -> int:
+    from . import mcptools
+
+    transport = args.transport or "stdio"
+    client = args.client
+    scope = args.scope or ("user" if client == "claude-desktop" else "project")
+    name = mcptools.server_name(app, args.name)
+    if client == "claude-desktop" and transport == "http":
+        url = mcptools.http_url(app)
+        print(f"Claude Desktop takes a remote server as a custom connector, not a file entry:\n"
+              f"  Settings > Connectors > Add custom connector; URL {url}\n"
+              f"  It must be reachable over public HTTPS; put the API key in the connector's request headers "
+              f"({app._auth.get('api_key_header') or 'x-api-key'}).")
+        return 0
+    if client == "claude-desktop" and scope == "project":
+        raise CLIError("WC110", "Claude Desktop has only a user configuration", "Leave out --scope.")
+    secret = os.environ.get(mcptools.KEY_ENV) if getattr(args, "show_secrets", False) else None
+    if getattr(args, "show_secrets", False) and not secret:
+        raise CLIError("WC106", f"--show-secrets needs {mcptools.KEY_ENV} to be set")
+    entry = mcptools.entry(client, transport, app, args.target, show_secret=secret)
+    path = mcptools.config_path(client, scope, Path.cwd())
+    command = mcptools.claude_add_command(name, transport, entry, scope) if client == "claude-code" else None
+    notes = []
+    if client == "claude-desktop":
+        notes.append(f"Claude Desktop does not expand ${{VAR}}: to call scoped tools, add {mcptools.KEY_ENV} "
+                     "to this entry's env yourself, or add --scopes a,b to its args.")
+    if client == "codex" and scope == "project":
+        notes.append("Codex reads .codex/config.toml only in projects you have marked trusted.")
+
+    if args.mcp_command == "config":
+        if args.json:
+            print(json.dumps({"client": client, "transport": transport, "scope": scope, "name": name,
+                              "path": str(path) if path else None, "entry": entry, "command": command,
+                              "notes": notes}, indent=2))
+            return 0
+        where = str(path) if path else "your user config, with this command"
+        print(f"# {client}, {scope} scope: {where}")
+        if client == "codex":
+            print(mcptools.toml_table(name, entry), end="")
+        else:
+            print(json.dumps({"mcpServers": {name: entry}}, indent=2))
+        if command:
+            print(f"\n# or:\n{command}")
+        for n in notes:
+            print(f"# {n}")
+        return 0
+
+    # install
+    if path is None:
+        print(f"Claude Code keeps user-scoped servers in its own config; run:\n{command}")
+        return 0
+    try:
+        plan = mcptools.plan_install(client, scope, name, entry, Path.cwd(), force=args.force)
+    except mcptools.InstallError as e:
+        raise CLIError(e.code, e.message, e.hint) from None
+    verb = {"create": "create", "add": "add to", "replace": "replace an entry in", "same": "leave"}[plan["action"]]
+    print(f"{client}: {verb} {plan['path']} (server {name!r}, {transport})")
+    if plan["action"] == "same":
+        print("already installed; nothing to do")
+        return 0
+    shown = mcptools.toml_table(name, entry) if client == "codex" else json.dumps({name: entry}, indent=2)
+    print(shown.rstrip())
+    for n in notes:
+        print(f"# {n}")
+    if args.dry_run:
+        print("(dry run: nothing written)")
+        return 0
+    if not args.yes:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            raise CLIError("WC327", f"install would write {plan['path']}, and there is no terminal to ask",
+                           "Pass --yes to write it, or --dry-run to see the change only.")
+        if input("Write it? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("nothing written")
+            return 1
+    try:
+        backup = mcptools.write_install(plan)
+    except mcptools.InstallError as e:
+        raise CLIError(e.code, e.message, e.hint) from None
+    print(f"wrote {plan['path']}" + (f" (previous version: {backup})" if backup else ""))
+    return 0
+
+
+def _mcp_channel(args: argparse.Namespace) -> Any:
+    """MCP to the app: over HTTP with --url, else built in this process."""
+    from . import mcptools
+    from .local import IdentityError, LocalApp
+
+    token = os.environ.get(args.token_env) if args.token_env else None
+    if args.token_env and not token:
+        raise CLIError("WC106", f"{args.token_env} is not set")
+    if args.url:
+        key = args.key or (None if token else os.environ.get(mcptools.KEY_ENV)) or None
+        token = token or (None if key else os.environ.get(mcptools.TOKEN_ENV)) or None
+        try:
+            return mcptools.RemoteMCP(mcptools.endpoint(args.url), key=key, token=token,
+                                      insecure_http=True if getattr(args, "insecure_http", False) else None)
+        except mcptools.MCPTransportError as e:
+            raise CLIError(e.code, e.message, e.hint) from None
+    app = _load_app(args.target)
+    local = LocalApp(app)
+    try:
+        principal = local.principal(key=args.key, token=token, scopes=args.scopes)
+    except IdentityError as e:
+        local.close()
+        raise CLIError("WC603", e.message) from None
+    return mcptools.LocalMCP(local, principal)
+
+
+def _cmd_mcp_rpc(args: argparse.Namespace) -> int:
+    from . import mcptools
+
+    channel = _mcp_channel(args)
+    try:
+        def every(method: str, key: str) -> list:
+            items, cursor = [], None
+            while True:
+                answer = channel.rpc(method, {"cursor": cursor} if cursor else {})
+                if "error" in answer:
+                    return items
+                items += answer["result"].get(key, [])
+                cursor = answer["result"].get("nextCursor")
+                if not cursor:
+                    return items
+
+        if args.mcp_command == "list":
+            print(json.dumps({"tools": every("tools/list", "tools"),
+                              "resources": every("resources/list", "resources"),
+                              "resourceTemplates": every("resources/templates/list", "resourceTemplates"),
+                              "prompts": every("prompts/list", "prompts")}, indent=2))
+            return 0
+        if args.mcp_command == "call":
+            arguments = _json_arguments(args.args, args.input)
+            answer = channel.rpc("tools/call", {"name": args.tool, "arguments": arguments}, progress=args.progress,
+                                 on_progress=(lambda n: print(json.dumps(n["params"]), file=sys.stderr))
+                                 if args.progress else None)
+        elif args.mcp_command == "read":
+            answer = channel.rpc("resources/read", {"uri": args.uri})
+        else:
+            answer = channel.rpc("prompts/get", {"name": args.name, "arguments": _json_arguments(args.args, None)})
+        print(json.dumps(answer.get("result", answer), indent=2))
+        failed = "error" in answer or bool(answer.get("result", {}).get("isError"))
+        return 1 if failed else 0
+    except mcptools.MCPTransportError as e:
+        raise CLIError(e.code, e.message, e.hint) from None
+    finally:
+        channel.close()
+
+
+def _json_arguments(inline: str | None, source: str | None) -> dict:
+    if source is not None:
+        try:
+            text = sys.stdin.read() if source == "-" else Path(source).read_text(encoding="utf-8")
+        except OSError as e:
+            raise CLIError("WC107", f"cannot read {source}: {e}") from None
+    else:
+        text = inline or "{}"
+    try:
+        value = json.loads(text)
+    except ValueError as e:
+        raise CLIError("WC110", f"the arguments are not JSON: {e}") from None
+    if not isinstance(value, dict):
+        raise CLIError("WC110", "the arguments must be a JSON object")
+    return value
+
+
+def _looks_like_target(word: str) -> bool:
+    module = word.partition(":")[0]
+    return word.endswith(".py") or (":" in word and bool(module)) or Path(module + ".py").is_file()
+
+
+def _cmd_agent_cli(args: argparse.Namespace) -> int:
+    """`webcortex cli [target] ...` and `webcortex agents-md [target]`: the
+    agent CLI of an app, with no code of its own (see agentcli.py)."""
+    from . import agentcli
+
+    if args.command == "agents-md":
+        target, argv = args.target, ["agents-md", *(["--write"] if args.write else []), "--file", args.file]
+    else:
+        argv = list(args.argv)
+        target = argv.pop(0) if argv and _looks_like_target(argv[0]) else DEFAULT_MODULE
+    _load_dotenv()
+    remote = "--url" in argv or any(a.startswith("--url=") for a in argv) or bool(os.environ.get("WEBCORTEX_URL"))
+    app = None
+    if not (remote and not Path(target.partition(":")[0]).exists() and target == DEFAULT_MODULE):
+        try:
+            app = _load_app(target)
+        except CLIError as e:
+            json_mode = "--json" in argv or not sys.stdout.isatty()
+            agentcli._report({"code": e.code, "message": e.message, "hint": e.hint}, json_mode)
+            return 8
+    from .mcptools import serve_target
+
+    shown, cwd = serve_target(target)
+    stdio = ["webcortex", "mcp", "serve", shown, "--stdio"]
+    if cwd and shown == target:  # a module that imports only from this directory
+        stdio += ["--cwd", cwd]
+    prog = "webcortex cli" + ("" if target == DEFAULT_MODULE else f" {target}")
+    return agentcli.main(app, argv, prog=prog, stdio_argv=stdio)
+
+
 def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     if args.command == "new":
         return _cmd_new(args)
+
+    if args.command == "mcp":
+        return _cmd_mcp(args)
+
+    if args.command in ("cli", "agents-md"):
+        code = _cmd_agent_cli(args)
+        if getattr(args, "_process_entry", False):
+            from .agentcli import seal_stdout
+
+            seal_stdout()  # until exit (review round 3, J5)
+        return code
 
     if args.command == "explain":
         return _cmd_explain(args)
@@ -842,8 +1222,28 @@ def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             table = route_table(app)
         except ValueError as e:
             raise _boot_failure(app, str(e)) from None
-        print(json.dumps({**report, "route_table": table, "security": app.security_report()}, indent=2))
-        return 0
+        from .lint import lint_app
+
+        lints = lint_app(app)
+        print(json.dumps({**report, "route_table": table, "security": app.security_report(),
+                          "security_lints": lints}, indent=2))
+        problems = (report.get("agent_surface") or {}).get("problems") or []
+        for p in problems:
+            if p["level"] in ("error", "warn"):
+                print(f"{p['level']}: [{p['id']}] {p['message']}. {p['hint']}", file=sys.stderr)
+        # 2.11: the guard's lints over the files that hold tools (WC740-WC753).
+        for level, items in (("error", lints["problems"]), ("warn", lints["warnings"])):
+            for item in items:
+                where = f"{item['file']}:{item['line']}: " if item.get("file") else ""
+                print(f"{level}: [{item['code']}] {where}{item['message']}. {item.get('hint') or ''}".rstrip(),
+                      file=sys.stderr)
+        for item in lints["allowed"]:
+            print(f"allowed: [{item['code']}] {item.get('file')}:{item.get('line')}: {item.get('reason') or ''}",
+                  file=sys.stderr)
+        if lints.get("note"):
+            print(f"note: {lints['note']}", file=sys.stderr)
+        # An error in what MCP and the agent CLI would show fails the check; so does a lint problem.
+        return 1 if any(p["level"] == "error" for p in problems) or lints["problems"] else 0
 
     if args.command == "openapi":
         print(json.dumps(app.openapi(), indent=2))
@@ -890,13 +1290,15 @@ def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "mcp-config":
-        key = os.environ.get("WEBCORTEX_API_KEY")
-        cfg = mcp_config(app, key)
+        # `mcp config --http`, in its 2.10 shape. 2.11: the key itself is
+        # printed only with --show-secrets; otherwise a reference to it.
+        key = os.environ.get("WEBCORTEX_API_KEY") if args.show_secrets else None
+        cfg = mcp_config(app, key or "${WEBCORTEX_API_KEY}")
         name = next(iter(cfg["mcpServers"]))
         url = cfg["mcpServers"][name]["url"]
         print(json.dumps(cfg, indent=2))
         print(f"\n# Claude Code:\n{claude_mcp_add_command(name, url, key)}")
-        if not key:
+        if args.show_secrets and not key:
             print("# (set WEBCORTEX_API_KEY to fill the header in)", file=sys.stderr)
         return 0
 

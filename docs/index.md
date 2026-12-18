@@ -153,7 +153,7 @@ compacted, context is declared and capped, and a ledger says what was spent
 by whom on what.
 
 ```python
-app.models(default="claude-opus-5", fast="ollama/qwen3.5:9b")
+app.models(default="claude-opus-5-5", fast="ollama/qwen3.5:9b")
 app.agent("assistant", context=["policy"], memory="notes",
           tool_result_limit=8_000, context_window=60_000)
 ```
@@ -189,13 +189,13 @@ $ webcortex eval --replay       # …and replay them in CI: no key, no tokens, r
 ## Status
 
 !!! warning "Young"
-    v2.10.0, on PyPI as `web-cortex-framework`. Working and tested, but young.
+    v2.11.0, on PyPI as `web-cortex-framework`. Working and tested, but young.
     Read [Deployment](deployment.md#is-it-production-ready) for an honest
     assessment of what it is and is not ready for.
 
-**Verified:** 1,442 tests (369 Rust, including 28 property tests, and 1,073
-Python, including a 54-test adversarial suite, property and mutation-killing
-tests, and offline end-to-end suites that drive the whole agent stack over
+**Verified:** 1,573 tests (382 Rust, including 29 property tests, and 1,191
+Python, including a 54-test adversarial suite, property, differential and
+mutation-killing tests, and offline end-to-end suites that drive the whole agent stack over
 HTTP). Clippy clean. `cargo audit` clean. CI builds wheels for Linux
 (x86_64/aarch64), macOS (arm64/x86_64), and Windows across Python 3.12, 3.13,
 3.14 and free-threaded 3.14 (`3.14t`).

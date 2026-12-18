@@ -544,7 +544,9 @@ class _FakeResponse:
 
 
 def _capture_urlopen(monkeypatch, *, raise_exc=None, body=b'{"was_halted": true}'):
-    import urllib.request as _ur
+    # The control plane's requests go through webcortex._http.urlopen, which
+    # never follows a redirect (2.11.0).
+    import webcortex._http as _ur
     seen = []
 
     def fake(req, timeout=None):

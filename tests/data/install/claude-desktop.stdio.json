@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "acme": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "acme-tools==1.2.0",
+        "acme",
+        "mcp",
+        "serve",
+        "--env-file",
+        "/home/dev/.config/acme/acme.env"
+      ]
+    }
+  }
+}

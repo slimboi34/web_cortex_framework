@@ -6,18 +6,27 @@
 //! free-threaded interpreter workers and calls back into [`Completer`].
 
 mod behaviour;
+mod bind;
+mod coerce;
+mod dispatch;
+mod encode;
+mod jsonparse;
+mod local;
+mod pool;
+mod pyjson;
+mod request;
 
-use behaviour::{BehaviourContext, BehaviourHalted, json_to_py, py_to_json};
+use behaviour::{BehaviourContext, BehaviourHalted, py_to_json};
 use webcortex_core::{App, Manifest, WebCortexRequest, WebCortexResponse, PyBridge};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict};
+
 use std::sync::{Arc, Mutex};
 
 /// Handed to Python with each dispatched request. Calling it exactly once
 /// resolves the pending Rust future.
-#[pyclass]
-struct Completer {
+#[pyclass(frozen)]
+pub(crate) struct Completer {
     tx: Mutex<Option<tokio::sync::oneshot::Sender<Result<WebCortexResponse, String>>>>,
 }
 
@@ -32,29 +41,7 @@ impl Completer {
         content_type: String,
         headers: Option<Vec<(String, String)>>,
     ) -> PyResult<()> {
-        // Checked here as well as in `_bridge._encode`, because anything that
-        // reaches the HTTP layer invalid becomes a bare-text 500 with no code
-        // and no clue which handler produced it. Refusing here raises in the
-        // Python caller, which then fails the request with the reason.
-        if !(100..=599).contains(&status) {
-            return Err(PyValueError::new_err(format!(
-                "invalid HTTP status {status}: a response status is from 100 to 599"
-            )));
-        }
-        let mut hs = vec![("content-type".to_string(), content_type)];
-        if let Some(extra) = headers {
-            hs.extend(extra);
-        }
-        for (name, value) in &hs {
-            if let Some(problem) = header_problem(name, value) {
-                return Err(PyValueError::new_err(format!("response header {name:?}: {problem}")));
-            }
-        }
-        self.send(Ok(WebCortexResponse {
-            status,
-            headers: hs,
-            body: bytes::Bytes::copy_from_slice(body),
-        }))
+        self.send_response(status, bytes::Bytes::copy_from_slice(body), content_type, headers.unwrap_or_default())
     }
 
     /// Deliver a handler failure. The message reaches the client as a 500 and
@@ -78,8 +65,14 @@ impl Completer {
 /// The emergency stop, handed to Python with each actuator call so the
 /// dispatcher can check it as the handler starts rather than when it queued.
 #[pyclass]
-struct ActuatorGate {
+pub(crate) struct ActuatorGate {
     gate: webcortex_core::bridge::HaltGate,
+}
+
+impl ActuatorGate {
+    pub(crate) fn new(gate: webcortex_core::bridge::HaltGate) -> Self {
+        ActuatorGate { gate }
+    }
 }
 
 #[pymethods]
@@ -105,6 +98,38 @@ fn header_problem(name: &str, value: &str) -> Option<&'static str> {
 }
 
 impl Completer {
+    pub(crate) fn new(tx: tokio::sync::oneshot::Sender<Result<WebCortexResponse, String>>) -> Self {
+        Completer { tx: Mutex::new(Some(tx)) }
+    }
+
+    /// `complete`, for callers that already hold Rust values (`_core.deliver`).
+    pub(crate) fn send_response(
+        &self,
+        status: u16,
+        body: bytes::Bytes,
+        content_type: String,
+        headers: Vec<(String, String)>,
+    ) -> PyResult<()> {
+        // Checked here as well as in `_bridge._encode`, because anything that
+        // reaches the HTTP layer invalid becomes a bare-text 500 with no code
+        // and no clue which handler produced it. Refusing here raises in the
+        // Python caller, which then fails the request with the reason.
+        if !(100..=599).contains(&status) {
+            return Err(PyValueError::new_err(format!(
+                "invalid HTTP status {status}: a response status is from 100 to 599"
+            )));
+        }
+        let mut hs = Vec::with_capacity(headers.len() + 1);
+        hs.push(("content-type".to_string(), content_type));
+        hs.extend(headers);
+        for (name, value) in &hs {
+            if let Some(problem) = header_problem(name, value) {
+                return Err(PyValueError::new_err(format!("response header {name:?}: {problem}")));
+            }
+        }
+        self.send(Ok(WebCortexResponse { status, headers: hs, body }))
+    }
+
     fn send(&self, value: Result<WebCortexResponse, String>) -> PyResult<()> {
         let mut guard = self
             .tx
@@ -124,13 +149,173 @@ impl Completer {
     }
 }
 
-/// Bridges [`PyBridge`] onto the Python-side dispatcher object.
+/// One interpreter thread state per runtime thread, kept for the thread's life.
+///
+/// `Python::attach` on a thread that has no thread state creates one, and the
+/// matching release destroys it again. Each tokio thread used to pay that on
+/// every request it handed to Python: about 3 µs on a GIL build, and on
+/// free-threaded 3.14t most of the cost of a Python route (2.9.1 served a
+/// small-dict route at 6.5k req/s there against 47.7k on the GIL build).
+/// Creating the state once when the thread starts and leaving it detached makes
+/// each later attach a resume instead.
+mod thread_state {
+    use pyo3::ffi;
+    use std::cell::Cell;
+
+    thread_local! {
+        static KEPT: Cell<*mut ffi::PyThreadState> = const { Cell::new(std::ptr::null_mut()) };
+    }
+
+    pub(crate) fn finalizing() -> bool {
+        // SAFETY (both FFI branches): the functions only read interpreter-global state.
+        #[cfg(Py_3_13)]
+        return unsafe { ffi::Py_IsFinalizing() } != 0;
+        #[cfg(all(not(Py_3_13), not(windows)))]
+        {
+            unsafe extern "C" {
+                fn _Py_IsFinalizing() -> std::ffi::c_int;
+            }
+            unsafe { _Py_IsFinalizing() != 0 }
+        }
+        // python312.dll does not export `_Py_IsFinalizing` (the public
+        // `Py_IsFinalizing` arrived in 3.13), so on Windows 3.12 an `atexit`
+        // hook sets this flag: it runs just before finalization starts, which
+        // is the safe side for "do not attach again".
+        #[cfg(all(not(Py_3_13), windows))]
+        {
+            EXITING.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+
+    #[cfg(all(not(Py_3_13), windows))]
+    pub(crate) static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Registered with `atexit` on Windows 3.12 (see [`finalizing`]).
+    #[cfg(all(not(Py_3_13), windows))]
+    #[pyo3::pyfunction]
+    pub(crate) fn _mark_exiting() {
+        EXITING.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// `on_thread_start`: create this thread's state, then detach from it.
+    pub(crate) fn keep() {
+        // SAFETY: a runtime thread starts detached, so `PyGILState_Ensure`
+        // creates a fresh state and attaches it; `PyEval_SaveThread` detaches
+        // again and leaves the gilstate counter at one, which is what keeps the
+        // state alive across later attach/release pairs on this thread.
+        unsafe {
+            if ffi::Py_IsInitialized() == 0 || finalizing() {
+                return;
+            }
+            let _ = ffi::PyGILState_Ensure();
+            KEPT.with(|kept| kept.set(ffi::PyEval_SaveThread()));
+        }
+    }
+
+    /// `on_thread_stop`: delete the state, so a runtime thread that exits (an
+    /// idle blocking-pool thread, or every thread when the runtime is dropped)
+    /// does not leave it behind. Left in place once the interpreter is
+    /// finalizing, when attaching is no longer possible.
+    pub(crate) fn release() {
+        let tstate = KEPT.with(|kept| kept.replace(std::ptr::null_mut()));
+        if tstate.is_null() {
+            return;
+        }
+        // SAFETY: `tstate` is this thread's own state from `keep`, currently
+        // detached. Re-attaching it and releasing the gilstate counter `keep`
+        // took drops the counter to zero, which clears and deletes the state.
+        unsafe {
+            if ffi::Py_IsInitialized() == 0 || finalizing() {
+                return;
+            }
+            ffi::PyEval_RestoreThread(tstate);
+            ffi::PyGILState_Release(ffi::PyGILState_STATE::PyGILState_UNLOCKED);
+        }
+    }
+}
+
+/// The multi-threaded runtime `serve` and `eval_call` run on: every thread
+/// keeps one interpreter thread state (see [`thread_state`]).
+fn python_runtime() -> PyResult<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .on_thread_start(thread_state::keep)
+        .on_thread_stop(thread_state::release)
+        .build()
+        .map_err(|e| PyRuntimeError::new_err(format!("tokio runtime: {e}")))
+}
+
+/// Bridges [`PyBridge`] onto the native dispatcher (`dispatch.rs`), which the
+/// Python `Dispatcher` holds as `_native`. Nothing here attaches to the
+/// interpreter in steady state: requests and behaviour runs are queued for
+/// pool threads, which do all the Python work.
 struct PythonBridge {
-    dispatcher: Py<PyAny>,
+    dispatch: Arc<dispatch::Shared>,
     workers: usize,
 }
 
+/// A reply still to come from a Python handler, holding the agent-surface
+/// call's tool slot (decision D3): if the caller stops waiting (its timeout),
+/// the wait moves to a task that keeps the slot until the handler answers, since
+/// a Python thread cannot be stopped and `max_concurrent` must bound running code.
+struct Pending<T: Send + 'static> {
+    rx: Option<tokio::sync::oneshot::Receiver<T>>,
+    hold: Option<Arc<webcortex_core::surface::SlotHold>>,
+    code: fn(&T) -> Option<String>,
+}
+
+impl<T: Send + 'static> Pending<T> {
+    fn new(rx: tokio::sync::oneshot::Receiver<T>, code: fn(&T) -> Option<String>) -> Self {
+        Pending { rx: Some(rx), hold: webcortex_core::surface::current_hold(), code }
+    }
+
+    async fn wait(mut self) -> Result<T, tokio::sync::oneshot::error::RecvError> {
+        let result = match self.rx.as_mut() {
+            Some(rx) => rx.await,
+            None => unreachable!("waited once"),
+        };
+        self.rx = None; // answered: nothing left to hold for
+        result
+    }
+}
+
+impl<T: Send + 'static> Drop for Pending<T> {
+    fn drop(&mut self) {
+        let (Some(rx), Some(hold)) = (self.rx.take(), self.hold.take()) else { return };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let code = self.code;
+            rt.spawn(async move {
+                if let Ok(value) = rx.await {
+                    hold.finished(code(&value));
+                }
+                drop(hold);
+            });
+        }
+    }
+}
+
+fn reply_code(r: &Result<WebCortexResponse, String>) -> Option<String> {
+    match r {
+        Ok(res) if res.status < 400 => None,
+        Ok(res) => Some(res.error_code().unwrap_or_else(|| format!("HTTP {}", res.status))),
+        Err(_) => Some("WC002".into()),
+    }
+}
+
+fn value_code(r: &Result<serde_json::Value, String>) -> Option<String> {
+    r.as_ref().err().map(|_| "WC002".to_string())
+}
+
 impl PythonBridge {
+    /// For `serve` and `eval_call`: the dispatcher must be `_bridge.Dispatcher`.
+    fn new(dispatcher: &Bound<'_, PyAny>, workers: usize) -> PyResult<Self> {
+        let native = dispatcher
+            .getattr("_native")
+            .and_then(|n| n.cast_into::<dispatch::NativeDispatcher>().map_err(PyErr::from))
+            .map_err(|_| PyValueError::new_err("the dispatcher must be a webcortex._bridge.Dispatcher"))?;
+        Ok(PythonBridge { dispatch: native.get().shared.clone(), workers })
+    }
+
     fn submit<'a>(
         &'a self,
         handler: u32,
@@ -138,27 +323,10 @@ impl PythonBridge {
         gate: Option<webcortex_core::bridge::HaltGate>,
     ) -> futures::future::BoxFuture<'a, Result<WebCortexResponse, String>> {
         let (tx, rx) = tokio::sync::oneshot::channel();
-
-        let submitted = Python::attach(|py| -> PyResult<()> {
-            let completer = Py::new(
-                py,
-                Completer {
-                    tx: Mutex::new(Some(tx)),
-                },
-            )?;
-            let request = request_to_py(py, &req)?;
-            let gate = gate.map(|gate| Py::new(py, ActuatorGate { gate })).transpose()?;
-            self.dispatcher
-                .bind(py)
-                .call_method1("submit", (handler, request, completer, gate))?;
-            Ok(())
-        });
-
+        dispatch::submit_http(&self.dispatch, handler as usize, req, gate, tx);
+        let pending = Pending::new(rx, reply_code);
         Box::pin(async move {
-            if let Err(e) = submitted {
-                return Err(format!("failed to submit request to Python: {e}"));
-            }
-            match rx.await {
+            match pending.wait().await {
                 Ok(result) => result,
                 Err(_) => Err("Python handler dropped the request without responding".to_string()),
             }
@@ -207,49 +375,44 @@ impl PyBridge for PythonBridge {
             app.manifest.server.agent_timeout_secs.max(app.manifest.server.request_timeout_secs).max(1),
         );
         let (waiting, caller) = tokio::sync::watch::channel(());
-
-        let submitted = Python::attach(|py| -> PyResult<()> {
-            let ctx = BehaviourContext::new(
-                app.clone(),
-                handle,
-                principal,
-                app.provider().clone(),
-                uuid::Uuid::new_v4().to_string(),
-                def.name.clone(),
-                def.tools.clone(),
-                def.context.clone(),
-                def.max_steps,
-                def.token_budget,
-                def.model.clone(),
-                def.max_tokens,
-                def.temperature,
-                def.reasoning.clone(),
-                depth,
-                budget,
-                input.clone(),
-                def.options.clone(),
-                trace,
-                limit,
-                caller,
-            );
-            let completer = Py::new(
-                py,
-                ValueCompleter { tx: Mutex::new(Some(tx)) },
-            )?;
-            let py_input = json_to_py(py, &input)?;
-            self.dispatcher.bind(py).call_method1(
-                "submit_behaviour",
-                (def.handler, Py::new(py, ctx)?, py_input, completer),
-            )?;
-            Ok(())
-        });
+        // The context is plain Rust; it becomes a Python object on the
+        // behaviour thread.
+        let ctx = BehaviourContext::new(
+            app.clone(),
+            handle,
+            principal,
+            app.provider().clone(),
+            uuid::Uuid::new_v4().to_string(),
+            def.name.clone(),
+            def.tools.clone(),
+            def.context.clone(),
+            def.max_steps,
+            def.token_budget,
+            def.model.clone(),
+            def.max_tokens,
+            def.temperature,
+            def.reasoning.clone(),
+            depth,
+            budget,
+            input.clone(),
+            def.options.clone(),
+            trace,
+            limit,
+            caller,
+        )
+        // A run started at the edge of a surface call (depth 1: the
+        // behaviour's own calls are one deeper than its route) reports
+        // `ctx.progress` to the caller that asked; nested runs never do.
+        .with_progress(if depth == 1 { webcortex_core::surface::current_progress() } else { None });
+        // Admitted here, without attaching: past the cap it is refused at once
+        // with the WC215 text the Python dispatcher made.
+        let admitted = dispatch::submit_behaviour(&self.dispatch, def.handler as usize, ctx, input, tx);
+        let pending = Pending::new(rx, value_code);
 
         Box::pin(async move {
             let _waiting = waiting;
-            if let Err(e) = submitted {
-                return Err(format!("failed to submit behaviour to Python: {e}"));
-            }
-            match rx.await {
+            admitted?;
+            match pending.wait().await {
                 Ok(result) => result,
                 Err(_) => Err("behaviour dropped without producing a result".to_string()),
             }
@@ -263,7 +426,7 @@ impl PyBridge for PythonBridge {
 
 /// Resolves a behaviour run with a JSON value rather than an HTTP response.
 #[pyclass]
-struct ValueCompleter {
+pub(crate) struct ValueCompleter {
     tx: Mutex<Option<tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>>>,
 }
 
@@ -280,6 +443,10 @@ impl ValueCompleter {
 }
 
 impl ValueCompleter {
+    pub(crate) fn new(tx: tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>) -> Self {
+        ValueCompleter { tx: Mutex::new(Some(tx)) }
+    }
+
     fn send(&self, value: Result<serde_json::Value, String>) -> PyResult<()> {
         let mut guard = self
             .tx
@@ -295,43 +462,37 @@ impl ValueCompleter {
     }
 }
 
-fn request_to_py<'py>(py: Python<'py>, req: &WebCortexRequest) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
-    d.set_item("method", &req.method)?;
-    d.set_item("path", &req.path)?;
+/// Wait, at most `timeout_ms`, for log lines already produced to be written
+/// (the writer thread is a daemon; Python calls this at exit).
+#[pyfunction]
+#[pyo3(signature = (timeout_ms = 1000))]
+fn flush_logs(py: Python<'_>, timeout_ms: u64) {
+    py.detach(|| webcortex_core::logpipe::flush(std::time::Duration::from_millis(timeout_ms)));
+}
 
-    let params = PyDict::new(py);
-    for (k, v) in &req.path_params {
-        params.set_item(k, v)?;
+/// The process-wide refusal budget (logpipe): `None` to suppress a line of
+/// `kind`, else how many of its kind were suppressed since the last one.
+#[pyfunction]
+fn log_refusal(kind: &str) -> Option<u64> {
+    webcortex_core::logpipe::refusal(kind)
+}
+
+/// Register a secret value with the runtime's result hygiene, process-wide: Python calls it
+/// when a secret is loaded or reloaded (a rotated `NAME_FILE`), so results stop showing it.
+#[pyfunction]
+fn register_secret(name: &str, value: &str) {
+    webcortex_core::hygiene::register(name, value);
+}
+
+/// Hand `text` (one or more lines) to the stderr writer thread; never waits.
+#[pyfunction]
+fn log_line(text: &str) {
+    use std::io::Write as _;
+    let mut line = text.to_string();
+    if !line.ends_with('\n') {
+        line.push('\n');
     }
-    d.set_item("path_params", params)?;
-
-    let query = PyDict::new(py);
-    for (k, v) in &req.query {
-        query.set_item(k, v)?;
-    }
-    d.set_item("query", query)?;
-    // Every pair, repeats included, for `Request.query_list` and list-typed params.
-    let pairs: Vec<(&str, &str)> = req.query_pairs();
-    d.set_item("query_all", pairs)?;
-
-    let headers = PyDict::new(py);
-    for (k, v) in &req.headers {
-        headers.set_item(k, v)?;
-    }
-    d.set_item("headers", headers)?;
-
-    d.set_item("body", PyBytes::new(py, &req.body))?;
-
-    // The authenticated caller, so a handler can make its own decisions without
-    // re-deriving identity from headers.
-    let user = PyDict::new(py);
-    user.set_item("id", &req.principal.id)?;
-    user.set_item("authenticated", !req.principal.is_anonymous())?;
-    user.set_item("scopes", req.principal.scopes.clone())?;
-    d.set_item("user", user)?;
-    d.set_item("scopes", req.principal.scopes.clone())?;
-    Ok(d)
+    let _ = webcortex_core::logpipe::LineSender::stderr().write(line.as_bytes());
 }
 
 /// Build the app and serve forever. Blocks the calling thread with the GIL
@@ -344,13 +505,10 @@ fn serve(py: Python<'_>, manifest_json: &str, dispatcher: Py<PyAny>, workers: us
 
     webcortex_core::init_tracing("info");
 
-    let bridge = Arc::new(PythonBridge { dispatcher, workers });
+    let bridge = Arc::new(PythonBridge::new(dispatcher.bind(py), workers)?);
 
     py.detach(|| {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| PyRuntimeError::new_err(format!("tokio runtime: {e}")))?;
+        let rt = python_runtime()?;
 
         rt.block_on(async move {
             let app = App::build(manifest, bridge)
@@ -391,7 +549,8 @@ fn inspect_manifest(manifest_json: &str) -> PyResult<String> {
         "behaviours": manifest.behaviours.iter().map(|b| &b.name).collect::<Vec<_>>(),
         "flows": manifest.flows.iter().map(|f| &f.name).collect::<Vec<_>>(),
         "contexts": manifest.contexts.iter().map(|c| &c.name).collect::<Vec<_>>(),
-
+        // What MCP and the agent CLI would show, and what to fix first.
+        "agent_surface": webcortex_core::surface::problems(&manifest),
     });
     Ok(report.to_string())
 }
@@ -467,6 +626,8 @@ fn ask_model(
                 tools: Vec::new(),
                 max_steps: Some(1),
                 token_budget: None,
+                max_tool_calls: None,
+                max_seconds: None,
                 scopes: Vec::new(),
                 temperature: None,
                 reasoning: None,
@@ -477,8 +638,9 @@ fn ask_model(
                 policy: Default::default(),
                 options: Default::default(),
                 output_schema: None,
+                betas: Vec::new(),
             };
-            let conversation = Conversation {
+            let mut conversation = Conversation {
                 messages: vec![Message { role: "user".into(), content: serde_json::json!(prompt) }],
             };
             let tools: Vec<ToolSpec> = match &schema {
@@ -489,21 +651,38 @@ fn ask_model(
                 }],
                 None => Vec::new(),
             };
-            let req = CompletionRequest {
-                agent: &def,
-                conversation: &conversation,
-                tools: &tools,
-                force_tool: schema.as_ref().map(|_| "respond"),
-                system_suffix: "",
+            let ask = |conversation: &Conversation| {
+                let conversation = conversation.clone();
+                let (def, tools, registry, forced) = (&def, &tools, &registry, schema.as_ref().map(|_| "respond"));
+                async move {
+                    let req = CompletionRequest { agent: def, conversation: &conversation, tools, force_tool: forced, system_suffix: "" };
+                    let res = registry.complete(&req).await.map_err(PyRuntimeError::new_err)?;
+                    match res.refusal_error() {
+                        Some(e) => Err(PyRuntimeError::new_err(e)),
+                        None => Ok(res),
+                    }
+                }
             };
-            let res = registry.complete(&req).await.map_err(PyRuntimeError::new_err)?;
+            let mut res = ask(&conversation).await?;
+            // A model that refuses a forced tool_choice was asked to call
+            // `respond`; answered in text, it is asked once more (WC329 after).
+            if schema.is_some() && res.skipped_unforced("respond") {
+                conversation.messages.extend(webcortex_core::agent::correction_turns(
+                    &res,
+                    &webcortex_core::agent::provider::call_the_tool_now("respond"),
+                ));
+                res = ask(&conversation).await?;
+                if res.skipped_unforced("respond") {
+                    return Err(PyRuntimeError::new_err(webcortex_core::agent::provider::not_called_message("respond", &res.model)));
+                }
+            }
             if schema.is_some() {
                 let value = res
                     .tool_calls
                     .iter()
                     .find(|c| c.name == "respond")
                     .map(|c| c.arguments.clone())
-                    .or_else(|| webcortex_core::agent::recover_json(&res.text))
+                    .or_else(|| if res.unforced { None } else { webcortex_core::agent::recover_json(&res.text) })
                     .ok_or_else(|| PyRuntimeError::new_err(format!(
                         "model did not return structured output; it said: {}", res.text
                     )))?;
@@ -568,13 +747,10 @@ fn eval_call(
 
     // Quiet by default: an eval run prints a report, not a server log.
     webcortex_core::init_tracing("error");
-    let bridge = Arc::new(PythonBridge { dispatcher, workers });
+    let bridge = Arc::new(PythonBridge::new(dispatcher.bind(py), workers)?);
 
     py.detach(|| {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| PyRuntimeError::new_err(format!("tokio runtime: {e}")))?;
+        let rt = python_runtime()?;
         rt.block_on(async move {
             // Prefixed as `check` and `run` prefix it, so the eval reports
             // WC101 for an app that cannot boot (through 2.9.0 it was WC001,
@@ -660,11 +836,28 @@ fn diagnose_models(manifest_json: &str, models: Vec<String>) -> PyResult<String>
 // what lets CPython 3.13+/3.14 skip re-enabling the GIL when it is imported.
 #[pymodule(gil_used = false)]
 fn _core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    #[cfg(all(not(Py_3_13), windows))]
+    py.import("atexit")?.call_method1("register", (wrap_pyfunction!(thread_state::_mark_exiting, m)?,))?;
     m.add_class::<Completer>()?;
     m.add_class::<ValueCompleter>()?;
     m.add_class::<BehaviourContext>()?;
+    m.add_class::<pool::Pool>()?;
+    m.add_class::<local::LocalApp>()?;
+    m.add_class::<request::Request>()?;
+    m.add_function(wrap_pyfunction!(request::_native_request, m)?)?;
+    m.add_class::<bind::Binder>()?;
+    m.add_class::<dispatch::NativeDispatcher>()?;
+    m.add_function(wrap_pyfunction!(dispatch::_runtime_attaches, m)?)?;
+    m.add_function(wrap_pyfunction!(coerce::coerce_planned, m)?)?;
     m.add("BehaviourHalted", py.get_type::<BehaviourHalted>())?;
+    m.add_function(wrap_pyfunction!(encode::encode_response, m)?)?;
+    m.add_function(wrap_pyfunction!(encode::deliver, m)?)?;
+    m.add("ENCODER_MAX_DEPTH", encode::MAX_DEPTH)?;
     m.add_function(wrap_pyfunction!(serve, m)?)?;
+    m.add_function(wrap_pyfunction!(flush_logs, m)?)?;
+    m.add_function(wrap_pyfunction!(log_refusal, m)?)?;
+    m.add_function(wrap_pyfunction!(log_line, m)?)?;
+    m.add_function(wrap_pyfunction!(register_secret, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_manifest, m)?)?;
     m.add_function(wrap_pyfunction!(openapi_for, m)?)?;
     m.add_function(wrap_pyfunction!(typescript_client, m)?)?;

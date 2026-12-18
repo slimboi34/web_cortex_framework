@@ -31,13 +31,17 @@ def app_with_auth() -> WebCortex:
     return app
 
 
-def test_api_keys_are_referenced_by_env_var_never_embedded():
+def test_api_keys_are_referenced_by_env_var_never_embedded(monkeypatch):
+    monkeypatch.setenv("ADMIN_KEY", "planted-admin-value-0123456789")
+    monkeypatch.setenv("READER_KEY", "planted-reader-value-0123456789")
     app = app_with_auth()
     manifest = app.manifest()
     serialized = json.dumps(manifest)
     assert "ADMIN_KEY" in manifest["auth"]["api_keys"]
-    # The manifest is logged, diffed, and handed to agents. It must be safe.
-    assert "secret" not in serialized.lower() or "WEBCORTEX" in serialized
+    # The manifest is logged, diffed, and handed to agents. It must be safe:
+    # names only (2.11 adds a "secrets" list, of names), never a value.
+    assert "planted-" not in serialized
+    assert manifest["secrets"] == [] and manifest["capabilities"]["secrets"] == []
 
 
 def test_resource_splits_read_and_write_authorization():

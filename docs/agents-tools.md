@@ -40,22 +40,20 @@ Nothing was written twice, so nothing can drift.
 
 ## Connecting a client
 
-The MCP endpoint speaks Streamable HTTP JSON-RPC at
-`/_webcortex/mcp` and implements `initialize`, `tools/list`, `tools/call`,
-`ping`, batching (at most 32 messages per batch), and notifications.
+The MCP endpoint speaks Streamable HTTP at `/_webcortex/mcp` (MCP 2026-07-28, and the
+`initialize` handshake of 2025-11-25 and older), and the same app is a stdio server with
+`webcortex mcp serve api.py --stdio`. Tools, resources, templates, prompts, progress and
+cancellation are covered in [MCP server](mcp.md); every tool is also an
+[agent CLI](agent-cli.md) command.
 
-=== "Claude Desktop / Claude Code"
+=== "Claude Code / Desktop / Cursor / Codex"
 
-    ```json
-    {
-      "mcpServers": {
-        "supportdesk": {
-          "url": "http://127.0.0.1:8000/_webcortex/mcp",
-          "headers": { "x-api-key": "wcx_..." }
-        }
-      }
-    }
+    ```console
+    $ webcortex mcp install api.py --client claude-code --stdio --yes   # .mcp.json
+    $ webcortex mcp config api.py --client codex                        # print, do not write
     ```
+
+    The key is referenced (`${WEBCORTEX_API_KEY:-}` and the like), never written into a file.
 
 === "curl"
 

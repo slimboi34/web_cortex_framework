@@ -7,7 +7,7 @@ build-backend = "maturin"
 # The split is for ergonomics, the same way djangorestframework imports as
 # `rest_framework`.
 name = "web-cortex-framework"
-version = "2.10.0"
+version = "2.11.0"
 description = "A Rust-cored Python web framework where every route is also an agent tool."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -36,7 +36,10 @@ Changelog = "https://github.com/slimboi34/web_cortex_framework/blob/main/CHANGEL
 Security = "https://github.com/slimboi34/web_cortex_framework/blob/main/SECURITY.md"
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "hypothesis>=6", "typing_extensions>=4.13"]
+dev = ["pytest>=8", "pytest-timeout>=2.3", "hypothesis>=6", "typing_extensions>=4.13"]
+# Test-only: the official MCP SDK client that tests/test_mcp_interop.py drives
+# the server with. Never a runtime dependency.
+interop = ["mcp>=2.0"]
 
 [project.scripts]
 webcortex = "webcortex.cli:main"

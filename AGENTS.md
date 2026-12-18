@@ -55,11 +55,15 @@ crates/webcortex-core/     Rust runtime: router, server, auth, db, mcp, openapi,
                            run traces and the OTLP exporter (trace.rs), the output
                            schema checker (schema.rs), cassettes (agent/replay.rs)
 crates/webcortex-py/       PyO3 bindings. Compiles to webcortex._core. The
-                           behaviour ctx lives in behaviour.rs
+                           behaviour ctx lives in behaviour.rs; the per-request
+                           bridge (2.10) in dispatch.rs, pool.rs, request.rs,
+                           jsonparse.rs, bind.rs, coerce.rs, encode.rs, pyjson.rs
+                           (§12, "The bridge")
 python/webcortex/          The Python package users import
   __init__.py                public exports + __version__
   app.py                     the WebCortex class — the whole declarative API
-  _bridge.py                 Request / Response / HTTPError / Dispatcher
+  _bridge.py                 Response / HTTPError / Dispatcher facade, and the
+                             Python rules the native bridge defers to
   schema.py                  type annotation → JSON Schema
   contextpack.py             `webcortex context`: the app described for a model
   errors.py                  the error catalogue, read from _core (never a second copy)
@@ -70,11 +74,14 @@ python/webcortex/          The Python package users import
 tests/                     pytest. test_swarms.py drives the 2.10 shapes
                            and app.swarm. test_pentest.py and test_security.py are
                            adversarial and should not be weakened to pass.
+                           oracles/bridge_2_9_1.py is the frozen 2.9.1 bridge
+                           that test_bridge_differential.py compares against
                            test_orchestration.py drives the whole agent stack
                            over HTTP against the offline fake provider
 docs/                      MkDocs site (built with --strict; see §10)
 examples/hello/            a complete app exercising every subsystem
 benchmarks/diagnostics/    the failure-reporting benchmark (2.4.0 vs current), RESULTS.md
+benchmarks/bridge/         the bridge benchmark protocol (runab.py's docstring)
 scout/                     a local-model reviewer for this repository (§13)
 ```
 
@@ -348,8 +355,9 @@ Already sensible without calling this. Call it to tune, not to enable.
   caller's scopes. `tests/test_pentest.py` proves this; do not regress it.
 - `expose_scopes` defaults to `scopes`, so an agent, behaviour or flow with
   neither is a public route.
-- The control plane, `/mcp` included, needs `webcortex:admin` once auth is
-  configured: a key handed to an MCP client is a full admin credential.
+- The control plane needs `webcortex:admin` once auth is configured, except
+  `/mcp`, which `webcortex:mcp` also reaches (and nothing else). Give an MCP
+  client a `webcortex:mcp` key, not an admin key (§9a).
 
 ---
 
@@ -390,7 +398,7 @@ U+2029 come out as `\uXXXX`, and it returns a safe string. **Never generate
 
 ```python
 app.models(**aliases)                      # e.g. default=..., fast=..., local="ollama/qwen3.5:9b"
-app.provider(name, *, base_url, kind="openai", api_key_env=None, options=None)
+app.provider(name, *, base_url, kind="openai", api_key_env=None, options=None, api_version=None)
 app.request_options(provider, /, **options)   # extra request-body fields per provider (§8c); provider is positional-only
 app.pricing(model, *, input_per_mtok, output_per_mtok,
             cache_read_per_mtok=0.0, cache_write_per_mtok=0.0)
@@ -405,9 +413,27 @@ wire formats exist — Anthropic Messages and OpenAI Chat Completions — and
 layer.** The spend ledger groups by the resolved name, so `fast` shows up as
 whatever it pointed at.
 
-`temperature` is sent only when an agent or behaviour sets it: Claude Opus 5,
-Opus 4.7/4.8 and Sonnet 5 reject sampling parameters with a 400. Nothing in the
-runtime sets one for you — compaction, flow routing and `evolve` included.
+`temperature` is sent only when an agent or behaviour sets it: Claude Opus 4.7
+and later, Sonnet 5 and later, Fable and Mythos reject sampling parameters with a
+400 (`provider::rejects_sampling`; `webcortex check` warns, `model.sampling_rejected`).
+Nothing in the runtime sets one for you — compaction, flow routing and `evolve` included.
+
+**Anthropic API version and betas (2.11).** `AnthropicProvider` sends
+`anthropic-version: 2023-06-01` (`ANTHROPIC_VERSION`). `2026-10-21` is opt-in
+(`WEBCORTEX_ANTHROPIC_VERSION`, or `api_version=` on a `kind="anthropic"` provider,
+`ProviderDef.api_version`), because it refuses `temperature`/`top_p`/`top_k` on every
+model; under it the provider refuses such a call before sending (`WC101`). An unusable
+env value makes every call through the built-in provider (`anthropic_error` in the
+registry) and through a declared one without its own `api_version` (`Unavailable`) fail
+with `WC101`. `AgentDef.betas` (`app.agent(betas=[...])`) is sent as `anthropic-beta`;
+each token is `[a-z0-9-]{1,64}` (`provider::beta_problem`, checked in Python, in
+`Manifest::validate` and before the header is set), an agent whose model another
+provider serves may not set any (`ModelsConfig::speaks_anthropic`), and betas join the
+cassette fingerprint only when set. Do not add per-beta logic: a beta is a header plus
+whatever body fields `options` carries (refusal fallback is
+`betas=["server-side-fallback-2026-07-01"], options={"fallbacks": "default"}`).
+`parse_anthropic` sums `usage.iterations` when present (every fallback/compaction
+attempt is billed).
 `max_tokens` (default 16,000) caps thinking and answer together.
 `reasoning` (`none` | `low` | `medium` | `high`, default unset) is sent as
 `reasoning_effort` on the OpenAI wire format only; `none` is what stops a
@@ -550,7 +576,7 @@ app.agent(name, *, model="default", system="", tools=(), handoffs=(), context=()
           expose_at=None, scopes=(), expose_scopes=None, temperature=None, reasoning=None,
           max_tokens=16_000, cache=True, context_window=None,
           tool_result_limit=16_384, compact_with=None, keep_recent=6,
-          max_images=4, tool=True, output=None, options=None) -> None
+          max_images=4, tool=True, output=None, options=None, betas=None) -> None
 ```
 
 `tools` names routes that were declared with `tool=True` — including other
@@ -841,6 +867,26 @@ dataclass, a `TypedDict` or a schema dict; its top-level type must be `"object"`
   conforming JSON (`recover_json`); failing that the model is corrected and the next call
   **forces** the tool (`force_final`). After `MAX_OUTPUT_REPAIRS` (2) corrections the run is
   `failed` with `WC318`;
+- **models that refuse forcing (2.11).** `provider::FORCED_TOOL_REFUSED_BY` (Opus 5.5,
+  Sonnet 5.5, Fable/Mythos 5.1/5.2) plus any model that answered a forced call with
+  `tool_choice: type "tool" and "any" are not supported` (`learned_unforceable`, process
+  lifetime, retried unforced at once). `AnthropicProvider::complete` sends those
+  `tool_choice: auto`, a second system block (after the cached one) telling the model to
+  call the tool, and `strict: true` on the forced tool when `strict_compatible(schema)`
+  (a conservative reading of the strict subset; a schema the API refuses under strict is
+  resent without it and remembered), and sets `ProviderResponse::unforced`. The
+  `CompletionRequest` is unchanged, so cassette fingerprints are too. Callers: a forced
+  step whose response `skipped_unforced(FINAL_TOOL)` fails the run with `WC329` (it was
+  already re-asked by the correction), and prose on such a step is never `recover_json`ed;
+  `ctx.ask` and a flow's `choose` re-ask once (`correction_turns` +
+  `provider::call_the_tool_now`) and then fail with `WC329`;
+- **refusals.** `stop_reason: "refusal"` → `StopReason::Refusal` + `ProviderResponse::refusal`
+  (category, explanation). The agent loop charges it, records a model step with `WC328`
+  and the category, keeps none of the refused output and fails the run; compaction, `ctx.ask`
+  (`code`, `category` on the error), flows (502 `WC328`) and `evolve` treat it as an
+  error. `model_context_window_exceeded` → `StopReason::ContextWindow`: cut off like
+  `max_tokens` (status `max_tokens`) with code `WC330`. `pause_turn` cannot arise (no
+  server tools: `tools` is reserved), so it stays `Other`;
 - `flow::unwrap_output` hands the next step `data` rather than `output` when a run has it.
 
 `schema.rs` is a deliberate subset of JSON Schema (the keywords `schema.py` emits, plus
@@ -940,11 +986,95 @@ Control plane (admin scope once auth is configured): `/health`,
 `/openapi.json`, `/tools`, `/routes`, `/agents`, `/behaviours`, `/flows`,
 `/contexts`, `/models`, `/usage`, `/audit`, `/approvals`,
 `POST /approvals/{id}`, `/security`, `/status`, `/errors`, `/devices`,
-`/traces`, `/traces/{id}`, `/halt`, `POST /halt|release`, `POST /mcp`. Only `/health` is open.
+`/traces`, `/traces/{id}`, `/halt`, `POST /halt|release`, `POST /mcp`. Only `/health` is open,
+and `POST /mcp` (plus `app.mcp(mount=...)`) also admits `webcortex:mcp`, which reaches nothing
+else (2.11). `GET`/`DELETE /mcp` are 405.
+
+### 9a. Agent surfaces (2.11): MCP and the agent CLI
+
+| declaration | what it adds |
+| --- | --- |
+| route kwargs `title`, `destructive`, `open_world`, `examples`, `resource` | MCP `title` / annotations, the CLI's `--yes` rule, help examples, a resource URI for a GET route |
+| `@app.tool(name=None, ...)` | exactly `@app.post("/tools/<name>", tool=True, tool_name=name, ...)` |
+| `@app.mcp_resource(uri, ...)` | a GET route at `/resources/<name>[/{param}]` served as an MCP resource (fixed URI or level-1 template) |
+| `@app.mcp_prompt(name=None, ...)` | a POST route at `/prompts/<name>`; `str` parameters only; returns a `str` or `[{"role", "content"}]` |
+| `app.mcp(instructions=, page_size=200, builtins=True, output_schemas=True, mount=None)` | server settings; `output_schemas` holds results to the declared schema (WC326) |
+| `app.cli(argv=None, prog=None)` | the agent CLI (`python/webcortex/agentcli.py`) |
+| `ctx.progress(done, total=None, message="")` | behaviour progress to an MCP caller that asked |
+| `webcortex.testing.MCPTestClient` | in-process MCP for tests (`_core.LocalApp`) |
+
+Rules:
+
+- **`crates/webcortex-core/src/surface.rs` is the one choke point** from "tool name + arguments +
+  principal" to a call, for MCP over HTTP and stdio, the CLI and the test client: the gate
+  (checked first), scopes, the in-process actuator rule, the per-op timeout, output validation,
+  the audit record. Do not add a second path from a tool name to a handler.
+- `Manifest::destructive_of` is the one rule for "may this destroy something". Undeclared is
+  treated as destructive everywhere.
+- In-process surfaces build the app with `App::into_in_process()`: permanently halted.
+- **Nothing but JSON-RPC on the stdio protocol stream.** `mcpserve.claim_stdio()` points fd 1
+  at stderr before the app is imported; never `print` in the serve path.
+- Names, titles, descriptions, `instructions` and schemas come from source code only; no
+  runtime data (rows, model output, device names learnt later) may reach them.
+- Never write a key into a client config, AGENTS.md, a manifest or an error;
+  `webcortex mcp config/install` reference `WEBCORTEX_API_KEY`.
+- The agent CLI's contract (one JSON line off a terminal, exit codes 0-10 and 130, `--yes`,
+  `--dry-run`, `--arg-NAME`) is shared with Jongo; change it only together.
+
+### 9b. Tool servers (2.11): the guard
+
+`ToolServer(name, instructions=...)` (python/webcortex/toolserver.py) is a WebCortex app that is
+its own MCP server and agent CLI for another system. Tool code reaches that system through the
+guard helpers, never directly:
+
+| declaration | what it gives a tool |
+| --- | --- |
+| `app.secret("NAME", required=True, min_length=8)` | a `guard.Secret`: env `NAME` or the file in `NAME_FILE`; never prints; its value is scrubbed from every output |
+| `app.upstream(name, base_url, bearer=secret, redirects=0, allow_private=False, allow_http=False, ca_file=None, ...)` | a handle: `acme.get("/issues/{id}", id=7).json()`; one origin, vetted address, no redirects, credentials never leave the origin, size and time caps |
+| `app.files(name, path, write=False, max_bytes=1 MiB, symlinks=False, create=False)` | a `guard.Root`: relative names only, opened without following links, regular files only |
+| `app.program(name, path=None)` | a `guard.Program`: `.run(*args)`; argument list, never a shell; group killed at the timeout |
+| `app.capabilities(strict=None)` | strict mode: the audit-hook tripwire (not a sandbox) |
+| tool kwargs `timeout`, `max_output`, `on_overflow`, `untrusted`, `audit_args` | per-call limits and result marking |
+
+Rules:
+
+- **`python/webcortex/guard/_core.py` is shared with Jongo byte for byte** (and
+  `tests/agent_security_vectors.json` with it); `tests/test_guard_sync.py` pins its sha256.
+  Never edit it here: change both projects or neither (the oss-dev skill says how).
+- A `GuardError` reaches every surface through `guard.to_error` (`_bridge._deliver_exception`):
+  code by `guard.CODES[(kind, reason)]`, `capability` and `retryable` in the error. New reasons
+  need a row there (a test fails otherwise) and every new WC code a catalogue entry and a docs row.
+- The manifest holds secret NAMES only. Do not add a code path that writes a value to it.
+- `<prog> mcp serve|config|install|pin|verify` live in `python/webcortex/standalone.py`, parsed
+  from the raw argv (never through `--url` mode). `--http` is MCP only and needs a token or an
+  explicit `--no-token` on loopback; install entries come from the shared `guard/_install.py`.
 
 `check()`, `openapi()`, `typescript_client()` and `security_report()` all
 `from . import _core`. They are the first things to fail when the extension is
 missing — which is exactly the failure described in §11.
+
+### 9c. Your own AI API (2.11): `models_from_env`, `agent_tools`, tree limits
+
+- `app.models_from_env()` sets `default`/`fast` from `ANTHROPIC_API_KEY` | `OPENAI_API_KEY`
+  (+ `OPENAI_BASE_URL`) | `OPENROUTER_API_KEY` | `OLLAMA_HOST`, with `WEBCORTEX_MODEL` /
+  `WEBCORTEX_FAST_MODEL`. It returns names, never a key. Keep it that way.
+- `app.agent_tools(scopes=|key=, allow=, read_only=, confirm=, max_tool_calls=200)`
+  (`python/webcortex/agenttools.py`) wraps a `LocalApp`: `tool_schemas("anthropic"|"openai"|"mcp")`
+  from MCP `tools/list`, `execute_tool_call(...)` through MCP `tools/call`. Everything a surface
+  enforces comes from `surface.rs`; this file adds only the allowlist, read-only, the confirm rule
+  (destructive or undeclared needs `confirm=`, else WC327), the per-set cap (WC407) and the
+  client-side fence for `webcortex/untrusted` results. Approval-gated tools are never offered.
+- Model keys: `agent/provider.rs` `endpoint_refusal` (https, or http to loopback; WC111),
+  `provider_client()` (no redirects), `read_capped` (32 MiB), `scrub_secret`. The app registers
+  `model_key_envs()` values with the hygiene (`app.rs`). New provider code must use these.
+- Tree limits live on `SharedBudget`: `charge_call()` is taken in `App::tool_response` (every
+  in-tree call, one place) and on each handoff; `exhausted()` covers tokens, calls and the
+  deadline; `exhausted_code()` says which (WC402/WC407/WC408). Roots build it with
+  `SharedBudget::with_limits` from their def's `token_budget`, `max_tool_calls`
+  (`DEFAULT_TREE_TOOL_CALLS` = 2000) and `max_seconds`; nested runs share the root's.
+- The agent loop cleans every tool result with `app.hygiene()` and fences `untrusted_tool(...)`
+  results with `surface::wrap_untrusted`; swarm judge/critic/reviser prompts fence peers' text
+  (`flow.rs` `PEER_NOTE`). Changing these prompts makes cassettes stale (WC319).
 
 ### Type annotation → JSON Schema
 
@@ -968,6 +1098,15 @@ dataclasses (slotted too) by field, enums by value, dates and times as ISO
 arrays, NaN/±inf as `null` (strict JSON has no spelling for them), and a
 reference cycle is a refused response rather than a crash. Behaviour results
 go through the same rules before they cross into Rust.
+
+Since 2.10 the encoder itself is native (`_core.encode_response`, which
+`_bridge._encode` names), byte-identical to
+`json.dumps(payload, default=_fallback, allow_nan=False)` with the
+`jsonable` second pass, and its depth limit is a fixed 1,000 levels. The
+rules stay in Python: change `_fallback`, never a Rust copy of it. The few
+types the encoder answers without calling `_fallback` (exact dates, `Decimal`,
+and `UUID`/enum/dataclass values that define none of its hooks) follow its
+rules exactly; `tests/test_bridge_differential.py` holds them to it.
 
 ---
 
@@ -1194,6 +1333,54 @@ cargo audit
 Clippy warnings are errors in CI. A warning nobody fails on is a warning nobody
 reads.
 
+### The bridge (2.10)
+
+How a Python route runs, since 2.10.0. Runtime (tokio) threads never attach
+to the interpreter in steady state: `PythonBridge::submit` moves the request
+into a pool's queue and awaits a oneshot (`dispatch.rs`). The pools
+(`pool.rs`) are `threading.Thread(daemon=True)` objects whose target is a
+Rust loop: wait detached, attach, run, take the next queued job without
+detaching (up to 64 jobs or 0.5 ms). On the pool thread a sync handler is
+bound (`bind.rs`, `coerce.rs`), called, encoded (`encode.rs`, `pyjson.rs`) and
+completed; a typed handler that takes no `Request` gets no `Request` object.
+Async handlers go to their event loop from a small feed pool; behaviours are
+admitted on the runtime thread and run the Python `_behaviour_task`.
+
+Rust takes the hot success path; every cold or error path calls the existing
+Python function (`_deliver_exception`, `_unsendable`, `_refused`,
+`_parse_json_body`, `_fallback`, `jsonable`, `schema._coerce` for an
+annotation that did not resolve at boot). "Exact builtin fast path, otherwise
+ask Python": Rust handles only cases whose equivalence is provable. Python
+`_bridge` stays the facade, so the names tests and users import still work.
+
+Rules for changing it:
+
+- Equivalence is tested, not argued. `tests/oracles/bridge_2_9_1.py` is the
+  frozen 2.9.1 bridge; `tests/test_bridge_differential.py` compares it with the
+  current build on random and canned inputs (encode, JSON bodies, coercion,
+  binding and dispatch). Run it with `WEBCORTEX_DIFF_EXAMPLES=100000` before a
+  release that touches the bridge, under an RSS watchdog. Do not edit the
+  oracle; a behaviour change is a deliberate, documented difference.
+- Never write a Rust copy of an error message Python can produce: call the
+  Python function (`HTTPError(422, …)`'s text is made in Python, once; the
+  WC215 behaviour refusal is made by `Dispatcher` at boot).
+- Locking (the new class of bug; `pool.rs` has them at the top): no Python
+  and no blocking under the queue mutex; condvar waits only while detached;
+  decide "start a thread" under the lock and start it after; set `closed`
+  under the mutex, then notify all; never run Python inside a std `OnceLock`
+  or mutex (use `PyOnceLock`); a worker that wakes while the interpreter is
+  finalizing parks instead of re-attaching; a worker takes one job at a time,
+  and only when free.
+- New pyclasses must be `frozen` and `Sync` (the module is
+  `gil_used = false`). Iterate with PyO3's safe iterators; take a snapshot
+  (`PyDict_Items`, as CPython's own encoder does) when user code may run
+  during the walk.
+- `_core._runtime_attaches()` counts runtime-thread attaches by reason
+  (`thread_start`, `cold`); `tests/test_bridge_native.py` checks it.
+- Benchmarks follow `benchmarks/bridge/runab.py`'s protocol (release build,
+  old and new in the same session, five interleaved rounds, both 3.13 and
+  3.14t), or they are not quoted.
+
 ### Rules that CI enforces, so you may as well know them up front
 
 - **Docs build with `--strict`.** Every page listed in `mkdocs.yml` nav must
@@ -1225,11 +1412,12 @@ reads.
   build pass. They encode the security guarantees the README makes.
 - Do not embed a credential anywhere in a manifest, an example, or a test
   fixture. Use `*_env` parameters that name a variable.
-- Do not add a smoke check that imports `webcortex` without touching `_core`.
-  `webcortex.free_threaded()` lives in `_bridge.py` and only reads
-  `sys._is_gil_enabled`, so it passes cleanly on a build whose native module
-  cannot load at all. That false negative cost several hours; the explicit
-  `from webcortex import _core` in `ci.yml` exists to prevent a repeat.
+- Do not add a smoke check that only calls `webcortex.free_threaded()`. It
+  reads `sys._is_gil_enabled`, so it says nothing about the native module.
+  Through 2.9 it passed cleanly on a build whose `_core` could not load at
+  all, which cost several hours; since 2.10 `import webcortex` itself needs
+  `_core` (the bridge is native), and the explicit `from webcortex import
+  _core` in `ci.yml` still reports the reason on one line.
 - Do not make `json_schema_for` raise on unknown types (§9).
 - Do not remove `max_steps` / `token_budget` bounds from behaviours (§7).
 - Do not add a route kind that re-enters the dispatcher without passing

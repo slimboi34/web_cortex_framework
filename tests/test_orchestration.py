@@ -707,7 +707,7 @@ def test_the_usage_ledger_reports_spend_by_caller_and_model(server):
     assert usage["estimated_cost_usd"] is None
     assert usage["priced_cost_usd"] > 0
     # Aliases are resolved before charging, so spend is grouped by real model.
-    assert "claude-opus-5" in usage["unpriced_models"]
+    assert "claude-opus-5-5" in usage["unpriced_models"]
 
 
 

@@ -286,9 +286,12 @@ request path become a 500; default bind `127.0.0.1`. `cargo audit` and
 **Not fixed, by design or for now:**
 
 - **DNS rebinding.** An attacker page served from a name that resolves to
-  `127.0.0.1` is same-origin, so finding 2's check does not stop it. A `Host`
-  allow-list would, but would break proxies that pass `Host` through; an app
-  with actuators or sensitive tools should require a key even on `localhost`.
+  `127.0.0.1` is same-origin, so finding 2's check does not stop it. *Since
+  2.11* a `Host` check does, on a loopback bind: always for a `ToolServer`, and
+  for an ordinary app that sets `allowed_hosts=`. It stays off by default for an
+  ordinary app, because a same-machine proxy that passes `Host` through is a
+  supported deployment; such an app with actuators or sensitive tools should
+  require a key even on `localhost`, or set `allowed_hosts`.
 - **No auth configured means an open control plane**, including `halt` and
   `release`, to anyone who can reach the port. Deliberate for development;
   `webcortex security` warns about unscoped actuators.
@@ -307,8 +310,8 @@ could disclose:
   asserts 401 anonymous / 403 without the scope.
 - The MCP built-ins (`webcortex_status`, `webcortex_explain`, `webcortex://status`,
   `webcortex://errors`) are offered only to callers who may read the control plane
-  (`mcp::may_observe`); reaching `/mcp` already requires admin once auth is on, and
-  the check is repeated so another embedding of `mcp::handle` cannot leak them.
+  (`mcp::may_observe`), which needs `webcortex:admin` once auth is on. Since 2.11 a
+  `webcortex:mcp` key reaches `/mcp` without them (`tests/test_mcp_reach.py`).
 - The status view records no request or response bodies, headers, query strings or
   credentials. A failure records the matched route *pattern*; only an unmatched path
   (404) is recorded as sent, truncated to 96 bytes. Request ids are the
@@ -389,6 +392,12 @@ What 2.8 adds to the surface, and how each piece is bounded.
   tool list. Options come from the app's source, never from a request. They are sent to
   the provider as written: do not put a secret in one, since they are part of the
   manifest.
+- **Anthropic betas cannot inject headers.** An agent's `betas` (2.11) become the
+  `anthropic-beta` header. Each name must match `[a-z0-9-]{1,64}`: checked at declaration
+  in Python, again by `Manifest::validate` at boot, and again by the provider before the
+  header is set, so no value can end the header or add another (an `x-api-key`, say).
+  `betas` on an agent whose model another provider serves is a boot error, so they never
+  reach a non-Anthropic endpoint. They come from the app's source, never from a request.
 - **Structured output is validated in the runtime**, not trusted from the provider. The
   validator is a subset of JSON Schema and ignores `pattern`, `format` and `$ref`; do not
   rely on those keywords as a security control on an agent's answer.
@@ -466,8 +475,9 @@ change content type; resource lists are newest first and clamped; a key that sti
   give each device its own scope; changing the default would break existing device keys.
 - **Approval gates govern models, not people.** A direct HTTP call by a caller holding the
   route's scopes is not gated, by design.
-- **An admin key given to an MCP client is a full admin credential**, because the MCP endpoint
-  is a control-plane route.
+- ~~**An admin key given to an MCP client is a full admin credential**~~ — no longer true
+  from 2.11: `webcortex:mcp` reaches the MCP endpoint and nothing else on the control plane
+  (`tests/test_mcp_reach.py`).
 - **Full identity namespacing** (prefixing principal ids by how they authenticated) would
   orphan stored memory and sessions without a migration. This release refuses a JWT whose
   `sub` collides with an API key's id or the `watcher:` prefix instead.
@@ -535,6 +545,412 @@ reaches the app, and the connection is closed.
 comparison, real providers, the proxy against a live upstream, approvals over MCP, JWT expiry
 on an open WebSocket, soak runs longer than 20 minutes, Linux and Windows, and mutation
 testing of the Rust code.
+
+## Review — 2.10.0 (the native bridge)
+
+2.10.0 moves the per-request bridge from Python into Rust: the worker pool, the `Request`
+object, request-body parsing, typed-parameter binding and coercion, response encoding and the
+dispatch path. The HTTP surface, the manifest, auth and every WC code are unchanged; what is
+new is Rust code that reads client input (the JSON body, path and query values) and Python
+objects a handler returns, and a new class of bug, the interaction of locks with the
+interpreter.
+
+**Request bodies.** The parser builds Python objects with an explicit stack (100,000 brackets
+cost memory, not C stack), never invents an error message, and defers anything unusual to the
+2.9.1 Python parse: any syntax error, invalid UTF-8 (covering BOMs, UTF-16/32 and
+`surrogatepass` input), `NaN`/`Infinity`, lone surrogates, raw control characters, and integers
+Python refuses (the 4,300-digit limit). `MAX_JSON_DEPTH` still holds: past 512 levels nothing
+more is built, the rest is only checked, and a valid body is a 400 (`WC205`) with the same
+message on every interpreter. Differentially tested against the 2.9.1 parse on 100,000
+generated and byte-mutated bodies and a 103-case corpus (deep, huge-integer, encoding and
+surrogate cases).
+
+**Encoding.** The encoder walks with its own stack and refuses more than 1,000 levels with a
+`RecursionError` (a refused response, as before), so a pool thread's C stack, which is smaller
+on some platforms, is never the limit. Cycles are refused as before. Dicts are walked from a
+snapshot of their items, as CPython's own encoder does, so a result another thread changes
+while it is encoded gives some consistent JSON or a refused response, never a crash
+(`tests/test_bridge_native.py`, run on 3.14t). Tracebacks still reach a client only with
+`WEBCORTEX_DEBUG_ERRORS`. Differentially tested against 2.9.1 on 200,000 random payloads
+(subclasses, hooks, NaN, odd keys, cycles, generators, every `Response` shape) plus a grid.
+
+**Coercion** still never raises what it swallowed and never loses information (property
+tests; 100,000 random annotation and value pairs against the 2.9.1 `coerce`). Every user
+class it constructs is a Python call, as before.
+
+**Locking.** The rules, written at the top of `pool.rs` and reviewed against every lock in
+the crate: no Python call and no blocking while the queue mutex is held; condvar waits only
+while detached from the interpreter; "start a thread" is decided under the lock and done
+after it (holding it across `Thread.start()` would let a second thread block on the mutex
+while holding the GIL); `closed` is set under the mutex and then every waiter notified; no
+Python inside a std `OnceLock` or mutex (`PyOnceLock` instead); a worker woken while the
+interpreter is finalizing parks rather than re-attaching (3.12/3.13 would `pthread_exit`
+through Rust frames); a worker takes one job at a time, and only when free, so with
+`limit <= size` every admitted behaviour has a thread at once and WC215 still refuses the
+rest. The pool's accounting is a plain struct with unit tests and a proptest against a model
+of its threads; a 100,000-task stress (16 submitters, capped and uncapped pools) is exact on
+3.13 and 3.14t.
+
+**Runtime threads.** They no longer wait for the interpreter in steady state, so Python load
+can no longer stall native routes, health checks or MCP. They attach only to start a pool
+thread (at most `size` times per pool), and on two cold paths (a refusal while shutting down,
+an unknown handler); `_core._runtime_attaches()` counts both. Each keeps one interpreter thread
+state for its life (also the fix for free-threaded 3.14t throughput), released when the thread
+ends.
+
+**Not tested here:** coverage-guided fuzzing of the new Rust parser and encoder (they were
+tested differentially and by property instead), Linux and Windows (the 1,000-deep encode on a
+pool thread is the case most likely to differ there), and mutation testing of the Rust code.
+
+## Review — 2.11.0 (agent surfaces)
+
+2.11 adds three doors to the same tools: MCP over stdio, a per-app agent CLI and an in-process
+MCP test client, beside MCP over HTTP. Each new door is held to the controls the old ones were,
+through one choke point, `crates/webcortex-core/src/surface.rs`.
+
+| Control | How it holds | Tests |
+|---|---|---|
+| One path from a tool name to a handler | MCP over HTTP and stdio, the CLI (in-process and `--url`) and `MCPTestClient` all call `surface::call` / `surface::preflight`; mcp.rs no longer calls `gated_tool_behind` itself | `surface.rs` unit tests |
+| The approval gate, first | A gated tool, or a flow that runs one, is WC309 whoever asks, before scopes; resources and prompts over gated routes are refused at boot and again on read; `--yes` approves nothing; an agent still suspends (`awaiting_approval`), and an in-process run says it cannot be resumed there | `test_mcp_testclient.py`, `test_agent_cli.py` (exit 9 with and without `--yes`, handler count 0), `test_agent_surfaces_api.py` |
+| `webcortex:mcp` reaches `/mcp` and nothing else | `control_refusal` admits it only for `/mcp` and `app.mcp(mount=...)`; built-ins still need admin | `test_mcp_reach.py` (the scope matrix, six other control endpoints refused) |
+| Lists show only what the caller may use | tools, resources, templates and prompts filtered by scopes; a resource or prompt the caller may not read is "not found" | `test_mcp_reach.py`, `test_mcp_protocol.py` |
+| No actuators without an e-stop | in-process apps are built permanently halted (`App::into_in_process`): actuators are not listed and refuse with WC507, nested calls with WC502; a release does nothing | `surface.rs::in_process_apps_refuse_and_hide_actuators`, `test_mcp_testclient.py` |
+| Destructive is never claimed falsely | `destructiveHint` follows `Manifest::destructive_of` and is omitted when undeclared (through 2.10 every DELETE route said `false`); the CLI asks for `--yes` unless a tool is known safe | `manifest.rs::destructive_follows_the_rules_in_order`, `test_agent_cli.py` |
+| Results match their declared schema | checked off the async worker before sending; a mismatch is WC326 and the value is not sent | `surface.rs::output_that_breaks_its_schema_is_not_sent`, `test_mcp_testclient.py`, the SDK's own validation in `test_mcp_interop.py` |
+| stdio carries only JSON-RPC | fd 1 points at stderr before the app is imported; handlers read an empty stdin; logs go to stderr; one message per line, oversized lines refused | `test_mcp_stdio.py` |
+| stdio identity is explicit | an environment key or token goes through the app's authenticator, and a refused one stops the server (WC603), never falling back to anonymous; `--scopes` is a grant by whoever launched it; admin is never implied | `test_mcp_stdio.py` |
+| Rate limits per call | a legacy batch costs one token per `tools/call`; stdio charges each call | `test_mcp_reach.py` |
+| Cancellation is the caller's own | a legacy `notifications/cancelled` over HTTP is honoured only for the same authenticated principal; closing an SSE stream aborts that call | `test_mcp_progress.py` |
+| No secrets in configs or output | `mcp config` / `install` and AGENTS.md reference `WEBCORTEX_API_KEY`; `mcp-config` stopped printing the key (`--show-secrets` for that); the stdio banner names the principal, not the credential | `test_mcp_cli.py`, `test_mcp_stdio.py`, `test_agent_cli.py` |
+| Untrusted data never reaches descriptions | names, titles, descriptions, `instructions` and schemas come from source code; control characters are stripped; no dynamic resource lists; progress carries step numbers and tool names only | `test_mcp_progress.py` |
+| Header and era confusion | 2026-07-28 requests must mirror method and name in headers (WC221); unknown revisions are WC220; every malformed message gets a coded JSON-RPC error | `test_mcp_protocol.py`, `proptest_fuzz.rs::mcp_any_message_gets_a_coded_answer` |
+
+**Standalone tool servers (2.11).** `ToolServer` and the guard turn the agent surfaces into a way
+to build MCP servers and agent CLIs for other systems. Threats, highest first, and what answers each
+(the full table is in [docs/tool-servers.md](docs/tool-servers.md)):
+
+| Threat | Control |
+|---|---|
+| Prompt injection through results and resources | `untrusted` marking, invisible characters removed on every surface; capabilities bound what an obeying model can reach |
+| A tool wider than its purpose (confused deputy) | declared origins, roots and programs; helpers refuse the rest (WC700-WC722); strict-mode tripwire (WC719); `--read-only`, `--tools` |
+| Secrets reaching the model, logs, argv or configs | `app.secret`: never printed, values and encodings scrubbed from results, errors, tracebacks and the audit log; names only in manifests and install entries; `--env-file` refused unless private |
+| SSRF: private ranges, metadata, redirects, rebinding | addresses classified after resolution (every answer), connection to the vetted address, no redirects by default, credentials dropped on an origin change; the Rust proxy resolver does the same for a tool server |
+| Filesystem traversal, links, special files | relative names, `O_NOFOLLOW` component walk with `dir_fd`, regular files only, size caps |
+| Command injection | argument lists only, pinned executables, rebuilt environment, group kill |
+| Browser drive-by, DNS rebinding, LAN exposure | `mcp serve --http`: MCP only, a token (or `--no-token` on loopback), the Host check (WC731), the Origin check; non-loopback without a token refused (WC730) |
+| Supply chain and rug pull | pinned `uvx`/`pipx` install entries, `tools.lock`, `mcp verify`, `--expect-digest` (WC732), the `check` pin lint (WC751) |
+| Resource exhaustion | per-tool timeout, 1 MiB output cap (WC716), 8 calls at once (WC717), response and file caps |
+| No record of what an agent did | the JSONL audit log, 0600, digests not values |
+
+**Residual risks, stated:** the strict-mode tripwire is not a sandbox (ctypes, native code, child
+processes, threads a tool starts); a malicious dependency runs with the server's authority; no
+framework can stop a model obeying text it was shown; Windows file checks are lexical plus a
+real-path check before and after the open; under a flood, log lines about refused requests are
+budgeted and may be dropped (counted and reported), so the log is not a complete record of them;
+the audit log does not yet list the requests a tool made through its upstream handle (the
+record's optional `upstream` list), only that the tool ran and how it ended. Run untrusted servers
+in a container or an OS sandbox.
+
+**Review round 1 (2.11): network.** Four adversarial reviewers attacked the tool-server work;
+every finding below had a working repro, now a regression test (`test_review_net.py`, Rust unit
+tests in `middleware.rs`, `netguard.rs`, `app.rs`):
+
+- `mcp serve --http --host [::1] --no-token` turned the Host check off (Rust read `[::1]` as no
+  address), so a DNS-rebinding page could call every tool. Loopback is now recognised bracketed or
+  not, and `::1` and `localhost` start.
+- `webcortex run --host 0.0.0.0`, or `app.run()` with `WEBCORTEX_HOST=0.0.0.0`, served a tool
+  server's tools to the network with no token: WC730 was only checked by `mcp serve --http`. It is
+  now checked where the socket is bound, for every entry point.
+- A proxy tool sent undeclared arguments to the upstream as query parameters, with the server's
+  credential (`user_id=someone-else`). They are refused (WC206) and the derived schema says
+  `additionalProperties: false`.
+- The path value `.` reached the upstream as a dot segment (`/items/.` is `/items/`); `.` and its
+  encodings are now refused like `..`.
+- Partial-header connections ran a 256-descriptor process out and refused authenticated clients.
+  A tool server caps connections at 64, closes refused ones at once and allows 10 s for headers.
+- Remote `--url` honoured `HTTP_PROXY` (the bearer token went to the proxy, even for 127.0.0.1),
+  sent the token over plain http to other machines, echoed a URL password in errors, and read any
+  size of answer (400 MiB took 1.6 GB). Fixed as described in docs/agent-cli.md.
+- A tool server's unauthenticated `/_webcortex/health` named the app, its version, its tool count
+  and pending approvals; it now answers `{"ok": true}`. (A web app's health keeps its documented
+  detail, which `doctor` and load balancers read.)
+- The Rust address classifier called `::a.b.c.d` and `::ffff:0:a.b.c.d` public (Python: reserved);
+  169.254.170.23 is now a metadata address.
+
+**Review round 1 (2.11): result hygiene.** Regression tests: `test_review_hygiene.py` and the
+Rust units in `hygiene.rs` and `http.rs`.
+
+- A declared secret left in forms the runtime did not register. Fixed: base64 at any byte
+  offset (`base64("bot:" + token)`, a Basic credential), hex in either case, lower-case
+  percent-encoding, and JSON `\u` escapes (text holding escapes is read decoded when that reveals
+  a secret).
+- Fixed: a copy interleaved with zero-width spaces. Invisible characters are now stripped before
+  secrets are looked for.
+- Fixed: a binary resource. Its bytes are scrubbed before base64.
+- Fixed: an exception class named after the token. Only built-in exception names are reported
+  in `"type"`.
+- A rotated secret (`NAME_FILE` rewritten, `reload()`) reached results raw, because the runtime
+  read the environment once. Every value Python loads is now registered with the runtime too.
+- A result Python encodes as invalid JSON (NaN, a lone surrogate) was relayed as raw text, whose
+  escapes passed the hygiene. It is now read leniently and cleaned like any other.
+- Standalone, `print(..., file=sys.stderr)` and `logging` in tool code wrote the raw token. Both
+  now go through the shared redactor. A C extension writing to descriptor 2 is not covered.
+- `"://"` repeated made cleaning cost about 0.7 s/MB; a URL password now ends at `/`, and the
+  scan is linear.
+
+**Review round 1 (2.11): tool execution.** Regression tests: `test_review_exec.py` and the
+`surface.rs` unit test `a_timed_out_hold_keeps_its_permit_until_dropped`.
+
+- A tool that timed out (WC203) kept running, but its concurrency slot was freed at the timeout.
+  With `tool_max_concurrent=2`, eight bodies ran at once, and enough of them starved the Python
+  workers until restart. Python code cannot be stopped, so now:
+  - the slot stays with the body until it returns, and the cap is never exceeded;
+  - the answer says "it may still be running", and is `retryable` only for a read-only or
+    idempotent tool;
+  - the audit log records `timeout_still_running`, then `finished_after_timeout`;
+  - a standalone server whose every slot has been stuck for `stuck_grace` (60 s) answers 503
+    from health, then exits with status 7 so the client restarts it.
+- Prompts had no output cap, and prompts and resource reads did not take a slot. Both now do.
+- A sync-generator tool ran entirely after its call context had closed, outside strict mode and
+  the deadline. It now runs inside them, step by step. A guard refusal raised while the result
+  was being encoded is now reported as that refusal.
+- `--text` output dropped the untrusted marker. It now starts with `[untrusted: ...]`, and
+  `--raw` prints the notice on stderr.
+
+**Review round 1 (2.11): the shared guard, re-synced.** The shared core, lint engine, install
+emitters and vectors are Jongo's review-round-1 re-freeze (6850327), byte-identical. Changes:
+- **Tripwire:** it also judges reverse lookups, binds, `os.chdir`, `dir_fd` paths, `sqlite3`,
+  raw `fork_exec` and native libraries. The temp directory is fixed when strict mode starts.
+  Threads started in a call carry its scope.
+- **Root:** hard links are refused unless `hardlinks=True` (WC708). The root is held as an open
+  directory. Open streams are capped.
+- **Program:** argv[0] is the declared name.
+- **Upstream:** dot-segment path variables are refused (WC722). Every header that carries a secret
+  is dropped on an origin change.
+- **sqlite:** read-only sqlite has an authorizer.
+- **Lints:** new WC755 (a model's value reaches a program before `--`) and WC756 (a file the lint
+  can't parse). The walk is non-recursive.
+- **Install:** writes go through no symlinked directory.
+
+The Rust side follows the same vectors:
+- the D1 invisible set (`hygiene.rs`, tested against `invisible_ranges`);
+- the redactor's forms, JSON-safe masks and timings (the `redaction*` vectors);
+- path variables (`path_vars`), with `@ : = & + , $ ! ' ( ) *` now encoded as Python's
+  `quote(safe="")` does;
+- the new metadata addresses.
+
+**Review round 4 follow-up (2.11).** These were measured with review/wc-net/r28 against a token
+server on 127.0.0.1, the attacker sharing the client's address.
+
+| Attacker | Client | Before | After |
+|---|---|---|---|
+| idle8 | new connection per call | 46% | 100% |
+| idle8 | keep-alive | 93% | 100% |
+| flood | new connection per call | 23% | 33% |
+| flood | keep-alive | 98% | 100% |
+| bursts timed to the client's connects | new connection per call | 0% | 40% |
+| eight `--no-token` keep-alive attackers | any | 0 of 139 | 137 of 137 |
+
+Two changes made the difference:
+- A new connection is spared from eviction for 500 ms while an older unauthenticated one exists.
+- A loopback peer holds 32 connections, since every local client shares the address.
+
+This is a denial of service, not a confidentiality or integrity hole. What remains is documented
+in docs/tool-servers.md: an unauthenticated flood from the same address against a client opening
+a connection per call. The advice is stdio for local harnesses, keep-alive on loopback, and a
+reverse proxy beyond this machine. With `--no-token`, local DoS is out of scope: any local process
+can already call every tool.
+
+Also:
+- `--url` with spaces or control characters (`http://a b`) is WC110, exit 2, not an InvalidURL
+  traceback.
+- Rust cleaning no longer treats every `&` as a possible HTML reference: text full of `&` with one
+  escape elsewhere was about 10x slower.
+
+**Review round 4 (2.11), the final fix round.** Repros are in `test_review_round4.py`, plus Rust
+units in `http.rs` and `hygiene.rs`.
+- **W-A (reproduced, fixed):** a non-JSON upstream body with a non-ASCII character outside a
+  string ("café") panicked the result repair. HTTP answered 500, and stdio never answered the
+  request. The token match is now byte-safe, every string slice in the crate was reviewed, and a
+  panic in a stdio request becomes that request's WC001 error.
+- **B1 (reproduced, fixed):** a tool returning `map(...)`, a generator expression, `filter`,
+  `zip`, a dict view, a custom iterable or a `model_dump()` object was evaluated by the encoder
+  after the scope had closed, outside strict mode. Results are now materialised inside the scope,
+  using the encoder's own conversions.
+- **B2 (reproduced, fixed):** a timed-out tool that was only "not destructive" was called
+  retryable. Now only read-only or idempotent tools are.
+- **B3 (reproduced, fixed):** a tool-server connection must authenticate within 5 s of its accept,
+  however many anonymous requests it has made. When places run out, the oldest unauthenticated
+  connection is evicted for the new one; authenticated connections never are. Ten idle and
+  anonymous sockets from 127.0.0.1 no longer starve a real client there (95% or more of its calls
+  succeed; before, 1 in 40).
+- **B4:**
+  - Shared redactor: masks never split a JSON escape, HTML references without `;` are matched,
+    secrets holding invisible characters are registered stripped too, and the mixed-encoding
+    pass runs only when an escape is present. These are in the core (Jongo 6860e8e, synced) and
+    ported to Rust.
+  - WebCortex streams: `\r` releases the hold, and logging `extra=` fields are scrubbed.
+  - Documented as not redacted: streams captured at import, a secret straddling the 8 KiB hold,
+    and held text on a SIGTERM over stdio.
+- **B5 (reproduced, mitigated):** a tool writing to every descriptor from 3 to 255 found the CLI's
+  saved stdout and put a forged envelope first. The saved descriptor is now close-on-exec and
+  above 1024 (the soft limit is raised if needed). Deliberate code in the same process can still
+  walk every descriptor; no in-process design prevents that.
+- **B6 (reproduced, fixed):** health answers 503 for 3 s before a stuck server exits with 7.
+- **W-B (reproduced, fixed):** remote `--url` read a whole event-stream line before checking the
+  cap. It now reads with a limit.
+- **W-C (fixed):**
+  - `--host LOCALHOST` is loopback.
+  - A malformed `--url` is WC110, exit 2.
+  - The `--no-token` warning said "no token: any ...", which the credential pattern `token:
+    <value>` masked. It is reworded.
+
+**Review round 3 (2.11): the shared guard, re-synced.** `_core.py`, `_lint.py` and the vectors are
+Jongo's round-3 re-freeze (78dc776), byte-identical.
+- **H1:** a strict ATTACH or VACUUM INTO (and a strict `sqlite3.connect`) allows only `""`,
+  `:memory:` or a plain path inside a write root. Every URI form is refused.
+- **H2:** a cross-origin 307/308 with a body is refused, never re-sent. This doesn't apply to the
+  Rust proxy, which follows no redirect.
+- **H3:** the wrapped-base64 scan is linear. That holds in Rust too: the round-3 timing vector
+  ("QUFB" x 250,000 + "\n") passes.
+- **H4:** the lint catches keyword SQL and execute aliases, follows helpers to any depth, and
+  says in its output that it is a best-effort aid, not a proof (`webcortex check` prints the
+  note).
+
+**Review round 3 (2.11), WebCortex items.** Repros are in `test_review_round3.py` and in
+`app.rs` (`ipv6_peers_are_counted_by_their_64`).
+- **K1 (reproduced, fixed):** the per-peer cap counted each IPv6 address separately. It now keys
+  IPv6 by /64; IPv4 keeps one key per address, and IPv4-mapped addresses fold into IPv4.
+- **K2 (reproduced, fixed):** the redacting stream wrote out a partial line on `flush()`, so a
+  secret written in two pieces left the process whole. A partial line is now held until a
+  newline, 8 KiB or exit (an atexit handler writes it).
+- **K3:** the docs list every write that is not redacted (tool-servers.md, "Not redacted").
+- **J5 (reproduced, fixed):** a tool module's atexit handler could write a forged envelope after
+  the CLI restored descriptor 1. Process entries (a ToolServer's `main`, the starters' `main`,
+  `webcortex cli`) now keep descriptor 1 and `sys.stdout` on stderr after the envelope, until
+  exit.
+
+**Review round 2 (2.11): the shared guard, re-synced.** `_core.py` and `_lint.py` and the vectors
+are Jongo's round-2 re-freeze (08e3c70), byte-identical. Changes:
+- **ATTACH:** an ATTACH whose filename is an expression is denied, as is VACUUM INTO, and
+  `_sqlite3.connect` is guarded.
+- **Invisible set:** every Default_Ignorable_Code_Point (G2).
+- **Redirects:** a cross-origin redirect keeps only Accept, Accept-Language, Content-Type and
+  User-Agent.
+- **Dot segments:** nothing but dots and blanks after decoding, NFKC and invisible removal is
+  refused.
+- **Root:** writes past `max_bytes` through `seek()` or `truncate()` are refused, and `exists()`
+  is False for a FIFO.
+- **Program:** argv[0] is the path found, and the process group is killed after a normal exit.
+- **Redaction:** MIME/PEM base64, HTML references and double percent-encoding are masked.
+- **Lints:** more evasions are caught, and J526/WC746 follows same-package imports.
+- **Tripwire:** more bypasses are closed and the rest are documented.
+
+In Rust:
+- `hygiene.rs` uses the G2 set (tested against `invisible_ranges`).
+- The redactor matches the G7 forms: `%25XX`, decimal, hex and named HTML references, and
+  line-wrapped base64. It passes every redaction vector, the round-2 ones included.
+- The proxy's path-value rule is the core's: decoded four times (`%uXXXX` too), NFKC, invisible
+  characters removed, no dot segment. It passes `path_vars`.
+
+**Review round 2 (2.11).** Each item has a repro in `test_review_round2.py`, written against
+WebCortex before any fix.
+
+- **J1 (reproduced, fixed):** one peer's idle connections could hold all 64 slots of a tool server.
+  A peer now holds at most 8 (`max_connections_per_peer`; loopback is a peer too), and the
+  pre-auth header deadline is 5 s. The docs recommend a reverse proxy for any non-loopback
+  exposure and list what the built-in server does and does not withstand.
+- **J2 (reproduced, fixed):** over HTTP a tool's `print()` reached stdout raw, and anywhere a
+  write to `sys.__stdout__` or `sys.__stderr__` did. Standalone, both now point at the redacting
+  stream. A raw `os.write(1, ...)` is not covered.
+- **J3 (reproduced, fixed):** the output cap was measured on the handler's body, but a result is
+  sent twice (text and structured) and JSON-escaped, so 2-4x the cap went out. The cap is now
+  measured on the bytes sent, for tools, resources and prompts.
+- **J4:**
+  - An untrusted resource's own error now carries `"untrusted": true` in the JSON-RPC
+    `error.data` (reproduced, fixed).
+  - A strict-mode refusal in a prompt already kept its code, WC719 (not reproduced).
+- **G4 (reproduced, fixed):** the Rust proxy refused `..`-containing values but sent ". ",
+  ".%20" and ".\u00ad". A value of only dots and spaces, once invisible characters are gone, is
+  now refused.
+- **G3 (not reproduced):** the Rust proxy's client never follows a redirect, so no header reaches
+  another origin. A test pins it.
+
+**Review round 1 (2.11): D4 and D8 checked on WebCortex.** These were demonstrated on Jongo.
+Each has a repro in `test_review_framework.py`.
+- **Reproduced and fixed:**
+  - `mcp serve --http --scopes` was ignored. It now caps every principal's scopes (the token's,
+    the app's keys and tokens, and the anonymous caller's with `--no-token`).
+  - A tool's write to descriptor 1 could forge the CLI's envelope. Descriptor 1 now points at
+    stderr during an in-process call.
+  - An `open_world` tool's errors were not marked untrusted. MCP results now also carry a
+    top-level `"untrusted"` beside `structuredContent`.
+  - The starter's publish job ran `pip install` and `python -m build` with `id-token: write`. Now
+    a pinned `uv build` runs in a job without it, and only a publish job with no build tooling can
+    request the token.
+- **Not reproduced (kept as tests):**
+  - The definitions digest covers definitions only; WebCortex has no dynamic resource lists.
+  - `--audit-log -` already went through the non-blocking writer, and drops are reported.
+  - A timed-out destructive call already answers `retryable: false`.
+
+**Log output cannot stop a server (2.11).** The raw-socket fuzz of `mcp serve --http` found that
+every log line was written on the request's own thread, so once stdout or stderr was a pipe nobody
+read (a harness that never drains it), a few hundred unauthenticated requests (one refusal line
+each) stopped the server answering anyone. Every line now goes to a writer thread through a
+bounded queue and is dropped and counted when the queue is full (`logpipe.rs`); lines a caller
+without a credential can cause (the Host and origin refusals, failed credentials, rate limits, any
+error answered to an unauthenticated caller, a failed accept, and on the Python side an unhandled
+handler exception's traceback) have a per-kind budget (a burst of 20, then one a second), with
+what was held back reported inline and every 5 seconds. An audit log written to `-` (stderr) goes
+the same way. `test_log_backpressure.py` sends 4,000 requests to a server whose output pipes are
+never read, at info level, and an authorised request still answers within 2 s (with the old
+writer it timed out by the 700th).
+
+**Fixed before release** (found by building a standalone tool server with the 2.11 branch; each
+has a repro that failed before the fix and a regression test):
+
+- The CLI's own HTTP requests (`--url` remote mode, `webcortex mcp ... --url`, and the operator
+  commands `status`, `trace`, `halt`, `release` and `doctor`) followed redirects with
+  `urllib`'s default opener, sending the API key, bearer token or admin key to whatever host a
+  3xx named. They now refuse every redirect (WC108) and name its origin; the credential goes only
+  to the URL given (`webcortex/_http.py`; `test_mcp_cli.py`).
+- The log line for an unhandled handler exception printed the exception text verbatim, so a
+  client library's `401 from https://api...?api_key=<token>` put the token in the server log
+  and, over stdio, on the harness's stderr. Tracebacks now pass through the guard's shared
+  redactor first (`REDACTOR.scrub`: declared secret values and their encodings, Authorization
+  values, `key=`/`token=`/`secret=` parameters, URL passwords; linear time on hostile text,
+  timed by the shared vectors) (`test_agent_cli.py`). The caller's WC002 stays opaque and gains
+  `"type"`, the exception class.
+
+**Limits and hygiene on every agent surface (2.11, tool servers).** One place in `surface.rs`,
+so MCP over HTTP and stdio, the CLI and the test client are held to the same rules:
+
+| Control | How it holds | Tests |
+|---|---|---|
+| Output cap | the encoded result is measured before it is parsed; over `max_output` (1 MiB default) it is `WC716` (or cut, `on_overflow="truncate"`, and marked); resources too | `test_tool_limits.py` (a 50 MB result: an error, no line near that size on stdout, the server's peak RSS bounded, the next call answered), `surface.rs` unit tests |
+| Concurrency cap | a semaphore of `tool_max_concurrent` (8) around each tool call; a refused call is `WC717`, retryable | `test_tool_limits.py` (the third of three concurrent calls on a cap of 2) |
+| Per-tool timeout | the route's `timeout` replaces the server's in `time_limit`; the guard's deadline stops upstream calls and programs with it | `test_tool_limits.py`, `test_guard_scope.py` |
+| Secret values never leave | the declared secrets are read at boot (env, else `NAME_FILE`) into `hygiene.rs`, and every result string (keys too), resource text, prompt message and error message has them, their base64 and URL-encoded forms, and credential-shaped text replaced | `test_secret_hygiene.py` (in-process, stdio stdout and stderr, HTTP and the server log, the CLI), `hygiene.rs` against the shared vectors, a property (`no_registered_value_survives`) |
+| Invisible text | the tag block, bidi controls, zero-width characters and C0/C1 controls are removed from results, resources, prompts, errors, descriptions and titles (a ZWJ between emoji kept) | `test_untrusted.py`, the shared `invisible` vectors in Rust and Python, a property |
+| Untrusted marking | `open_world` tools and every resource carry `_meta["webcortex/untrusted"]` and `"untrusted": true` in the CLI envelope; `"wrap"` fences the text with a per-call nonce. Advice to the model, not a control | `test_untrusted.py` |
+| Terminal escapes | `--text`/`--raw` on a terminal show ESC and C0/C1 controls as `\xNN` | `test_untrusted.py` |
+| Host check, MCP only | see "DNS rebinding" above; a `ToolServer` answers 404 for its tool routes and the control plane | `test_host_check.py` (the Host matrix, WebSocket upgrade and preflight from a rebinding page, every non-MCP path), `middleware.rs` unit tests and a property |
+
+| Audit trail | one JSONL record per call on every agent surface (`audit.rs` `CallLog`): 0600, appended, a symlink refused, values digested unless `audit_args="redacted"` (then cleaned); never a secret or a result | `test_audit.py` (records validate against the shared schema, a planted secret absent, the digest equals the shared canonical form, mode, a failing sink) |
+| Proxy upstreams of a tool server | per-upstream clients whose resolver refuses non-public answers (`netguard.rs`, the shared core's address classes, every answer checked); a private literal is a boot error; path values one segment, dot segments encoded | `test_proxy_tools.py`, `netguard.rs` against the shared `classify_ip` vectors, a property (`proxy_path_values_stay_one_segment`, which found the dot-segment case) |
+
+The scanners in `hygiene.rs` are hand-written with bounded runs: cleaning is linear in the text
+(a test cleans 200 KB of each hostile pattern within the time budget).
+
+**Trust statement for in-process surfaces.** The stdio server and the agent CLI without `--url`
+run with the operating-system user's authority: they hold the app's secrets and database already,
+and whoever can run them can import the module and call the function. Scopes, `--yes` and the
+approval gate are guard rails there, not a boundary. The boundary is the served app; `--url`
+mode and MCP over HTTP are held to it.
+
+**Not changed, on purpose:** no OAuth resource-server mode yet (clients send an API key or a
+bearer JWT); no sampling or elicitation (a second model path, and a way to move the human check
+to the client).
 
 ## Reporting
 

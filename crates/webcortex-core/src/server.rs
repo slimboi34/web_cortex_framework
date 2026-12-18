@@ -62,9 +62,16 @@ static REFUSING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 /// reset, and the reset can discard the 503 before the client reads it. So
 /// the write side is shut first and what the client sent is read for a
 /// moment, in a short task with a ceiling of its own.
-fn refuse(stream: tokio::net::TcpStream) {
+fn refuse(stream: tokio::net::TcpStream, polite: bool) {
     use std::sync::atomic::Ordering;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // A tool server closes at once: a refused connection must not hold a
+    // descriptor for the polite half-second (review round 1: during a burst
+    // those held sockets were what ran a 256-descriptor process out).
+    if !polite {
+        let _ = stream.try_write(&TOO_MANY_CONNECTIONS);
+        return;
+    }
     if REFUSING.fetch_add(1, Ordering::Relaxed) >= MAX_REFUSING {
         REFUSING.fetch_sub(1, Ordering::Relaxed);
         let _ = stream.try_write(&TOO_MANY_CONNECTIONS);
@@ -100,6 +107,13 @@ fn header_read_timeout(request_timeout_secs: u64) -> std::time::Duration {
     std::time::Duration::from_secs(request_timeout_secs.clamp(1, MAX_HEADER_READ_SECS))
 }
 
+/// A tool server's header timeout: at most [`TOOL_SERVER_HEADER_READ_SECS`].
+/// With its connection caps (64 in all, 8 per peer by default), connections
+/// that never finish their headers hold few descriptors for at most that long
+/// (review round 1: 246 such sockets exhausted a 256-descriptor limit for 30 s;
+/// round 2: one peer held all 64 slots, and the window was 10 s).
+const TOOL_SERVER_HEADER_READ_SECS: u64 = 5;
+
 /// The most concurrent streams one HTTP/2 connection may open. Each can hold
 /// a response being sent; hyper's default allowed 200.
 const MAX_H2_STREAMS: u32 = 64;
@@ -119,9 +133,23 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let cfg = app.manifest.server.clone();
-    let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port)
-        .parse()
-        .map_err(|e| format!("bad listen address: {e}"))?;
+    let ip = crate::middleware::listen_ip(&cfg.host).ok_or_else(|| {
+        format!("bad listen address {:?}: give an IP address (127.0.0.1, ::1, [::1], 0.0.0.0) or localhost", cfg.host)
+    })?;
+    let addr = SocketAddr::new(ip, cfg.port);
+    // One rule for every way a tool server is started (`<prog> mcp serve
+    // --http`, `webcortex run`, `app.run()`, WEBCORTEX_HOST): beyond this
+    // machine it needs a credential, because the Host check that guards a
+    // loopback bind does not apply there (review round 1: `webcortex run
+    // --host 0.0.0.0` served every tool to the LAN with none).
+    let auth_configured = !app.manifest.auth.api_keys.is_empty() || app.manifest.auth.jwt.is_some();
+    if cfg.tools_only && !ip.is_loopback() && !auth_configured {
+        return Err(format!(
+            "WC730: a tool server on {} needs a token: use `<prog> mcp serve --http --token-env VAR`, or \
+             configure app.api_key(...) / app.jwt(...); a loopback bind (127.0.0.1, ::1) relies on the Host check",
+            cfg.host
+        ));
+    }
 
     let listener = TcpListener::bind(addr)
         .await
@@ -169,6 +197,7 @@ where
     // in-flight requests were severed when the process exited. Idle keep-alive
     // connections were never told to close, either.
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let live: Arc<Live> = Arc::default();
     tokio::pin!(shutdown);
 
     loop {
@@ -181,116 +210,46 @@ where
                 let (stream, peer) = match accepted {
                     Ok(v) => v,
                     Err(e) => {
-                        tracing::warn!(error = %e, "accept failed");
+                        // Per connection attempt (EMFILE under a flood): budgeted.
+                        if let Some(suppressed) = crate::logpipe::refusal("accept") {
+                            tracing::warn!(error = %e, suppressed, "accept failed");
+                        }
                         continue;
                     }
                 };
-                // Past max_connections a connection is answered and closed
-                // here, without a task, so a flood costs the server nothing
-                // more than the accept. 2.6.0 had no ceiling at all.
-                let Some(slot) = app.admit_connection() else {
-                    tracing::debug!(%peer, max = cfg.max_connections, "connection refused: max_connections open");
-                    refuse(stream);
-                    continue;
-                };
                 let app = app.clone();
-                let header_timeout = header_read_timeout(app.manifest.server.request_timeout_secs);
-                let mut stop = stop_rx.clone();
-                tokio::spawn(async move {
-                    let _slot = slot;
-                    // hyper's header timeout starts once it reads; the auto
-                    // builder's protocol sniff before that waits forever, so
-                    // a client that connects and sends nothing is dropped here.
-                    tokio::select! {
-                        ready = tokio::time::timeout(header_timeout, stream.readable()) => {
-                            if ready.is_err() {
-                                tracing::debug!(%peer, "connection sent nothing; closed");
-                                return;
-                            }
-                        }
-                        _ = stop.changed() => return,
-                    }
-                    let activity = Arc::new(Activity::new());
-                    let io = TokioIo::new(Tracked { inner: stream, activity: activity.clone() });
-                    let in_service = activity.clone();
-                    let svc = service_fn(move |req| {
-                        let app = app.clone();
-                        let client_ip = peer.ip().to_string();
-                        let busy = in_service.begin();
-                        let activity = in_service.clone();
-                        async move {
-                            let mut res = handle(app, req, client_ip).await;
-                            // The connection stays busy until the client has
-                            // taken the whole body, not merely until it was
-                            // built: hyper writes it after this returns.
-                            res.body_mut().arm(activity.start_sending());
-                            drop(busy);
-                            Ok::<_, Infallible>(res)
-                        }
-                    });
-                    let mut builder = auto::Builder::new(TokioExecutor::new());
-                    // hyper applies a header read timeout only when it has a
-                    // timer; without one, slow or silent clients were held forever.
-                    builder.http1().timer(TokioTimer::new()).header_read_timeout(header_timeout);
-                    // Keep-alive pings find a peer that has gone without
-                    // closing; the stream cap bounds what one connection holds.
-                    builder
-                        .http2()
-                        .timer(TokioTimer::new())
-                        .max_concurrent_streams(MAX_H2_STREAMS)
-                        .keep_alive_interval(Some(header_timeout))
-                        .keep_alive_timeout(header_timeout);
-                    let conn = builder.serve_connection_with_upgrades(io, svc);
-                    tokio::pin!(conn);
-                    // hyper's header timeout covers HTTP/1 only. An HTTP/2
-                    // connection — or one that sent part of the HTTP/2
-                    // preface, which the protocol sniff waits on forever —
-                    // was held open indefinitely, so idle sockets could be
-                    // piled up past every timeout. A connection with nothing
-                    // in flight and no bytes moving for the header timeout is
-                    // now closed, whatever its protocol.
-                    //
-                    // A response the client does not read is bounded too.
-                    // Through 2.8.0 any byte moved counted as activity, so a
-                    // client that opened HTTP/2 streams with a zero window
-                    // and pinged, or read 4 KB every few seconds, held every
-                    // response it asked for in memory indefinitely. Now each
-                    // response body must make progress — the client taking
-                    // a piece of it — within the header timeout, or the
-                    // connection is closed; reads and pings do not count.
-                    let tick = (header_timeout / 4).max(std::time::Duration::from_millis(250));
-                    let mut draining = false;
-                    let mut cut_off_at: Option<tokio::time::Instant> = None;
-                    let result = loop {
-                        tokio::select! {
-                            r = conn.as_mut() => break r,
-                            _ = stop.changed(), if !draining => {
-                                // Finish the request in flight, answer it with
-                                // `connection: close`, and close an idle one now.
-                                conn.as_mut().graceful_shutdown();
-                                draining = true;
-                            }
-                            _ = tokio::time::sleep(tick) => {
-                                if activity.send_stalled_for().is_some_and(|d| d >= header_timeout) {
-                                    tracing::debug!(%peer, stalled_secs = header_timeout.as_secs(),
-                                                    "a response was not read; connection closed");
-                                    break Ok(());
-                                }
-                                if cut_off_at.is_some_and(|at| tokio::time::Instant::now() >= at) {
-                                    break Ok(());
-                                }
-                                if !draining && activity.idle_for() >= header_timeout {
-                                    tracing::debug!(%peer, "idle connection closed");
-                                    conn.as_mut().graceful_shutdown();
-                                    draining = true;
-                                    cut_off_at = Some(tokio::time::Instant::now() + header_timeout);
-                                }
-                            }
-                        }
+                let mut header_timeout = header_read_timeout(app.manifest.server.request_timeout_secs);
+                if app.manifest.server.tools_only {
+                    header_timeout = header_timeout.min(std::time::Duration::from_secs(TOOL_SERVER_HEADER_READ_SECS));
+                }
+                let stop = stop_rx.clone();
+                if !app.manifest.server.tools_only {
+                    // Past max_connections a connection is answered and closed here, without a
+                    // task, so a flood costs the server nothing more than the accept.
+                    let Some(peer_slot) = app.admit_peer(peer.ip()) else {
+                        refuse(stream, true);
+                        continue;
                     };
-                    if let Err(e) = result {
-                        tracing::debug!(%peer, error = %e, "connection closed");
-                    }
+                    let Some(slot) = app.admit_connection() else {
+                        tracing::debug!(%peer, max = cfg.max_connections, "connection refused: max_connections open");
+                        refuse(stream, true);
+                        continue;
+                    };
+                    tokio::spawn(serve_connection(app, stream, peer, slot, peer_slot, header_timeout, stop, None));
+                    continue;
+                }
+                // A tool server: when the peer's places (8) or every place (64) are taken, the
+                // oldest connection that has not authenticated is closed to make room; an
+                // authenticated one is never evicted (review round 4, B3: eight idle sockets
+                // from 127.0.0.1 starved a real client on 127.0.0.1).
+                let live = live.clone();
+                tokio::spawn(async move {
+                    let Some((slot, peer_slot)) = admit_evicting(&app, &live, peer).await else {
+                        tracing::debug!(%peer, "connection refused: no place, and none to evict");
+                        refuse(stream, false);
+                        return;
+                    };
+                    serve_connection(app, stream, peer, slot, peer_slot, header_timeout, stop, Some(live)).await;
                 });
             }
         }
@@ -323,7 +282,236 @@ where
     if let Some(exporter) = exporter {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(6), exporter).await;
     }
+    crate::logpipe::flush(std::time::Duration::from_secs(1));
     Ok(())
+}
+
+/// One connection, from its first byte to its close: the protocol sniff, hyper, and the
+/// idle, stalled-response and (on a tool server) pre-auth deadlines.
+#[allow(clippy::too_many_arguments)]
+async fn serve_connection(
+    app: Arc<App>,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    slot: crate::app::ConnectionSlot,
+    peer_slot: crate::app::PeerSlot,
+    header_timeout: std::time::Duration,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    live: Option<Arc<Live>>,
+) {
+    let _slot = slot;
+    let _peer_slot = peer_slot;
+    let accepted = tokio::time::Instant::now();
+    // On a tool server a connection must present a credential within the header timeout of its
+    // accept, whatever anonymous requests (health, 401s) it had answered; and it may be evicted
+    // for a newer one until it does (review round 4, B3).
+    let established = Arc::new(std::sync::atomic::AtomicBool::new(live.is_none()));
+    let evict = Arc::new(tokio::sync::Notify::new());
+    let _registered = live.as_ref().map(|l| l.register(peer.ip(), established.clone(), evict.clone()));
+    // hyper's header timeout starts once it reads; the auto builder's protocol sniff before that
+    // waits forever, so a client that connects and sends nothing is dropped here.
+    tokio::select! {
+        ready = tokio::time::timeout(header_timeout, stream.readable()) => {
+            if ready.is_err() {
+                tracing::debug!(%peer, "connection sent nothing; closed");
+                return;
+            }
+        }
+        _ = stop.changed() => return,
+        _ = evict.notified() => return,
+    }
+        let activity = Arc::new(Activity::new());
+        let io = TokioIo::new(Tracked { inner: stream, activity: activity.clone() });
+        let in_service = activity.clone();
+        let mark = ConnMark(established.clone());
+        let svc = service_fn(move |mut req: Request<Incoming>| {
+            req.extensions_mut().insert(mark.clone());
+            let app = app.clone();
+            let client_ip = peer.ip().to_string();
+            let busy = in_service.begin();
+            let activity = in_service.clone();
+            async move {
+                let mut res = handle(app, req, client_ip).await;
+                // The connection stays busy until the client has
+                // taken the whole body, not merely until it was
+                // built: hyper writes it after this returns.
+                res.body_mut().arm(activity.start_sending());
+                drop(busy);
+                Ok::<_, Infallible>(res)
+            }
+        });
+        let mut builder = auto::Builder::new(TokioExecutor::new());
+        // hyper applies a header read timeout only when it has a
+        // timer; without one, slow or silent clients were held forever.
+        builder.http1().timer(TokioTimer::new()).header_read_timeout(header_timeout);
+        // Keep-alive pings find a peer that has gone without
+        // closing; the stream cap bounds what one connection holds.
+        builder
+            .http2()
+            .timer(TokioTimer::new())
+            .max_concurrent_streams(MAX_H2_STREAMS)
+            .keep_alive_interval(Some(header_timeout))
+            .keep_alive_timeout(header_timeout);
+        let conn = builder.serve_connection_with_upgrades(io, svc);
+        tokio::pin!(conn);
+        // hyper's header timeout covers HTTP/1 only. An HTTP/2
+        // connection — or one that sent part of the HTTP/2
+        // preface, which the protocol sniff waits on forever —
+        // was held open indefinitely, so idle sockets could be
+        // piled up past every timeout. A connection with nothing
+        // in flight and no bytes moving for the header timeout is
+        // now closed, whatever its protocol.
+        //
+        // A response the client does not read is bounded too.
+        // Through 2.8.0 any byte moved counted as activity, so a
+        // client that opened HTTP/2 streams with a zero window
+        // and pinged, or read 4 KB every few seconds, held every
+        // response it asked for in memory indefinitely. Now each
+        // response body must make progress — the client taking
+        // a piece of it — within the header timeout, or the
+        // connection is closed; reads and pings do not count.
+        let tick = (header_timeout / 4).max(std::time::Duration::from_millis(250));
+        let mut draining = false;
+        let mut cut_off_at: Option<tokio::time::Instant> = None;
+        let result = loop {
+            tokio::select! {
+                r = conn.as_mut() => break r,
+                _ = evict.notified() => {
+                    tracing::debug!(%peer, "connection evicted: not authenticated, and a newer one needed its place");
+                    break Ok(());
+                }
+                _ = stop.changed(), if !draining => {
+                    // Finish the request in flight, answer it with
+                    // `connection: close`, and close an idle one now.
+                    conn.as_mut().graceful_shutdown();
+                    draining = true;
+                }
+                _ = tokio::time::sleep(tick) => {
+                    if !established.load(std::sync::atomic::Ordering::Acquire) && accepted.elapsed() >= header_timeout {
+                        tracing::debug!(%peer, "no credential within the pre-auth deadline; connection closed");
+                        break Ok(());
+                    }
+                    if activity.send_stalled_for().is_some_and(|d| d >= header_timeout) {
+                        tracing::debug!(%peer, stalled_secs = header_timeout.as_secs(),
+                                        "a response was not read; connection closed");
+                        break Ok(());
+                    }
+                    if cut_off_at.is_some_and(|at| tokio::time::Instant::now() >= at) {
+                        break Ok(());
+                    }
+                    if !draining && activity.idle_for() >= header_timeout {
+                        tracing::debug!(%peer, "idle connection closed");
+                        conn.as_mut().graceful_shutdown();
+                        draining = true;
+                        cut_off_at = Some(tokio::time::Instant::now() + header_timeout);
+                    }
+                }
+            }
+        };
+        if let Err(e) = result {
+            tracing::debug!(%peer, error = %e, "connection closed");
+        }
+}
+
+/// Marks the connection a request arrived on as authenticated (see [`serve_connection`]).
+#[derive(Clone)]
+struct ConnMark(Arc<std::sync::atomic::AtomicBool>);
+
+/// How long a new connection is safe from eviction (review round 4 follow-up).
+const EVICTION_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A tool server's open connections, for eviction (review round 4, B3).
+#[derive(Default)]
+struct Live {
+    next: std::sync::atomic::AtomicU64,
+    conns: std::sync::Mutex<Vec<LiveConn>>,
+}
+
+struct LiveConn {
+    id: u64,
+    peer: std::net::IpAddr,
+    accepted: std::time::Instant,
+    established: Arc<std::sync::atomic::AtomicBool>,
+    evict: Arc<tokio::sync::Notify>,
+}
+
+/// Removes a connection from [`Live`] when it ends.
+struct Registered(Arc<Live>, u64);
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        self.0.conns.lock().unwrap_or_else(|p| p.into_inner()).retain(|c| c.id != self.1);
+    }
+}
+
+impl Live {
+    fn register(self: &Arc<Self>, peer: std::net::IpAddr, established: Arc<std::sync::atomic::AtomicBool>,
+                evict: Arc<tokio::sync::Notify>) -> Registered {
+        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let peer = crate::app::peer_key(peer);
+        let accepted = std::time::Instant::now();
+        self.conns.lock().unwrap_or_else(|p| p.into_inner()).push(LiveConn { id, peer, accepted, established, evict });
+        Registered(self.clone(), id)
+    }
+
+    /// Tell the oldest connection that has not authenticated (of `peer`, when given) to close.
+    fn evict_oldest(&self, peer: Option<std::net::IpAddr>) -> bool {
+        self.evict_oldest_at(peer, std::time::Instant::now())
+    }
+
+    fn evict_oldest_at(&self, peer: Option<std::net::IpAddr>, now: std::time::Instant) -> bool {
+        let conns = self.conns.lock().unwrap_or_else(|p| p.into_inner());
+        let peer = peer.map(crate::app::peer_key);
+        // The oldest unauthenticated connection past EVICTION_GRACE goes first, so a client that
+        // sends at once has time to authenticate before a burst arriving with it takes its place;
+        // only when every candidate is younger does the oldest of them go, so a flood of fresh
+        // connections cannot lock everyone out (review round 4 follow-up).
+        let candidates = || {
+            conns.iter().filter(|c| {
+                !c.established.load(std::sync::atomic::Ordering::Acquire) && peer.is_none_or(|p| p == c.peer)
+            })
+        };
+        let chosen = candidates()
+            .find(|c| now.saturating_duration_since(c.accepted) >= EVICTION_GRACE)
+            .or_else(|| candidates().next());
+        match chosen {
+            Some(c) => {
+                c.evict.notify_one();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// A place for a new connection on a tool server: when the peer's or the server's places are
+/// taken, the oldest unauthenticated connection is told to close, and its place awaited briefly.
+async fn admit_evicting(
+    app: &Arc<App>,
+    live: &Live,
+    peer: SocketAddr,
+) -> Option<(crate::app::ConnectionSlot, crate::app::PeerSlot)> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut asked = false;
+    loop {
+        let peer_slot = app.admit_peer(peer.ip());
+        let peer_full = peer_slot.is_none();
+        if let Some(p) = peer_slot
+            && let Some(slot) = app.admit_connection()
+        {
+            return Some((slot, p));
+        }
+        if !asked {
+            if !live.evict_oldest(peer_full.then_some(peer.ip())) {
+                return None;
+            }
+            asked = true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
 }
 
 /// What a connection is doing: when bytes last moved, how many requests are
@@ -442,6 +630,18 @@ pub struct OutBody {
 enum Source {
     Bytes(Bytes),
     File { file: tokio::fs::File, buf: Vec<u8> },
+    /// Frames as they are produced; the producing task is aborted when the
+    /// body is dropped (the client left), so the call stops.
+    Stream { rx: tokio::sync::mpsc::Receiver<Bytes>, _task: AbortOnDrop },
+}
+
+/// Aborts a task when dropped.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl OutBody {
@@ -455,6 +655,11 @@ impl OutBody {
             source: Source::File { file: tokio::fs::File::from_std(file), buf: Vec::new() },
             sending: None,
         }
+    }
+
+    /// A body of unknown length, sent frame by frame as `rx` yields them.
+    fn stream(rx: tokio::sync::mpsc::Receiver<Bytes>, task: tokio::task::AbortHandle) -> Self {
+        Self { remaining: u64::MAX, source: Source::Stream { rx, _task: AbortOnDrop(task) }, sending: None }
     }
 
     /// Hold the connection's send clock until the body is done.
@@ -489,8 +694,32 @@ impl hyper::body::Body for OutBody {
             this.sending = None;
             return Poll::Ready(None);
         }
+        if let Source::Stream { rx, .. } = &mut this.source {
+            return match rx.poll_recv(cx) {
+                Poll::Ready(Some(frame)) => {
+                    if let Some(s) = &this.sending {
+                        s.progress();
+                    }
+                    Poll::Ready(Some(Ok(hyper::body::Frame::data(frame))))
+                }
+                Poll::Ready(None) => {
+                    this.remaining = 0;
+                    this.sending = None;
+                    Poll::Ready(None)
+                }
+                // Polled, so the client is taking what is sent; the wait is
+                // the producer's. Keep-alive frames cover a long wait.
+                Poll::Pending => {
+                    if let Some(s) = &this.sending {
+                        s.progress();
+                    }
+                    Poll::Pending
+                }
+            };
+        }
         let want = BODY_CHUNK.min(usize::try_from(this.remaining).unwrap_or(BODY_CHUNK));
         let chunk = match &mut this.source {
+            Source::Stream { .. } => return Poll::Ready(None),
             Source::Bytes(bytes) => bytes.split_to(want.min(bytes.len())),
             Source::File { file, buf } => {
                 buf.resize(want, 0);
@@ -518,6 +747,9 @@ impl hyper::body::Body for OutBody {
     }
 
     fn size_hint(&self) -> hyper::body::SizeHint {
+        if matches!(self.source, Source::Stream { .. }) {
+            return hyper::body::SizeHint::default();
+        }
         hyper::body::SizeHint::with_exact(self.remaining)
     }
 }
@@ -683,8 +915,9 @@ async fn handle(app: Arc<App>, req: Request<Incoming>, client_ip: String) -> Res
         }
     };
     let (mut res, mut file) = match reply {
-        Reply::Full(res) => (res, None),
-        Reply::File { head, file, len } => (head, Some((file, len))),
+        Reply::Full(res) => (res, Body::None),
+        Reply::File { head, file, len } => (head, Body::File(file, len)),
+        Reply::Stream { head, rx, task } => (head, Body::Stream(rx, task)),
     };
 
     strip_framing_headers(&mut res);
@@ -702,7 +935,7 @@ async fn handle(app: Arc<App>, req: Request<Incoming>, client_ip: String) -> Res
             "handler produced a response that cannot be sent; returning 500"
         );
         res = WebCortexResponse::coded(500, "WC001", format!("the handler's response could not be sent: {problem}"));
-        file = None;
+        file = Body::None;
     }
 
     // Applied on every exit path, including errors and rejections. The id is
@@ -717,7 +950,7 @@ async fn handle(app: Arc<App>, req: Request<Incoming>, client_ip: String) -> Res
     dedupe_content_type(&mut res.headers);
 
     let elapsed_us = started.elapsed().as_micros() as u64;
-    let target = if control_path(&path, &app.manifest.server.control_prefix).is_some() {
+    let target = if control_rest(&app, &path).is_some() {
         crate::status::Target::Control
     } else {
         let id = app.route_id_for(&method, &path).or_else(|| {
@@ -733,16 +966,41 @@ async fn handle(app: Arc<App>, req: Request<Incoming>, client_ip: String) -> Res
     let code = if res.status >= 400 { res.error_code() } else { None };
     app.recorder().record_request(target, &method, &path, res.status, elapsed_us, &request_id, code.as_deref());
 
-    tracing::info!(
-        request_id = %request_id,
-        method = %method,
-        path = %path,
-        status = res.status,
-        code = code.as_deref().unwrap_or("-"),
-        principal = %principal_id,
-        elapsed_us,
-        "request"
-    );
+    // An error answered to a caller with no accepted credential (refused before
+    // authentication, a failed credential, an anonymous caller) and every rate
+    // limit is a line anyone can cause: those are budgeted per code (logpipe).
+    // The recorder above still counts every one of them.
+    let unauthenticated = matches!(principal_id.as_str(), "-" | "invalid" | "anonymous");
+    let budgeted = (res.status >= 400 && unauthenticated) || res.status == 429;
+    let suppressed = if budgeted {
+        crate::logpipe::refusal(code.as_deref().unwrap_or("error"))
+    } else {
+        Some(0)
+    };
+    match suppressed {
+        Some(0) => tracing::info!(
+            request_id = %request_id,
+            method = %method,
+            path = %path,
+            status = res.status,
+            code = code.as_deref().unwrap_or("-"),
+            principal = %principal_id,
+            elapsed_us,
+            "request"
+        ),
+        Some(suppressed) => tracing::info!(
+            request_id = %request_id,
+            method = %method,
+            path = %path,
+            status = res.status,
+            code = code.as_deref().unwrap_or("-"),
+            principal = %principal_id,
+            elapsed_us,
+            suppressed,
+            "request"
+        ),
+        None => {}
+    }
     to_hyper(res, file)
 }
 
@@ -767,6 +1025,36 @@ async fn route_request(
         headers.insert("host".into(), authority.as_str().to_string());
     }
     let origin = headers.get("origin").cloned();
+
+    // 0. The Host check (2.11), before routing and before the cross-origin
+    //    check: on a loopback bind of a tool server (or of an app with
+    //    allowed_hosts) a request must name this machine. A page whose own name
+    //    was rebound to 127.0.0.1 is same-origin with itself and sends its name.
+    if app.host_check() && !middleware::host_allowed(&headers, &app.manifest.server.allowed_hosts) {
+        if let Some(suppressed) = crate::logpipe::refusal("host") {
+            tracing::warn!(
+                request_id = %request_id,
+                method = %method,
+                path = %path,
+                suppressed,
+                "refused a request whose Host does not name this machine (DNS rebinding?)"
+            );
+        }
+        return (
+            Reply::Full(WebCortexResponse::coded(403, "WC731", "the Host header does not name this machine")),
+            "-".into(),
+        );
+    }
+    // 0b. A tool server serves MCP over HTTP and nothing else: its tools are
+    //     reached only through the MCP endpoint (where scopes, the gate, the
+    //     limits and the result hygiene apply), never as plain routes, and the
+    //     control plane (status, traces, audit, OpenAPI) is not served.
+    if app.manifest.server.tools_only && !matches!(control_rest(app, &path), Some("/mcp" | "/health")) {
+        return (
+            Reply::Full(WebCortexResponse::coded(404, "WC201", format!("no route for {method} {path}"))),
+            "-".into(),
+        );
+    }
 
     // 1. CORS preflight, before any rejection could pre-empt it. Only a
     //    browser's OPTIONS (one carrying an Origin) is treated as a preflight;
@@ -795,14 +1083,18 @@ async fn route_request(
             .get("host")
             .cloned()
             .or_else(|| uri.authority().map(|a| a.as_str().to_string()));
-        if !middleware::cross_origin_allowed(&headers, host.as_deref(), &app.manifest.cors) {
-            tracing::warn!(
-                request_id = %request_id,
-                method = %method,
-                path = %path,
-                origin = origin.as_deref().unwrap_or("-"),
-                "refused a cross-origin browser request; list the origin in cors() to allow it"
-            );
+        if !middleware::cross_origin_allowed(&headers, host.as_deref(), &app.manifest.cors)
+        {
+            if let Some(suppressed) = crate::logpipe::refusal("cross_origin") {
+                tracing::warn!(
+                    request_id = %request_id,
+                    method = %method,
+                    path = %path,
+                    origin = origin.as_deref().unwrap_or("-"),
+                    suppressed,
+                    "refused a cross-origin browser request; list the origin in cors() to allow it"
+                );
+            }
             let mut res = WebCortexResponse::coded(403, "WC605", "cross-origin request refused");
             finish_cors(app, &mut res, origin.as_deref());
             return (Reply::Full(res), "-".into());
@@ -851,6 +1143,14 @@ async fn route_request(
         }
     };
     let principal_id = principal.id.clone();
+    // The connection has authenticated: a credential the app accepts, or, on a tool server with no
+    // authentication at all (`--no-token`), a call to the MCP endpoint (review round 4, B3).
+    if let Some(mark) = req.extensions().get::<ConnMark>() {
+        let auth_configured = !app.manifest.auth.api_keys.is_empty() || app.manifest.auth.jwt.is_some();
+        if !principal.is_anonymous() || (!auth_configured && control_rest(app, &path) == Some("/mcp")) {
+            mark.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
 
     // 3. Rate limit, keyed by principal so one tenant cannot exhaust another,
     //    falling back to client IP for anonymous traffic.
@@ -890,7 +1190,7 @@ async fn route_request(
     //    control plane's admin scope — before reading a byte of it. Through
     //    2.8.0 up to 32 MB was buffered (and `100 Continue` sent) first, from
     //    anyone, for a request that was always going to be refused.
-    let control = control_path(&path, &app.manifest.server.control_prefix);
+    let control = control_rest(app, &path);
     let refused = match control {
         Some(rest) => control_refusal(app, rest, &principal),
         None => app.refusal(&method, &path, &principal),
@@ -924,7 +1224,13 @@ async fn route_request(
     };
 
     let mut reply = if let Some(rest) = control {
-        Reply::Full(control_plane(app, &method, rest, &body, &principal, request_id).await)
+        let rate_key = app.rate_limiter.is_some().then(|| rate_key.clone());
+        if rest == "/mcp" && method == "POST" {
+            mcp_post(app, body, headers, principal, request_id, rate_key).await
+        } else {
+            let mcp = McpRequest { headers: &headers, rate_key };
+            Reply::Full(control_plane(app, &method, rest, &body, &principal, request_id, mcp).await)
+        }
     } else {
         let timeout = std::time::Duration::from_secs(secs);
         // The run a request starts writes its trace id here, so a 504 can
@@ -956,7 +1262,9 @@ async fn route_request(
     };
 
     match &mut reply {
-        Reply::Full(res) | Reply::File { head: res, .. } => finish_cors(app, res, origin.as_deref()),
+        Reply::Full(res) | Reply::File { head: res, .. } | Reply::Stream { head: res, .. } => {
+            finish_cors(app, res, origin.as_deref())
+        }
     }
     (reply, principal_id)
 }
@@ -1052,6 +1360,17 @@ fn control_path<'p>(path: &'p str, prefix: &str) -> Option<&'p str> {
         Some(trimmed) if !trimmed.is_empty() => trimmed,
         _ => rest,
     })
+}
+
+/// The control-plane endpoint `path` names, if any: a path under the control
+/// prefix, or `app.mcp(mount=...)`, which serves the MCP endpoint (`/mcp`).
+fn control_rest<'p>(app: &App, path: &'p str) -> Option<&'p str> {
+    if let Some(mount) = &app.manifest.mcp.mount
+        && (path == mount || path.strip_suffix('/') == Some(mount.as_str()))
+    {
+        return Some("/mcp");
+    }
+    control_path(path, &app.manifest.server.control_prefix)
 }
 
 /// Add a response header unless the response already carries one by that name.
@@ -1197,6 +1516,137 @@ async fn drain(body: &mut Incoming) {
 /// Everything except `/health` requires the `webcortex:admin` scope when any
 /// authentication is configured. An open MCP endpoint is an open door to every
 /// tool in the app.
+/// `POST {control}/mcp`. A `tools/call` that asked for progress, from a
+/// client that accepts `text/event-stream`, of an agent, behaviour or flow,
+/// is answered as SSE: progress notifications, then the result, with a
+/// keep-alive comment inside the send-stall window; the client closing the
+/// stream aborts the call. A `tools/call` from an authenticated caller runs as
+/// its own task, so a legacy `notifications/cancelled` from that caller can
+/// stop it. Everything else is one JSON answer.
+async fn mcp_post(
+    app: &Arc<App>,
+    body: Bytes,
+    headers: std::collections::BTreeMap<String, String>,
+    principal: Principal,
+    request_id: &str,
+    rate_key: Option<String>,
+) -> Reply {
+    if mcp::wants_stream(app, &body, &headers) {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+        let app = app.clone();
+        let request_id = request_id.to_string();
+        let every = header_read_timeout(app.manifest.server.request_timeout_secs)
+            .div_f64(3.0)
+            .min(std::time::Duration::from_secs(15))
+            .max(std::time::Duration::from_millis(200));
+        let task = tokio::spawn(async move {
+            let progress_tx = tx.clone();
+            let factory = move |token: &serde_json::Value| {
+                let (token, tx) = (token.clone(), progress_tx.clone());
+                Some(crate::surface::ProgressSink::new(move |p| {
+                    // Best effort: a client not reading loses progress, not the result.
+                    let _ = tx.try_send(sse_frame(&crate::surface::progress_notification(&token, &p)));
+                }))
+            };
+            let conn = mcp::Conn {
+                caller: &principal,
+                surface: crate::surface::Surface::McpHttp,
+                request_id: &request_id,
+                headers: Some(&headers),
+                rate_key,
+                prepaid: true,
+                progress: Some(&factory),
+            };
+            let work = Box::pin(mcp::process(&app, &body, &conn));
+            tokio::pin!(work);
+            let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+            let answer = loop {
+                tokio::select! {
+                    answer = &mut work => break answer,
+                    _ = tick.tick() => {
+                        if tx.send(Bytes::from_static(b": keep-alive\n\n")).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            };
+            if let Some(v) = answer.body {
+                let _ = tx.send(sse_frame(&v)).await;
+            }
+        });
+        let head = WebCortexResponse {
+            status: 200,
+            headers: vec![
+                ("content-type".into(), "text/event-stream".into()),
+                ("cache-control".into(), "no-cache".into()),
+                ("x-accel-buffering".into(), "no".into()),
+            ],
+            body: Bytes::new(),
+        };
+        return Reply::Stream { head, rx, task: task.abort_handle() };
+    }
+
+    let conn_parts = (principal, headers, request_id.to_string(), rate_key);
+    let cancel_key = mcp::call_id(&body)
+        .filter(|_| !conn_parts.0.is_anonymous())
+        .map(|id| (conn_parts.0.id.clone(), id));
+    let Some(key) = cancel_key else {
+        let (principal, headers, request_id, rate_key) = &conn_parts;
+        let conn = mcp::Conn {
+            caller: principal,
+            surface: crate::surface::Surface::McpHttp,
+            request_id,
+            headers: Some(headers),
+            rate_key: rate_key.clone(),
+            prepaid: true,
+            progress: None,
+        };
+        return Reply::Full(Box::pin(mcp::handle_http(app, &body, &conn)).await);
+    };
+    let task_app = app.clone();
+    let task = tokio::spawn(async move {
+        let (principal, headers, request_id, rate_key) = conn_parts;
+        let conn = mcp::Conn {
+            caller: &principal,
+            surface: crate::surface::Surface::McpHttp,
+            request_id: &request_id,
+            headers: Some(&headers),
+            rate_key,
+            prepaid: true,
+            progress: None,
+        };
+        Box::pin(mcp::handle_http(&task_app, &body, &conn)).await
+    });
+    app.mcp_in_flight().lock().unwrap_or_else(|p| p.into_inner()).insert(key.clone(), task.abort_handle());
+    // Dropped with this request (the client left): the call stops too.
+    let guard = AbortOnDrop(task.abort_handle());
+    let outcome = task.await;
+    drop(guard); // aborting a finished task does nothing
+    app.mcp_in_flight().lock().unwrap_or_else(|p| p.into_inner()).remove(&key);
+    Reply::Full(match outcome {
+        Ok(res) => res,
+        // Cancelled by its caller: no answer is owed (202, empty).
+        Err(e) if e.is_cancelled() => WebCortexResponse { status: 202, headers: vec![], body: Bytes::new() },
+        Err(_) => WebCortexResponse::coded(500, "WC001", "internal error"),
+    })
+}
+
+/// One JSON-RPC message as an SSE event.
+fn sse_frame(msg: &serde_json::Value) -> Bytes {
+    let mut out = b"event: message\ndata: ".to_vec();
+    out.extend(serde_json::to_vec(msg).unwrap_or_default());
+    out.extend_from_slice(b"\n\n");
+    Bytes::from(out)
+}
+
+/// What the MCP endpoint needs from the HTTP request beyond the body.
+struct McpRequest<'a> {
+    headers: &'a std::collections::BTreeMap<String, String>,
+    /// The caller's rate-limit key: a legacy batch's second and later
+    /// `tools/call` each cost a token (the POST paid for the first).
+    rate_key: Option<String>,
+}
+
 async fn control_plane(
     app: &Arc<App>,
     method: &str,
@@ -1204,6 +1654,7 @@ async fn control_plane(
     body: &[u8],
     principal: &Principal,
     request_id: &str,
+    mcp_req: McpRequest<'_>,
 ) -> WebCortexResponse {
     let auth_configured = !app.manifest.auth.api_keys.is_empty() || app.manifest.auth.jwt.is_some();
     if let Some(refused) = control_refusal(app, rest, principal) {
@@ -1213,6 +1664,20 @@ async fn control_plane(
     // HEAD is GET without the body; hyper drops the body.
     let method = if method == "HEAD" { "GET" } else { method };
     match (method, rest) {
+        // Every tool slot held by bodies past their timeout for longer than
+        // stuck_grace: unhealthy (decision D3), so a supervisor can restart it.
+        ("GET", "/health") if app.stuck().unhealthy() => WebCortexResponse::json(
+            503,
+            &serde_json::json!({"ok": false, "error": {"code": "WC717",
+                "message": "every tool slot is held by a tool body past its timeout"}}),
+        ),
+        // A tool server tells an unauthenticated caller it is alive, nothing
+        // more (review round 1: name, version, tool count and pending approvals
+        // went to anyone who asked). A web app keeps its documented health
+        // detail, which `doctor` and load balancers read.
+        ("GET", "/health") if principal.is_anonymous() && app.manifest.server.tools_only => {
+            WebCortexResponse::json(200, &serde_json::json!({"ok": true}))
+        }
         ("GET", "/health") => WebCortexResponse::json(
             200,
             &serde_json::json!({
@@ -1355,16 +1820,22 @@ async fn control_plane(
             }),
         ),
 
-        ("POST", "/mcp") => mcp::handle_request(app, body, principal, request_id).await,
+        ("POST", "/mcp") => {
+            let conn = mcp::Conn {
+                caller: principal,
+                surface: crate::surface::Surface::McpHttp,
+                request_id,
+                headers: Some(mcp_req.headers),
+                rate_key: mcp_req.rate_key,
+                prepaid: true,
+                progress: None,
+            };
+            mcp::handle_http(app, body, &conn).await
+        }
 
-        ("GET", "/mcp") => WebCortexResponse::json(
-            200,
-            &serde_json::json!({
-                "transport": "streamable-http",
-                "protocolVersion": mcp::PROTOCOL_VERSION,
-                "hint": "POST JSON-RPC to this endpoint",
-            }),
-        ),
+        // 2026-07-28: no server stream, no session to delete (was a 200 info
+        // document through 2.10).
+        ("GET" | "DELETE", "/mcp") => mcp::method_not_allowed(method),
 
         ("GET", "/routes") => WebCortexResponse::json(
             200,
@@ -1418,6 +1889,7 @@ async fn control_plane(
                     "policy": a.policy,
                     "options": a.options,
                     "output_schema": a.output_schema,
+                    "betas": a.betas,
                 })).collect::<Vec<_>>()
             }),
         ),
@@ -1453,16 +1925,29 @@ async fn control_plane(
 
 /// The refusal for a control-plane request the caller may not make: every
 /// endpoint but `/health` needs `webcortex:admin` once any authentication is
-/// configured.
+/// configured, except the MCP endpoint, which `webcortex:mcp` also reaches.
+/// That scope grants reaching `/mcp` and nothing else: tools, resources and
+/// prompts are still held to their own scopes, and the built-ins to admin.
 fn control_refusal(app: &App, rest: &str, principal: &Principal) -> Option<WebCortexResponse> {
     let auth_configured = !app.manifest.auth.api_keys.is_empty() || app.manifest.auth.jwt.is_some();
     if !auth_configured || rest == "/health" || principal.has_scope("webcortex:admin") {
         return None;
     }
+    if rest == "/mcp" && principal.has_scope(MCP_SCOPE) {
+        return None;
+    }
     let status = if principal.is_anonymous() { 401 } else { 403 };
     let code = if status == 401 { "WC604" } else { "WC602" };
-    Some(WebCortexResponse::coded(status, code, "the webcortex control plane requires the 'webcortex:admin' scope"))
+    let message = if rest == "/mcp" {
+        "the MCP endpoint requires the 'webcortex:mcp' (or 'webcortex:admin') scope"
+    } else {
+        "the webcortex control plane requires the 'webcortex:admin' scope"
+    };
+    Some(WebCortexResponse::coded(status, code, message))
 }
+
+/// The scope that reaches the MCP endpoint and nothing else on the control plane.
+pub const MCP_SCOPE: &str = "webcortex:mcp";
 
 /// Best-effort extraction of a panic message for the log. Never surfaced to the
 /// client, which only ever sees "internal error".
@@ -1476,14 +1961,22 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     "non-string panic payload".to_string()
 }
 
-fn to_hyper(res: WebCortexResponse, file: Option<(std::fs::File, u64)>) -> Response<OutBody> {
+/// Where a response's body comes from, beyond the bytes in the response.
+enum Body {
+    None,
+    File(std::fs::File, u64),
+    Stream(tokio::sync::mpsc::Receiver<Bytes>, tokio::task::AbortHandle),
+}
+
+fn to_hyper(res: WebCortexResponse, source: Body) -> Response<OutBody> {
     let mut builder = Response::builder().status(res.status);
     for (k, v) in &res.headers {
         builder = builder.header(k.as_str(), v.as_str());
     }
-    let body = match file {
-        Some((file, len)) => OutBody::file(file, len),
-        None => OutBody::bytes(res.body),
+    let body = match source {
+        Body::File(file, len) => OutBody::file(file, len),
+        Body::Stream(rx, task) => OutBody::stream(rx, task),
+        Body::None => OutBody::bytes(res.body),
     };
     builder.body(body).unwrap_or_else(|e| {
         Response::builder()
@@ -1496,6 +1989,41 @@ fn to_hyper(res: WebCortexResponse, file: Option<(std::fs::File, u64)>) -> Respo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eviction_prefers_connections_past_the_grace_then_the_oldest() {
+        // Review round 4 follow-up: a fresh connection (the client that just sent its request) is
+        // spared while an older unauthenticated one exists; an authenticated one never goes.
+        let live = Live::default();
+        let t0 = std::time::Instant::now();
+        let peer: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let conn = |id: u64, age_ms: u64, established: bool| LiveConn {
+            id,
+            peer,
+            accepted: t0 + std::time::Duration::from_millis(1000 - age_ms),
+            established: Arc::new(std::sync::atomic::AtomicBool::new(established)),
+            evict: Arc::new(tokio::sync::Notify::new()),
+        };
+        let now = t0 + std::time::Duration::from_millis(1000);
+        {
+            let mut conns = live.conns.lock().unwrap();
+            conns.push(conn(1, 900, true)); // authenticated: never
+            conns.push(conn(2, 100, false)); // fresh
+            conns.push(conn(3, 700, false)); // past the grace
+        }
+        let notified = |id: u64| {
+            let conns = live.conns.lock().unwrap();
+            let c = conns.iter().find(|c| c.id == id).unwrap();
+            futures::FutureExt::now_or_never(c.evict.notified()).is_some()
+        };
+        assert!(live.evict_oldest_at(Some(peer), now));
+        assert!(notified(3) && !notified(2) && !notified(1));
+        live.conns.lock().unwrap().retain(|c| c.id != 3);
+        assert!(live.evict_oldest_at(Some(peer), now), "only fresh ones left: the oldest of them goes");
+        assert!(notified(2) && !notified(1));
+        live.conns.lock().unwrap().retain(|c| c.id != 2);
+        assert!(!live.evict_oldest_at(Some(peer), now), "an authenticated connection is never evicted");
+    }
 
     #[test]
     fn repeated_request_headers_are_joined_and_non_ascii_is_kept() {
