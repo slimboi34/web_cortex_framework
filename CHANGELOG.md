@@ -117,7 +117,7 @@ regression test:
 
 `tests/test_2_11_your_ai_api.py` (17), Rust `agent.rs` `limits_tests` (5), `provider.rs`
 `hardening_tests` (6) and two `flow.rs` tests. Locally on CPython 3.13: 2,690 Python passed
-(1 xfail), 478 webcortex-core and 13 webcortex-py Rust tests, clippy `-D warnings` clean on both
+(1 xfail; 2,691 with the ported guard test), 478 webcortex-core and 13 webcortex-py Rust tests, clippy `-D warnings` clean on both
 crates, `mkdocs build --strict`, `cargo audit` and `pip-audit` clean. The realtime stress tests
 now run under a 120 s per-test timeout (`pytest-timeout`, in CI and the `dev` extra) that dumps
 every thread's stack, so a hang fails fast and names the test.
@@ -130,9 +130,11 @@ Found by the first CI runs of the merged branch (the agent-surface work had neve
   python312.dll); on that target an `atexit` hook now marks interpreter exit.
 - `webcortex run` failed to boot (`WC101`) on a Windows cp1252 console because the banner prints
   `⚠`, `→` and `≤`; the CLIs now replace characters the console cannot encode.
-- Strict mode refused a declared `app.program(...)` on CPython 3.14/Linux, where `subprocess`
-  uses `os.posix_spawn`; while the tripwire is installed WebCortex keeps `subprocess` on its
-  fork/exec path (the shared guard core's own fix is requested of Jongo, which owns it).
+- Strict mode refused a declared `app.program(...)` on Linux with CPython 3.13+, where
+  `subprocess.Popen` starts the child through `os.posix_spawn`. Fixed in the shared guard core
+  (`guard/_core.py`, synced byte for byte from Jongo 0.9.0's release branch, with
+  `tests/agent_security_vectors.json`'s `core_sha256`); Jongo's regression test
+  `test_a_declared_program_may_be_started_by_popen_through_posix_spawn` is ported.
 - `tests/test_stress_realtime.py::test_a_reconnect_storm_releases_every_subscription` failed on
   slow macOS runners (the v2.10.0 release run). Not a leak: every storm subscription is released
   before the loop ends. The test read its baseline while the previous test's stalled viewers on

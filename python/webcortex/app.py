@@ -3639,16 +3639,9 @@ def _install_tripwire() -> None:
     """Install the shared core's audit hook, priming ``tempfile.gettempdir()`` first: the hook
     asks it for the temp directory, and its first call writes a probe file, which re-enters the
     hook and deadlocks on tempfile's own lock (filed in SHARED_CHANGE_REQUESTS)."""
-    import subprocess
     import tempfile
 
     tempfile.gettempdir()
-    # CPython 3.14 on Linux starts most subprocesses through os.posix_spawn, which raises its
-    # own audit event after subprocess.Popen's; the shared core lets a declared program through
-    # only on the Popen event, so strict mode refused app.program(...).run(). Until the shared
-    # core accepts a declared path on os.posix_spawn too (requested of Jongo, which owns it),
-    # Popen keeps to fork_exec while the tripwire is installed.
-    subprocess._USE_POSIX_SPAWN = False
     _guard._core.install_tripwire()
 
 

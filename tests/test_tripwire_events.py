@@ -28,9 +28,6 @@ from webcortex.guard import _core as core
 
 @pytest.fixture(scope="module", autouse=True)
 def tripwire():
-    # As webcortex.app._install_tripwire does: on 3.14/Linux Popen would otherwise go through
-    # os.posix_spawn, whose audit event the shared core does not match to a declared program.
-    subprocess._USE_POSIX_SPAWN = False
     assert core.install_tripwire() is True
     assert core.install_tripwire() is True  # idempotent
     yield
@@ -155,6 +152,25 @@ def test_programs(tmp_path):
         # the declared program itself, by its absolute path, is allowed
         assert subprocess.run([sys.executable, "-c", "print(1)"], capture_output=True).returncode == 0
         assert core.run_program(policy, ["python", "-c", "print(2)"]).stdout.strip() == "2"  # the helper
+
+
+@pytest.mark.skipif(not hasattr(os, "posix_spawn"), reason="no posix_spawn")
+def test_a_declared_program_may_be_started_by_popen_through_posix_spawn(monkeypatch):
+    """CPython 3.13+ on Linux starts Popen's child with os.posix_spawn: the declared program still runs.
+    (Ported from Jongo with the shared core fix, 2.11.0.)"""
+    events = []
+    sys.addaudithook(lambda event, args: events.append(event) if event == "os.posix_spawn" else None)
+    monkeypatch.setattr(subprocess, "_USE_POSIX_SPAWN", True)
+    policy = strict(programs=[("python", sys.executable)])
+    with core.scope(policy):
+        done = subprocess.run([sys.executable, "-c", "print(1)"], capture_output=True, close_fds=False)
+        assert done.returncode == 0
+        error = tripped(subprocess.run, ["/bin/echo", "x"], capture_output=True, close_fds=False)
+        assert error.detail["event"] == "subprocess.Popen"
+    if not events:
+        pytest.skip("this Python didn't use posix_spawn for Popen")
+    with core.scope(strict()):
+        tripped(os.posix_spawn, "/bin/echo", ["echo", "x"], dict(os.environ))   # outside Popen: refused
 
 
 @pytest.mark.skipif(not hasattr(os, "posix_spawn"), reason="no posix_spawn")

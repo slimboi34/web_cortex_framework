@@ -2620,6 +2620,19 @@ _WRITE_EVENTS = {"os.remove", "os.rename", "os.rmdir", "os.mkdir", "os.chmod", "
 _DIR_FD_ARGS = {"os.mkdir": {0: 2}, "os.remove": {0: 1}, "os.rmdir": {0: 1}, "os.rename": {0: 2, 1: 3},
                 "os.link": {0: 2, 1: 3}, "os.symlink": {1: 2}, "os.chmod": {0: 2}, "os.chown": {0: 3},
                 "os.utime": {0: 3}}
+def _inside_popen() -> bool:
+    """Whether the current audit event comes from subprocess.Popen starting its child."""
+    target = getattr(getattr(subprocess.Popen, "_execute_child", None), "__code__", None)
+    frame = sys._getframe(1)
+    for _ in range(8):
+        if frame is None:
+            return False
+        if frame.f_code is target:
+            return True
+        frame = frame.f_back
+    return False
+
+
 _PROC_EVENTS = {"subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.spawn", "pty.spawn", "os.fork",
                 "os.forkpty", "os.startfile", "os.popen", "_winapi.CreateProcess"}
 _OPEN_DIR_FD: contextvars.ContextVar = contextvars.ContextVar("guard_open_dir_fd", default=None)
@@ -2870,7 +2883,10 @@ def _judge(state: _Scope, policy: Policy, event: str, args) -> None:
     if event in _PROC_EVENTS:
         executable = args[0] if args else None
         declared = {p.path for p in policy.programs.values() if p.path}
-        if event == "subprocess.Popen" and executable is not None:
+        # subprocess.Popen raises its own event first, then (Linux, CPython 3.13+) may start the child
+        # with os.posix_spawn: that second event, from inside Popen, is the same declared program.
+        if executable is not None and (event == "subprocess.Popen"
+                                       or (event == "os.posix_spawn" and _inside_popen())):
             exe = os.fsdecode(executable) if isinstance(executable, (str, bytes, os.PathLike)) else None
             if exe and os.path.isabs(exe) and os.path.realpath(exe) in declared:
                 return
