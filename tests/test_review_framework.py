@@ -217,11 +217,13 @@ def test_an_audit_log_on_stderr_never_blocks_and_counts_drops(tmp_path):
     proc = subprocess.Popen([sys.executable, str(path), "mcp", "serve", "--audit-log", "-"], cwd=tmp_path,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env())
     answers: dict = {}
+    lock = threading.Lock()  # the reader thread adds while this one counts (3.14t: no GIL)
 
     def read() -> None:
         for line in proc.stdout:
             msg = json.loads(line)
-            answers[msg.get("id")] = msg
+            with lock:
+                answers[msg.get("id")] = msg
 
     threading.Thread(target=read, daemon=True).start()
     proc.stdin.write((json.dumps(INIT) + "\n").encode())
@@ -230,7 +232,11 @@ def test_an_audit_log_on_stderr_never_blocks_and_counts_drops(tmp_path):
         proc.stdin.write((json.dumps(call("ping", {"n": i}, rid=10 + i)) + "\n").encode())
     proc.stdin.flush()
     deadline = time.time() + 120
-    while len([k for k in answers if isinstance(k, int) and k >= 10]) < 4000:
+    def answered() -> int:
+        with lock:
+            return len([k for k in answers if isinstance(k, int) and k >= 10])
+
+    while answered() < 4000:
         assert time.time() < deadline, f"{len(answers)} answers: the server blocked on its audit log"
         time.sleep(0.05)
     proc.stdin.close()

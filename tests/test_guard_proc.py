@@ -120,6 +120,9 @@ def test_after_options_and_refuse_options(py):
 # -- review round 1 (FINDINGS-guard 2 and 7) ---------------------------------------------------
 
 @pytest.mark.skipif(os.name != "posix", reason="a symlink to the interpreter")
+@pytest.mark.skipif(bool(__import__("sysconfig").get_config_var("PYTHONFRAMEWORK")),
+                    reason="a macOS framework Python re-executes itself through Python.app, so the child's "
+                           "sys.orig_argv[0] is not the argv[0] it was started with")
 def test_argv0_is_the_found_path(tmp_path):
     """vector "argv0_is_the_found_path": the pinned real path runs with argv[0] = the path it was
     found at (round 2, G6: not the bare name, which made an interpreter look itself up on PATH),
