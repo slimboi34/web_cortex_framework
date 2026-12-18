@@ -348,14 +348,14 @@ def test_agents_md_write_is_idempotent_and_touches_only_its_block(mod, capsys, t
     path.write_text("# My project\n\nKeep this.\n", encoding="utf-8")
     assert mod.app.cli(["agents-md", "--write"], prog="clitest") == 0
     capsys.readouterr()
-    text = path.read_text()
+    text = path.read_text(encoding="utf-8")
     assert text.startswith("# My project\n\nKeep this.\n") and MARK_START in text and MARK_END in text
     assert "`delete_item`" in text and "needs `--yes`" in text and "approval-gated" in text
-    path.write_text(text + "\nAfter the block.\n", encoding="utf-8")
-    before = path.read_text()
+    path.write_text(text + "\nAfter the block.\n", encoding="utf-8", newline="\n")
+    before = path.read_text(encoding="utf-8")
     assert mod.app.cli(["agents-md", "--write"], prog="clitest") == 0
     changed = json.loads(capsys.readouterr().out)["result"]["changed"]
-    after = path.read_text()
+    after = path.read_text(encoding="utf-8")
     if changed or after != before:
         import difflib
         diff = "".join(difflib.unified_diff(before.splitlines(True), after.splitlines(True)))
