@@ -269,7 +269,13 @@ def test_the_first_temp_dir_lookup_inside_a_call_does_not_deadlock(tmp_path):
             f"        open({str(tmp_path / 'x.txt')!r}, 'w')\n"
             "    except core.GuardError as exc:\n"
             "        print(exc.reason)\n")
+    # The child's temp dir is its own directory, and the write is outside it: on Linux
+    # tmp_path sits under /tmp, the default temp dir, where strict mode allows writes,
+    # so the write was not a refusal there and the test failed for the wrong reason.
+    probe_dir = tmp_path / "tmpdir"
+    probe_dir.mkdir()
     env = {k: v for k, v in os.environ.items() if k not in ("TMPDIR", "TEMP", "TMP")}
+    env.update({"TMPDIR": str(probe_dir), "TEMP": str(probe_dir), "TMP": str(probe_dir)})
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30, env=env)
     assert done.stdout.strip() == "tripwire", done.stderr
 

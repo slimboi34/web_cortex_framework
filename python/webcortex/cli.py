@@ -554,7 +554,20 @@ def _write_lock_for(server: Path, lock: Path) -> str:
     return text
 
 
+def _tolerant_streams() -> None:
+    """Let the banner's symbols (⚠ → ≤) through on a console that cannot encode
+    them (Windows cp1252): replaced, rather than the boot failing with WC101."""
+    for stream in (sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
+        if enc not in ("utf8", "utf_8") and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _tolerant_streams()
     parser = _parser()
     args = parser.parse_args(argv)
     args._process_entry = argv is None  # the console script, not a call from Python

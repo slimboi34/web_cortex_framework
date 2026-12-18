@@ -1172,6 +1172,9 @@ def write_block(path: Path, block: str, *, dry_run: bool = False) -> bool:
 def main(app: Any, argv: list[str] | None = None, *, prog: str | None = None,
          stdio_argv: list[str] | None = None) -> int:
     """Run the agent CLI for ``app`` (None with --url only); return the exit status."""
+    from .cli import _tolerant_streams
+
+    _tolerant_streams()
     argv = list(sys.argv[1:] if argv is None else argv)
     prog = prog or (Path(sys.argv[0]).name if sys.argv and sys.argv[0] else "app")
     program = None

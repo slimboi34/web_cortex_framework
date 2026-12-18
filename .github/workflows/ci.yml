@@ -107,7 +107,7 @@ jobs:
           uv venv --python "$PYTHON"
           # hypothesis and typing_extensions: the 2.9.1 property and mutation
           # tests (they skip without them, so a bare install still passes).
-          uv pip install maturin pytest pytest-timeout hypothesis typing_extensions
+          uv pip install maturin pytest pytest-timeout hypothesis typing_extensions pyyaml
           # The official MCP SDK client, for tests/test_mcp_interop.py (test-only:
           # the `interop` extra, never a runtime dependency). One job per OS.
           if [ "$PYTHON" = "3.12" ]; then uv pip install "mcp>=2.0"; fi

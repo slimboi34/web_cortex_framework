@@ -248,7 +248,7 @@ def test_the_publish_workflow_builds_without_id_token(tmp_path):
         assert cli.main(["new", "acme-tools", "-t", "tool-server"]) == 0
     finally:
         os.chdir(cwd)
-    import yaml
+    yaml = pytest.importorskip("yaml")
 
     workflow = yaml.safe_load((tmp_path / "acme-tools" / ".github" / "workflows" / "publish.yml").read_text())
     jobs = workflow["jobs"]
