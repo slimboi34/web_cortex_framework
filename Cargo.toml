@@ -8,7 +8,6 @@ edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.94"
 repository = "https://github.com/slimboi34/web_cortex_framework"
-homepage = "https://github.com/slimboi34/web_cortex_framework"
 documentation = "https://docs.rs/webcortex-core"
 keywords = ["web", "framework", "agent", "mcp", "python"]
 categories = ["web-programming::http-server"]

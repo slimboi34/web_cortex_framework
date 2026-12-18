@@ -2302,10 +2302,7 @@ impl Manifest {
                 Some(b) => b.tools.clone(),
                 None => return None,
             },
-            Op::Flow { flow } => match self.flow(flow) {
-                Some(def) => def.kind.steps().iter().map(|s| s.tool.clone()).collect(),
-                None => return None,
-            },
+            Op::Flow { flow } => self.flow(flow)?.kind.steps().iter().map(|s| s.tool.clone()).collect(),
             _ => return None,
         };
         for name in reachable {

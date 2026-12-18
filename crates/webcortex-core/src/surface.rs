@@ -1261,6 +1261,9 @@ pub enum ReadError {
 /// Match `uri` against the fixed URIs, then the templates (a variable is one
 /// segment, percent-decoded exactly once), and read it with the caller's own
 /// authority by dispatching the backing GET route.
+// An error path for one MCP request, not a hot loop: boxing would only move the
+// allocation. Newer clippy (1.100) flags a 144-byte Err.
+#[allow(clippy::result_large_err)]
 pub async fn read_resource(app: &App, uri: &str, caller: &Principal) -> Result<ResourceContents, ReadError> {
     let visible: Vec<&ResourceDef> = visible_resources(app, caller).collect();
     let (def, params) = match visible.iter().find(|r| !r.is_template() && r.uri == uri) {
@@ -1374,6 +1377,9 @@ pub fn list_prompts<'a>(app: &'a App, caller: &Principal) -> Vec<&'a PromptDef> 
 /// Render a prompt: dispatch its route with the arguments as the JSON body,
 /// then a `str` is one user message and a list is the messages.
 /// `Err(None)`: no such prompt for this caller.
+// An error path for one MCP request, not a hot loop: boxing would only move the
+// allocation. Newer clippy (1.100) flags a 144-byte Err.
+#[allow(clippy::result_large_err)]
 pub async fn get_prompt(
     app: &App,
     name: &str,
