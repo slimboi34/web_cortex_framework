@@ -28,6 +28,9 @@ from webcortex.guard import _core as core
 
 @pytest.fixture(scope="module", autouse=True)
 def tripwire():
+    # As webcortex.app._install_tripwire does: on 3.14/Linux Popen would otherwise go through
+    # os.posix_spawn, whose audit event the shared core does not match to a declared program.
+    subprocess._USE_POSIX_SPAWN = False
     assert core.install_tripwire() is True
     assert core.install_tripwire() is True  # idempotent
     yield

@@ -354,8 +354,13 @@ def test_agents_md_write_is_idempotent_and_touches_only_its_block(mod, capsys, t
     path.write_text(text + "\nAfter the block.\n", encoding="utf-8")
     before = path.read_text()
     assert mod.app.cli(["agents-md", "--write"], prog="clitest") == 0
-    assert json.loads(capsys.readouterr().out)["result"]["changed"] is False
-    assert path.read_text() == before
+    changed = json.loads(capsys.readouterr().out)["result"]["changed"]
+    after = path.read_text()
+    if changed or after != before:
+        import difflib
+        diff = "".join(difflib.unified_diff(before.splitlines(True), after.splitlines(True)))
+        raise AssertionError(f"agents-md --write was not idempotent (changed={changed}):\n{diff}\n"
+                             f"raw tail: {path.read_bytes()[-120:]!r}")
     assert KEY not in before
 
 
