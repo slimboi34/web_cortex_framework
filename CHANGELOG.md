@@ -124,6 +124,15 @@ every thread's stack, so a hang fails fast and names the test.
 
 ### Fixed
 
+Found by the first CI runs of the merged branch (the agent-surface work had never run on CI):
+
+- The extension did not link on Windows with CPython 3.12 (`_Py_IsFinalizing` is not exported by
+  python312.dll); on that target an `atexit` hook now marks interpreter exit.
+- `webcortex run` failed to boot (`WC101`) on a Windows cp1252 console because the banner prints
+  `⚠`, `→` and `≤`; the CLIs now replace characters the console cannot encode.
+- Strict mode refused a declared `app.program(...)` on CPython 3.14/Linux, where `subprocess`
+  uses `os.posix_spawn`; while the tripwire is installed WebCortex keeps `subprocess` on its
+  fork/exec path (the shared guard core's own fix is requested of Jongo, which owns it).
 - `tests/test_stress_realtime.py::test_a_reconnect_storm_releases_every_subscription` failed on
   slow macOS runners (the v2.10.0 release run). Not a leak: every storm subscription is released
   before the loop ends. The test read its baseline while the previous test's stalled viewers on
