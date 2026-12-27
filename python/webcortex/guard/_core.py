@@ -1687,6 +1687,16 @@ class _CappedIO(io.FileIO):
             chunks.append(chunk)
 
 
+def _directory_fd(path: str):
+    """(descriptor, stat) for a directory where os.open can't open one (Windows: EACCES). The
+    descriptor is a placeholder on the null device, for callers that close what they were given;
+    the listing itself goes by path there (see ``Root._walk_lexical``: best effort)."""
+    info = os.stat(path)
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path)
+    return os.open(os.devnull, os.O_RDONLY | _O_CLOEXEC), info
+
+
 class Root:
     """A directory a tool may use, by name. ``write=False`` (the default) refuses every write.
 
@@ -1763,7 +1773,7 @@ class Root:
         """A new descriptor for the root directory (the held one, reopened: its own read position)."""
         if not _POSIX_WALK:
             try:
-                return os.open(self.path, os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
+                return _directory_fd(self.path)[0]
             except FileNotFoundError:
                 raise GuardError("fs", "not_found", f"the root {self.name} ({self.display}) doesn't exist",
                                  {"root": self.name}) from None
@@ -1951,6 +1961,8 @@ class Root:
         if not inside(full):
             raise GuardError("fs", "symlink", "the path leaves the root", {"root": self.name})
         try:
+            if final != "file" and os.path.isdir(full):
+                return _directory_fd(full)
             fd = os.open(full, flags | _O_BINARY | _O_CLOEXEC, mode)
         except FileNotFoundError:
             raise GuardError("fs", "not_found", f"{'/'.join(parts)} doesn't exist in {self.name}",

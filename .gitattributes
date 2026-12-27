@@ -1,0 +1,2 @@
+# LF everywhere: tests pin the sha256 of files shared with Jongo, and a CRLF checkout changes it.
+* text=auto eol=lf

@@ -3,6 +3,29 @@
 Notable changes per release. Versions follow [semantic versioning](https://semver.org); before 2.0, minor
 bumps could contain breaking changes.
 
+## [2.11.1] — 2026-12-28
+
+Fixes for Windows, found while running the shared code's full suite there for the first time.
+Nothing changes on macOS or Linux.
+
+### Fixed
+
+- **`webcortex new` wrote starters that didn't run on Windows.** Files were written in the
+  system code page (cp1252), so an `api.py` holding an em dash failed with
+  `SyntaxError: (unicode error) 'utf-8' codec can't decode byte 0x97`. Starters, the
+  TypeScript client (`webcortex typegen`) and `webcortex evolve --out` are now written as UTF-8.
+  To repair an app made by an earlier version, save its files as UTF-8 or run `webcortex new`
+  again.
+- **`app.files(...)` couldn't list a folder on Windows.** `list()`, and `exists()` or
+  `resolve()` on a folder, were refused with "Permission denied" (Windows can't open a
+  directory). The guard core is shared with Jongo 0.9.0, byte for byte (`core_sha256` in
+  `tests/agent_security_vectors.json`).
+
+### Known limits
+
+- With an SQLite older than 3.41, a tool server's read-only SQLite connection refuses
+  `SELECT * FROM pragma_table_info(...)`; `PRAGMA table_info(...)` works.
+
 ## [2.11.0] — 2026-12-18
 
 2.11.0 releases three lines of work that were built beside 2.10.0 (swarms) and had not shipped,

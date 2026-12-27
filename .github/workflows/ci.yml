@@ -171,7 +171,8 @@ jobs:
           maturin develop --uv
           pytest -q tests/test_agent_surfaces_api.py tests/test_mcp_protocol.py tests/test_mcp_reach.py \
             tests/test_mcp_testclient.py tests/test_mcp_stdio.py tests/test_mcp_progress.py \
-            tests/test_mcp_cli.py tests/test_agent_cli.py tests/test_mcp_interop.py
+            tests/test_mcp_cli.py tests/test_agent_cli.py tests/test_mcp_interop.py \
+            tests/test_guard_fs.py tests/test_guard_sync.py tests/test_fixes_2_11_1.py
 
   audit:
     name: Dependency audit

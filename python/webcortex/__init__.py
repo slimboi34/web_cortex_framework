@@ -27,7 +27,7 @@ def doctor(app: "WebCortex", *, online: bool = False, url: str | None = None,
     return app.doctor(online=online, url=url, key=key)
 
 
-__version__ = "2.11.0"
+__version__ = "2.11.1"
 
 __all__ = [
     "WebCortex",

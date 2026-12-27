@@ -283,7 +283,7 @@ def _cmd_evolve(app: Any, args: argparse.Namespace) -> int:
     if args.out:
         path = Path(args.out)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text.rstrip() + "\n")
+        path.write_text(text.rstrip() + "\n", encoding="utf-8")
         print(f"Wrote {path} ({len(text.splitlines())} lines) using model {args.model!r}. Review before merging into api.py.",
               file=sys.stderr)
     else:
@@ -507,7 +507,7 @@ def _cmd_new(args: argparse.Namespace) -> int:
     for relative, contents in files.items():
         path = target / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(contents)
+        path.write_text(contents, encoding="utf-8")
 
     if args.template == "tool-server":
         # The definitions lock, so the first change to a tool shows up in review.
@@ -1310,7 +1310,7 @@ def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         code = app.typescript_client()
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(code)
+        out.write_text(code, encoding="utf-8")
         methods = code.count("): Promise<")
         print(f"Wrote {out} ({methods} typed methods, {len(code.splitlines())} lines)")
         return 0
