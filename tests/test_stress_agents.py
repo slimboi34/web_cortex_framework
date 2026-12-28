@@ -701,6 +701,11 @@ def test_closing_an_agent_socket_mid_turn_cancels_the_run(wire):
     while not _in_flight(base) and time.time() < deadline:
         time.sleep(0.05)
     assert _in_flight(base), "the turn never started"
+    # In flight comes before the model call: wait for that, or the cancelled request can reach
+    # the stub late and take the next test's first answer.
+    while not stub.requests() and time.time() < deadline:
+        time.sleep(0.01)
+    assert stub.requests(), "the model was never called"
     sock.close()
     closed = time.time()
     while _in_flight(base) and time.time() - closed < 3:
